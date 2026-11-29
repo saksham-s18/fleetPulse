@@ -11,7 +11,7 @@ projection, which only stores the latest observation per vehicle.
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -93,6 +93,55 @@ class GpsTelemetryRepository:
             offset=offset,
             limit=limit,
         )
+
+    async def list_replay_batch(
+        self,
+        *,
+        vehicle_id: UUID | None,
+        shipment_id: UUID | None,
+        start: datetime | None,
+        end: datetime | None,
+        after_recorded_at: datetime | None,
+        after_event_id: UUID | None,
+        order_by_recorded_at: bool,
+        limit: int,
+    ) -> list[GpsTelemetry]:
+        """Return one replay batch using a strict keyset cursor.
+
+        Filtered replays order by ``(recorded_at, event_id)`` so the existing
+        vehicle and shipment history indexes can serve the traversal. An
+        unfiltered replay has no matching time index, so it walks the primary
+        key instead and never forces PostgreSQL to sort the whole table.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+
+        filters: list[ColumnElement[bool]] = []
+        if vehicle_id is not None:
+            filters.append(GpsTelemetry.vehicle_id == vehicle_id)
+        if shipment_id is not None:
+            filters.append(GpsTelemetry.shipment_id == shipment_id)
+        if start is not None:
+            filters.append(GpsTelemetry.recorded_at >= start)
+        if end is not None:
+            filters.append(GpsTelemetry.recorded_at <= end)
+
+        if order_by_recorded_at:
+            if after_recorded_at is not None and after_event_id is not None:
+                filters.append(
+                    tuple_(GpsTelemetry.recorded_at, GpsTelemetry.event_id)
+                    > tuple_(after_recorded_at, after_event_id)
+                )
+            ordering = (GpsTelemetry.recorded_at.asc(), GpsTelemetry.event_id.asc())
+        else:
+            if after_event_id is not None:
+                filters.append(GpsTelemetry.event_id > after_event_id)
+            ordering = (GpsTelemetry.event_id.asc,)  # type: ignore[assignment]
+
+        result = await self._session.execute(
+            select(GpsTelemetry).where(*filters).order_by(*ordering).limit(limit)
+        )
+        return list(result.scalars().all())
 
     async def _history_page(
         self,
