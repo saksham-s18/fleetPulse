@@ -1,26 +1,49 @@
-"""Unit tests for the standalone GPS worker's Redis/Kafka lifecycle (no broker)."""
+"""Unit tests for the standalone GPS worker lifecycle (no broker/database)."""
 
 import argparse
+import asyncio
 from collections.abc import Iterator
 from typing import Any, ClassVar, cast
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.infrastructure.database import DatabaseUnavailableError
 from app.infrastructure.redis import RedisUnavailableError
-from app.services.gps_consumer import GpsConsumerError
+from app.services.durable_gps_handler import DurableGpsEventHandler
+from app.services.gps_consumer import GpsConsumerError, NoopEventDeduplicator
 from app.services.live_location_handler import LiveLocationGpsEventHandler
 from app.workers import gps_worker
 
 
-class FakeStats:
-    def summary(self) -> str:
-        return "received=0"
+class FakeEngine:
+    instances: ClassVar[list["FakeEngine"]] = []
+    ready_error: ClassVar[BaseException | None] = None
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.events: list[str] = []
+        FakeEngine.instances.append(self)
+
+    async def dispose(self) -> None:
+        self.events.append("dispose")
 
 
-class FakeService:
-    def __init__(self) -> None:
-        self.stats = FakeStats()
+class FakeSessionFactory:
+    """Stand-in factory; lifecycle tests never open a session."""
+
+    def __init__(self, engine: FakeEngine) -> None:
+        self.engine = engine
+
+    def __call__(self) -> Any:
+        raise AssertionError("sessions must not be opened during lifecycle tests")
+
+
+async def fake_ensure_database_ready(engine: FakeEngine) -> None:
+    engine.events.append("ready")
+    if FakeEngine.ready_error is not None:
+        raise FakeEngine.ready_error
 
 
 class FakeRedisClient:
@@ -76,6 +99,8 @@ class FakeConsumer:
 
 @pytest.fixture(autouse=True)
 def reset_fakes() -> Iterator[None]:
+    FakeEngine.instances.clear()
+    FakeEngine.ready_error = None
     FakeRedisClient.instances.clear()
     FakeRedisClient.start_error = None
     FakeConsumer.instances.clear()
@@ -84,77 +109,113 @@ def reset_fakes() -> Iterator[None]:
 
 @pytest.fixture
 def wired(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gps_worker, "create_engine", FakeEngine)
+    monkeypatch.setattr(
+        gps_worker,
+        "create_session_factory",
+        lambda engine: cast(
+            async_sessionmaker[AsyncSession],
+            FakeSessionFactory(cast(FakeEngine, engine)),
+        ),
+    )
+    monkeypatch.setattr(gps_worker, "ensure_database_ready", fake_ensure_database_ready)
     monkeypatch.setattr(gps_worker, "RedisClient", FakeRedisClient)
     monkeypatch.setattr(gps_worker, "KafkaDeadLetterPublisher", FakeDeadLetters)
     monkeypatch.setattr(gps_worker, "KafkaGpsConsumer", FakeConsumer)
     monkeypatch.setattr(gps_worker, "_install_shutdown_handlers", lambda _event: lambda: None)
 
 
-def build_fakes() -> tuple[FakeConsumer, FakeDeadLetters, Any, FakeRedisClient]:
+def build_fakes() -> tuple[
+    gps_worker.WorkerResources,
+    FakeConsumer,
+    FakeDeadLetters,
+    FakeRedisClient,
+    FakeEngine,
+]:
     """Build the worker and narrow the monkeypatched components for mypy."""
-    consumer, dead_letters, service, redis_client = gps_worker.build_worker(get_settings())
+    resources = gps_worker.build_worker(get_settings())
     return (
-        cast(FakeConsumer, consumer),
-        cast(FakeDeadLetters, dead_letters),
-        service,
-        cast(FakeRedisClient, redis_client),
+        resources,
+        cast(FakeConsumer, resources.consumer),
+        cast(FakeDeadLetters, resources.dead_letters),
+        cast(FakeRedisClient, resources.redis_client),
+        cast(FakeEngine, resources.engine),
     )
 
 
-def test_build_worker_creates_one_redis_client_and_wires_live_handler(
+def test_build_worker_creates_one_database_engine_and_durable_handler(
     wired: None,
 ) -> None:
-    consumer, dead_letters, service, redis_client = build_fakes()
+    resources, consumer, dead_letters, redis_client, engine = build_fakes()
 
+    assert len(FakeEngine.instances) == 1
+    assert engine is FakeEngine.instances[0]
     assert len(FakeRedisClient.instances) == 1
     assert redis_client is FakeRedisClient.instances[0]
     assert isinstance(dead_letters, FakeDeadLetters)
     assert isinstance(consumer, FakeConsumer)
-    assert consumer.service is service
-    handler = cast(LiveLocationGpsEventHandler, service._handler)
-    assert isinstance(handler, LiveLocationGpsEventHandler)
+    assert consumer.service is resources.service
+
+    handler = resources.service._handler
+    assert isinstance(handler, DurableGpsEventHandler)
+    assert handler._telemetry is resources.telemetry
+    assert isinstance(handler._live_location, LiveLocationGpsEventHandler)
     # The repository shares the worker's single Redis connection.
-    assert handler._service._repository._client is redis_client.client
+    assert handler._live_location._service._repository._client is redis_client.client
+    # The worker must not suppress redeliveries in memory.
+    assert isinstance(resources.service._deduplicator, NoopEventDeduplicator)
 
 
-def test_run_starts_redis_then_kafka_and_closes_everything(
+def test_run_starts_database_redis_and_kafka_then_disposes_everything(
     wired: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    consumer, dead_letters, service, redis_client = build_fakes()
-    monkeypatch.setattr(
-        gps_worker,
-        "build_worker",
-        lambda _settings: (consumer, dead_letters, service, redis_client),
-    )
+    resources, consumer, dead_letters, redis_client, engine = build_fakes()
+    monkeypatch.setattr(gps_worker, "build_worker", lambda _settings: resources)
 
     exit_code = _run_once()
 
     assert exit_code == 0
+    assert engine.events == ["ready", "dispose"]
     assert redis_client.events == ["start", "close"]
     assert dead_letters.events == ["start", "close"]
     assert consumer.events == ["start", "run", "stop"]
+
+
+def test_run_fails_cleanly_when_database_cannot_start(
+    wired: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resources, consumer, dead_letters, redis_client, engine = build_fakes()
+    FakeEngine.ready_error = DatabaseUnavailableError("database unreachable")
+    monkeypatch.setattr(gps_worker, "build_worker", lambda _settings: resources)
+
+    exit_code = _run_once()
+
+    assert exit_code == 1
+    assert engine.events == ["ready", "dispose"]
+    # Nothing downstream may start when the durable store is missing.
+    assert redis_client.events == ["close"]
+    assert dead_letters.events == ["close"]
+    assert consumer.events == ["stop"]
 
 
 def test_run_fails_cleanly_when_redis_cannot_start(
     wired: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    consumer, dead_letters, service, redis_client = build_fakes()
+    resources, consumer, dead_letters, redis_client, engine = build_fakes()
     FakeRedisClient.start_error = RedisUnavailableError("redis unreachable")
-    monkeypatch.setattr(
-        gps_worker,
-        "build_worker",
-        lambda _settings: (consumer, dead_letters, service, redis_client),
-    )
+    monkeypatch.setattr(gps_worker, "build_worker", lambda _settings: resources)
 
     exit_code = _run_once()
 
     assert exit_code == 1
+    assert engine.events == ["ready", "dispose"]
     assert redis_client.events == ["start", "close"]
     # Kafka is never started when the required live-state store is missing;
     # the already-created DLQ publisher is still closed during cleanup.
-    assert "start" not in dead_letters.events
+    assert dead_letters.events == ["close"]
     assert consumer.events == ["stop"]
 
 
@@ -162,21 +223,18 @@ def test_run_closes_resources_when_consumer_fails(
     wired: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    consumer, dead_letters, service, redis_client = build_fakes()
+    resources, consumer, dead_letters, redis_client, engine = build_fakes()
 
     async def failing_run(_stop_event: Any) -> None:
         raise GpsConsumerError("dlq publish failed")
 
     monkeypatch.setattr(consumer, "run", failing_run)
-    monkeypatch.setattr(
-        gps_worker,
-        "build_worker",
-        lambda _settings: (consumer, dead_letters, service, redis_client),
-    )
+    monkeypatch.setattr(gps_worker, "build_worker", lambda _settings: resources)
 
     exit_code = _run_once()
 
     assert exit_code == 1
+    assert engine.events == ["ready", "dispose"]
     assert redis_client.events == ["start", "close"]
     assert dead_letters.events == ["start", "close"]
     assert consumer.events == ["start", "stop"]
@@ -216,4 +274,4 @@ def test_main_rejects_disabled_required_backends(
 
 def _run_once() -> int:
     args = argparse.Namespace(duration_seconds=0.0)
-    return cast(int, __import__("asyncio").run(gps_worker._run(args, get_settings())))
+    return asyncio.run(gps_worker._run(args, get_settings()))

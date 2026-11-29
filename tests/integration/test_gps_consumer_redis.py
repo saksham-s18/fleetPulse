@@ -24,6 +24,7 @@ from aiokafka import AIOKafkaConsumer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient
 from aiokafka.errors import KafkaError
 from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.infrastructure.kafka import KafkaGpsEventPublisher
@@ -34,13 +35,16 @@ from app.infrastructure.kafka_consumer import (
 from app.infrastructure.redis import create_redis_client, ensure_redis_ready
 from app.repositories.live_location import LiveLocationRepository
 from app.schemas.gps import GpsEvent
+from app.services.durable_gps_handler import DurableGpsEventHandler
 from app.services.gps_consumer import (
     GpsConsumerService,
-    InMemoryEventDeduplicator,
+    NoopEventDeduplicator,
 )
+from app.services.gps_telemetry import GpsTelemetryService
 from app.services.live_location import LiveLocationService
 from app.services.live_location_handler import LiveLocationGpsEventHandler
 from app.workers import gps_worker
+from tests.integration.db_helpers import create_vehicle_record, telemetry_count
 
 pytestmark = pytest.mark.kafka_redis
 
@@ -216,6 +220,7 @@ async def stop_worker(
 async def test_worker_projects_newest_event_to_hash_and_geo(
     redis_client: Redis,
     namespace: str,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     topic = unique("gps.events.test")
     dlq_topic = unique("gps.events.dlq.test")
@@ -226,7 +231,7 @@ async def test_worker_projects_newest_event_to_hash_and_geo(
         group_id=group_id,
         prefix=namespace,
     )
-    vehicle_id = uuid4()
+    vehicle_id = await create_vehicle_record(db_session_factory)
     first = make_event(
         vehicle_id=vehicle_id,
         recorded_at=RECORDED_AT + timedelta(seconds=10),
@@ -245,7 +250,11 @@ async def test_worker_projects_newest_event_to_hash_and_geo(
         latitude=52.4,
         longitude=13.4,
     )
-    consumer, dead_letters, service, worker_redis = gps_worker.build_worker(settings)
+    resources = gps_worker.build_worker(settings)
+    consumer = resources.consumer
+    dead_letters = resources.dead_letters
+    service = resources.service
+    worker_redis = resources.redis_client
     stop_event = asyncio.Event()
     task: asyncio.Task[None] | None = None
     repository = LiveLocationRepository(redis_client, prefix=namespace)
@@ -298,9 +307,14 @@ async def test_worker_projects_newest_event_to_hash_and_geo(
         task = None
         assert await committed_offsets(group_id, topic) == {0: 3}
         assert service.stats.processed == 3
+        assert service.stats.telemetry_inserted == 3
+        assert service.stats.telemetry_duplicates == 0
+        assert service.stats.telemetry_failures == 0
         assert service.stats.applied == 2
         assert service.stats.stale == 1
         assert service.stats.redis_failures == 0
+        for event in (first, newer, older):
+            assert await telemetry_count(db_session_factory, event.event_id) == 1
     finally:
         if task is not None:
             stop_event.set()
@@ -309,6 +323,7 @@ async def test_worker_projects_newest_event_to_hash_and_geo(
         await consumer.stop()
         await dead_letters.close()
         await worker_redis.close()
+        await resources.engine.dispose()
         await delete_topic(topic)
         await delete_topic(dlq_topic)
 
@@ -317,6 +332,7 @@ async def test_worker_projects_newest_event_to_hash_and_geo(
 async def test_redis_duplicate_after_worker_restart_is_safely_acknowledged(
     redis_client: Redis,
     namespace: str,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     topic = unique("gps.events.test")
     dlq_topic = unique("gps.events.dlq.test")
@@ -327,15 +343,21 @@ async def test_redis_duplicate_after_worker_restart_is_safely_acknowledged(
         group_id=group_id,
         prefix=namespace,
     )
-    event = make_event(recorded_at=RECORDED_AT)
+    event = make_event(
+        vehicle_id=await create_vehicle_record(db_session_factory),
+        recorded_at=RECORDED_AT,
+    )
     repository = LiveLocationRepository(redis_client, prefix=namespace)
 
     async def run_once() -> GpsConsumerService:
-        consumer, dead_letters, service, worker_redis = gps_worker.build_worker(settings)
+        resources = gps_worker.build_worker(settings)
+        consumer = resources.consumer
+        dead_letters = resources.dead_letters
+        service = resources.service
         stop_event = asyncio.Event()
         task: asyncio.Task[None] | None = None
         try:
-            await worker_redis.start()
+            await resources.redis_client.start()
             await dead_letters.start()
             await consumer.start()
             task = asyncio.create_task(consumer.run(stop_event))
@@ -350,25 +372,32 @@ async def test_redis_duplicate_after_worker_restart_is_safely_acknowledged(
                     await asyncio.wait_for(task, timeout=30.0)
             await consumer.stop()
             await dead_letters.close()
-            await worker_redis.close()
+            await resources.redis_client.close()
+            await resources.engine.dispose()
 
     try:
         await publish_events(topic, [event])
         first_service = await run_once()
         assert first_service.stats.applied == 1
+        assert first_service.stats.telemetry_inserted == 1
         assert await committed_offsets(group_id, topic) == {0: 1}
+        assert await telemetry_count(db_session_factory, event.event_id) == 1
 
         # Simulate redelivery after a crash between the Redis write and the
         # offset commit: a fresh worker has no in-memory dedup state, so the
-        # atomic Redis compare-and-set is the final duplicate protection.
+        # durable primary key is the idempotency guard and the atomic Redis
+        # compare-and-set is the final duplicate protection.
         await publish_events(topic, [event])
         second_service = await run_once()
 
+        assert second_service.stats.telemetry_duplicates == 1
+        assert second_service.stats.telemetry_inserted == 0
         assert second_service.stats.applied == 0
         assert second_service.stats.location_duplicates == 1
         assert second_service.stats.duplicates == 0
         assert second_service.stats.processed == 1
         assert await committed_offsets(group_id, topic) == {0: 2}
+        assert await telemetry_count(db_session_factory, event.event_id) == 1
 
         record = await repository.latest(event.vehicle_id)
         assert record is not None
@@ -381,14 +410,18 @@ async def test_redis_duplicate_after_worker_restart_is_safely_acknowledged(
 
 
 @pytest.mark.asyncio
-async def test_redis_unavailable_does_not_commit_before_dlq_acknowledgement(
+async def test_redis_unavailable_after_postgres_commit_does_not_commit_before_dlq_acknowledgement(
     namespace: str,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     topic = unique("gps.events.test")
     dlq_topic = unique("gps.events.dlq.test")
     group_id = unique("fleetpulse-gps-test")
     settings = get_settings()
-    event = make_event(recorded_at=RECORDED_AT)
+    event = make_event(
+        vehicle_id=await create_vehicle_record(db_session_factory),
+        recorded_at=RECORDED_AT,
+    )
     unreachable = Redis.from_url(
         "redis://127.0.0.1:1/0",
         encoding="utf-8",
@@ -408,9 +441,12 @@ async def test_redis_unavailable_does_not_commit_before_dlq_acknowledgement(
         delivery_timeout_seconds=15.0,
     )
     service = GpsConsumerService(
-        handler=LiveLocationGpsEventHandler(live_location),
+        handler=DurableGpsEventHandler(
+            GpsTelemetryService(db_session_factory),
+            LiveLocationGpsEventHandler(live_location),
+        ),
         dead_letter_publisher=dead_letters,
-        deduplicator=InMemoryEventDeduplicator(),
+        deduplicator=NoopEventDeduplicator(),
         max_attempts=2,
         retry_delay_seconds=3.0,
     )
@@ -436,6 +472,8 @@ async def test_redis_unavailable_does_not_commit_before_dlq_acknowledgement(
         # be committed while the event is still unhandled.
         await wait_until(lambda: service.stats.redis_failures >= 1)
         assert await committed_offsets(group_id, topic) == {}
+        # PostgreSQL was committed before the failed Redis write.
+        assert await telemetry_count(db_session_factory, event.event_id) == 1
 
         await wait_until(lambda: service.stats.quarantined == 1, timeout_seconds=30.0)
         await stop_worker(consumer, dead_letters, task, stop_event)
@@ -443,10 +481,15 @@ async def test_redis_unavailable_does_not_commit_before_dlq_acknowledgement(
 
         assert service.stats.processed == 0
         assert service.stats.applied == 0
+        assert service.stats.telemetry_inserted == 1
+        assert service.stats.telemetry_duplicates == 1
+        assert service.stats.telemetry_failures == 0
         assert service.stats.redis_failures == 2
         assert service.stats.retries == 1
         assert service.stats.quarantined == 1
         assert await committed_offsets(group_id, topic) == {0: 1}
+        # Redelivery after the durable commit must not duplicate the row.
+        assert await telemetry_count(db_session_factory, event.event_id) == 1
 
         record = await consume_one(dlq_topic)
         envelope = json.loads(record.value)

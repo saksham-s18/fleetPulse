@@ -1,13 +1,28 @@
 """Shared fixtures for PostgreSQL integration tests."""
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
+import pytest_asyncio
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.dependencies import get_gps_publisher
+from app.core.config import get_settings
+from app.infrastructure.database import create_engine, create_session_factory
 from app.main import create_app
 from tests.gps_publisher_fakes import RecordingGpsEventPublisher
+
+
+@pytest_asyncio.fixture
+async def db_session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Yield a session factory bound to the configured PostgreSQL database."""
+    engine = create_engine(get_settings())
+    factory = create_session_factory(engine)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture

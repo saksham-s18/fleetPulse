@@ -6,16 +6,22 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from app.schemas.gps import GpsEvent
+from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 from app.services.gps_consumer import (
     ConsumeResult,
     DeadLetterPublishError,
     DeadLetterRecord,
+    EventDeduplicator,
     GpsConsumeOutcome,
     GpsConsumerError,
     GpsConsumerService,
+    GpsEventHandler,
+    GpsHandlerError,
+    GpsHandlerOutcome,
+    GpsHandlerResult,
     GpsMessage,
     InMemoryEventDeduplicator,
+    NoopEventDeduplicator,
 )
 
 
@@ -84,11 +90,27 @@ class RecordingDeadLetterPublisher:
         self.records.append(record)
 
 
+class SequenceHandler:
+    """Return or raise a configured result for each handler call."""
+
+    def __init__(self, results: list[GpsHandlerResult | BaseException]) -> None:
+        self.results = results
+        self.calls = 0
+
+    async def handle(self, event: GpsEvent) -> GpsHandlerResult:
+        del event
+        result = self.results[min(self.calls, len(self.results) - 1)]
+        self.calls += 1
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
 def make_service(
     *,
-    handler: RecordingHandler | None = None,
+    handler: GpsEventHandler | None = None,
     dead_letters: RecordingDeadLetterPublisher | None = None,
-    deduplicator: InMemoryEventDeduplicator | None = None,
+    deduplicator: EventDeduplicator | None = None,
     max_attempts: int = 3,
     retry_delay_seconds: float = 0.0,
 ) -> GpsConsumerService:
@@ -333,3 +355,100 @@ def test_consume_result_is_immutable() -> None:
     result = ConsumeResult(GpsConsumeOutcome.PROCESSED, UUID(int=1))
     with pytest.raises(AttributeError):
         result.outcome = GpsConsumeOutcome.DUPLICATE  # type: ignore[misc]
+
+
+@pytest.mark.asyncio
+async def test_telemetry_outcomes_are_counted_on_success() -> None:
+    handler = SequenceHandler(
+        [
+            GpsHandlerResult(
+                outcome=GpsHandlerOutcome.APPLIED,
+                telemetry_outcome=GpsTelemetryOutcome.INSERTED,
+            ),
+            GpsHandlerResult(
+                outcome=GpsHandlerOutcome.APPLIED,
+                telemetry_outcome=GpsTelemetryOutcome.DUPLICATE,
+            ),
+        ]
+    )
+    service = make_service(handler=handler)
+
+    await service.process(make_message(event_bytes()))
+    await service.process(make_message(event_bytes()))
+
+    assert service.stats.telemetry_inserted == 1
+    assert service.stats.telemetry_duplicates == 1
+    assert service.stats.telemetry_failures == 0
+    assert service.stats.applied == 2
+    assert "telemetry_inserted=1" in service.stats.summary()
+    assert "telemetry_duplicates=1" in service.stats.summary()
+
+
+@pytest.mark.asyncio
+async def test_postgres_failure_is_counted_and_quarantined() -> None:
+    error = GpsHandlerError(
+        "telemetry persistence is unavailable",
+        failure_kind="postgres",
+    )
+    dead_letters = RecordingDeadLetterPublisher()
+    service = make_service(
+        handler=SequenceHandler([error]),
+        dead_letters=dead_letters,
+        max_attempts=2,
+    )
+
+    result = await service.process(make_message(event_bytes()))
+
+    assert result.outcome is GpsConsumeOutcome.QUARANTINED
+    assert service.stats.telemetry_failures == 2
+    assert service.stats.telemetry_inserted == 0
+    assert service.stats.redis_failures == 0
+    assert service.stats.retries == 1
+    assert service.stats.quarantined == 1
+    assert dead_letters.records[0].error_type == "postgres_error"
+
+
+@pytest.mark.asyncio
+async def test_redis_failure_after_insert_keeps_the_durable_outcome_across_retries() -> None:
+    first = GpsHandlerError(
+        "redis is unavailable",
+        failure_kind="redis",
+        telemetry_outcome=GpsTelemetryOutcome.INSERTED,
+    )
+    second = GpsHandlerError(
+        "redis is unavailable",
+        failure_kind="redis",
+        telemetry_outcome=GpsTelemetryOutcome.DUPLICATE,
+    )
+    dead_letters = RecordingDeadLetterPublisher()
+    service = make_service(
+        handler=SequenceHandler([first, second]),
+        dead_letters=dead_letters,
+        max_attempts=2,
+    )
+
+    result = await service.process(make_message(event_bytes()))
+
+    assert result.outcome is GpsConsumeOutcome.QUARANTINED
+    assert service.stats.telemetry_inserted == 1
+    assert service.stats.telemetry_duplicates == 1
+    assert service.stats.telemetry_failures == 0
+    assert service.stats.redis_failures == 2
+    assert service.stats.quarantined == 1
+    assert dead_letters.records[0].error_type == "redis_error"
+
+
+@pytest.mark.asyncio
+async def test_noop_deduplicator_processes_redeliveries() -> None:
+    handler = RecordingHandler()
+    service = make_service(handler=handler, deduplicator=NoopEventDeduplicator())
+    message = make_message(event_bytes())
+
+    first = await service.process(message)
+    second = await service.process(message)
+
+    assert first.outcome is GpsConsumeOutcome.PROCESSED
+    assert second.outcome is GpsConsumeOutcome.PROCESSED
+    assert handler.calls == 2
+    assert service.stats.duplicates == 0
+    assert service.stats.processed == 2

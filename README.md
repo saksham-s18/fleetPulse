@@ -1,7 +1,7 @@
 # FleetPulse
 
 FleetPulse is a Real-Time Fleet and Delivery Intelligence Platform. The
-repository currently contains ten milestones:
+repository currently contains these milestones:
 
 - **Milestone 1** — modular FastAPI application, Pydantic Settings, structured
   logging, health probes and a tested toolchain.
@@ -31,9 +31,17 @@ repository currently contains ten milestones:
 - **Milestone 6.3** — live-location REST APIs: single-vehicle lookup,
   deterministic pagination over the Redis GEO index, and nearby-vehicle
   search with unit conversion and optional stale filtering.
+- **Milestone 7.1** — a durable `gps_telemetry` PostgreSQL model with
+  `event_id` as the primary key, timezone-aware timestamps, range constraints
+  and vehicle/shipment history indexes.
+- **Milestone 7.2** — Kafka consumer-to-PostgreSQL persistence: each handled
+  event is inserted idempotently before the Redis projection, offsets advance
+  only after both stores succeed, and redelivery repairs a missing projection
+  without duplicating the durable row.
 
-Authentication, durable GPS persistence, location history, geofencing and
-Kubernetes manifests remain intentionally out of scope.
+Authentication, GPS history REST APIs, replay/backfill, retention,
+partitioning, geofencing and Kubernetes manifests remain intentionally out of
+scope.
 
 ## Technology stack
 
@@ -105,6 +113,7 @@ fleetpulse/
 |   |   |-- assignment.py        # Assignment queries and active checks
 |   |   |-- driver.py
 |   |   |-- errors.py            # Integrity-error translation
+|   |   |-- gps_telemetry.py     # Idempotent INSERT ... ON CONFLICT DO NOTHING
 |   |   |-- live_location.py     # Redis hashes, GEO index and atomic update
 |   |   |-- shipment.py
 |   |   `-- vehicle.py
@@ -122,9 +131,11 @@ fleetpulse/
 |   |-- services/
 |   |   |-- assignment.py        # Assignment business rules
 |   |   |-- driver.py
+|   |   |-- durable_gps_handler.py # PostgreSQL first, then Redis projection
 |   |   |-- gps.py               # GPS ingestion: validate, then publish
 |   |   |-- gps_consumer.py      # Dedup, retries and quarantine pipeline
 |   |   |-- gps_publisher.py     # GpsEventPublisher protocol and errors
+|   |   |-- gps_telemetry.py     # Commit-before-success persistence service
 |   |   |-- live_location.py     # Validation, mapping and staleness
 |   |   |-- live_location_handler.py # GPS event → Redis projection handler
 |   |   |-- pagination.py
@@ -143,6 +154,7 @@ fleetpulse/
 |   |-- test_api_errors.py       # Error envelope and OpenAPI tests
 |   |-- test_database.py         # Unit tests (no PostgreSQL required)
 |   |-- test_gps_ingestion_api.py # GPS endpoint wiring (no PostgreSQL)
+|   |-- test_durable_gps_handler.py # PostgreSQL-then-Redis ordering and failures
 |   |-- test_gps_consumer_service.py # Dedup, retries and quarantine logic
 |   |-- test_gps_live_location_handler.py # Consumer→Redis outcomes and failures
 |   |-- test_gps_publish_service.py # Publish ordering and 503 mapping
@@ -169,7 +181,10 @@ fleetpulse/
 |       |-- test_gps_consumer_kafka.py # Consumer, offsets and DLQ (marked kafka)
 |       |-- test_gps_consumer_redis.py # Consumer→Redis flow (marked kafka_redis)
 |       |-- test_gps_kafka_broker.py # Real broker round trip (marked kafka)
+|       |-- test_gps_pipeline_smoke.py # API→Kafka→worker→PostgreSQL+Redis smoke
 |       |-- test_gps_publish_api.py  # 202/503 publication semantics
+|       |-- test_gps_telemetry_service.py # Durable insert/duplicate mapping
+|       |-- test_gps_worker_durability.py # Kafka+PostgreSQL+Redis guarantees
 |       |-- test_live_location_redis.py # Real Redis hashes, GEO, paging and freshness
 |       |-- test_live_location_api_redis.py # Read API smoke tests against Redis
 |       `-- test_models.py       # Constraints and relationship tests
@@ -484,13 +499,16 @@ How the simulation works:
 - Transport failures are logged and counted. The process exits with status `1`
   if any event could not be published.
 
-Known limitations as of Milestone 5C.1:
+Known limitations as of Milestone 7.2:
 
 - The HTTP ingestion endpoint validates an event and publishes it to Kafka
-  before answering `202`, but nothing consumes the topic yet and no GPS rows
-  are stored. A `202` is a broker acknowledgement, not a durability guarantee
-  in PostgreSQL (see "GPS ingestion" below); when Kafka is unavailable the
-  endpoint answers `503`, which the simulator counts as a failed publication.
+  before answering `202`. The standalone worker persists it asynchronously, so
+  a `202` is a broker acknowledgement, not a synchronous PostgreSQL durability
+  guarantee; `persisted` stays `false` (see "GPS ingestion" below). When Kafka
+  is unavailable the endpoint answers `503`, which the simulator counts as a
+  failed publication.
+- GPS history is not exposed through REST yet; replay/backfill, retention and
+  partitioning are not implemented.
 - There are no retries, backoff, batching, authentication or TLS client
   settings in the HTTP transport.
 - Vehicle discovery requires a running API and database. `--vehicle-id` allows
@@ -629,16 +647,18 @@ stack trace — those details stay in server-side logs.
 
 **`persisted: false` remains accurate.** A Kafka acknowledgement means the
 broker durably accepted the event under `acks=all`; it does *not* mean the
-event is stored in PostgreSQL. No GPS table or outbox exists yet
-(see "Kafka ingestion" below).
+event is already stored in PostgreSQL. Since Milestone 7.2 the worker inserts
+the event into `gps_telemetry`, but that happens asynchronously after the API
+has answered, so the synchronous response cannot promise persistence.
 
 ## Kafka ingestion (producer and consumer)
 
 Kafka is the hand-off point between the HTTP API and the processing stages of
 the platform: the API validates a GPS event and streams it into `gps.events`,
-and the standalone worker consumes that topic and projects each handled event
-into Redis live state. Geofencing, alerts, location APIs and durable GPS
-storage belong to later milestones.
+and the standalone worker consumes that topic, inserts each event into the
+durable `gps_telemetry` table and projects it into Redis live state. Geofencing,
+alerts, GPS history APIs, replay/backfill and retention belong to later
+milestones.
 
 ### Topic design
 
@@ -681,16 +701,16 @@ storage belong to later milestones.
 ### Acknowledgement is not persistence
 
 A `202` response means: *validated, published, broker-acknowledged*. It does
-not mean the event is queryable — there is no GPS table yet, and `persisted`
-stays `false`. If the broker is unavailable at any point, the API answers
-`503 service_unavailable` (the simulator counts it as a failed publication and
-exits non-zero); requests are not retried, buffered or queued by the API.
+not mean the event is queryable yet: the worker persists it asynchronously, so
+`persisted` stays `false` in the API response. If the broker is unavailable at
+any point, the API answers `503 service_unavailable` (the simulator counts it as
+a failed publication and exits non-zero); requests are not retried, buffered or
+queued by the API.
 
 ### Current limitations
 
-- The worker projects handled events into Redis and updates in-memory counters;
-  it does not persist GPS events in PostgreSQL.
-- GPS events are not persisted in PostgreSQL; `persisted` is always `false`.
+- The worker persists handled events into PostgreSQL and projects them into
+  Redis, but there is no GPS history REST API yet.
 - If the delivery timeout elapses, the API answers `503` (delivery not
   confirmed). The producer may still deliver that event once the broker
   recovers; idempotence prevents duplicates, but clients must treat `503` as
@@ -703,15 +723,17 @@ exits non-zero); requests are not retried, buffered or queued by the API.
 ## Kafka GPS consumer worker
 
 The consumer is an **independent process**, never started by the FastAPI
-lifespan. Since Milestone 6.2 it also requires Redis:
+lifespan. Since Milestone 7.2 it requires PostgreSQL (durable telemetry), Redis
+(live projection) and Kafka:
 
 ```powershell
-docker compose up -d kafka redis         # worker infrastructure
-python -m app.workers.gps_worker         # consumes until Ctrl+C / SIGTERM
+docker compose up -d postgres kafka redis   # worker infrastructure
+alembic upgrade head                        # gps_telemetry table
+python -m app.workers.gps_worker            # consumes until Ctrl+C / SIGTERM
 ```
 
-For the complete API → Kafka → worker → Redis flow, also start PostgreSQL and
-the API (`uvicorn app.main:app`) plus the simulator. Useful options:
+For the complete API → Kafka → worker → PostgreSQL + Redis flow, also start the
+API (`uvicorn app.main:app`) plus the simulator. Useful options:
 
 | Option              | Default | Purpose                                          |
 | ------------------- | ------- | ------------------------------------------------ |
@@ -720,44 +742,61 @@ the API (`uvicorn app.main:app`) plus the simulator. Useful options:
 
 Architecture: `app/infrastructure/kafka_consumer.py` owns fetching, manual
 offset commits and the DLQ producer; `app/services/gps_consumer.py` owns
-validation, deduplication, retries and the handler boundary;
-`app/services/live_location_handler.py` maps one validated event onto
-`LiveLocationService.update_from_event`; `app/workers/gps_worker.py` wires the
-transport, Redis client and handler together and handles signals. The worker
-creates exactly one `RedisClient`/connection pool per process, pings it during
-startup, and closes it on shutdown independently of the FastAPI lifespan. A
-missing Redis is a startup failure (exit code `1`), not a per-message surprise.
+validation, retries and the handler boundary;
+`app/services/durable_gps_handler.py` enforces PostgreSQL first and Redis
+second; `app/services/gps_telemetry.py` commits one event through the
+`GpsTelemetryRepository`; `app/services/live_location_handler.py` maps one
+validated event onto `LiveLocationService.update_from_event`; and
+`app/workers/gps_worker.py` wires the transport, database engine, Redis client
+and handlers together and handles signals.
 
-### Event processing and Redis outcomes
+The worker creates exactly one async SQLAlchemy engine/session factory and one
+`RedisClient`/connection pool per process. It checks PostgreSQL readiness before
+starting Redis, Kafka and the consumer, and disposes the engine, Redis client
+and DLQ producer on shutdown independently of the FastAPI lifespan. A missing
+PostgreSQL or Redis is a startup failure (exit code `1`), not a per-message
+surprise. No connection, engine or pool is created per event.
+
+### Event processing order and outcomes
 
 For each validated event the worker:
 
-1. checks the bounded in-memory deduplicator;
-2. calls `LiveLocationService`, whose repository runs the atomic Redis Lua
-   compare-and-set for the location hash and GEO index;
-3. marks the event as processed only after Redis reports success;
-4. lets the Kafka transport commit `record.offset + 1` afterwards.
+1. inserts the event into `gps_telemetry` with PostgreSQL
+   `INSERT ... ON CONFLICT (event_id) DO NOTHING` and commits the transaction;
+2. applies the event to Redis through `LiveLocationService`, whose repository
+   runs the atomic Lua compare-and-set for the location hash and GEO index;
+3. reports success to the Kafka transport only after both stores succeed;
+4. lets the transport commit `record.offset + 1` afterwards.
 
-| Result | Meaning | Kafka offset |
-| ------ | ------- | ------------ |
-| `applied` | A strictly newer observation was written to hash + GEO | Committed |
-| `duplicate` (Redis) | The same `event_id` is already stored; nothing is written | Committed |
-| `stale` | A newer `(recorded_at, event_id)` is already stored; nothing is written | Committed |
-| `duplicate` (in-memory) | The event ID is still in the process-local deduplicator; handler is skipped | Committed |
-| `redis_error` | Redis was unreachable, timed out or rejected the write (including OOM) | Not committed; retried, then DLQ |
+| Stage | Result | Meaning | Kafka offset |
+| ----- | ------ | ------- | ------------ |
+| PostgreSQL | `inserted` | A new durable row was committed | Continue to Redis |
+| PostgreSQL | `duplicate` | `event_id` already exists; no row changed | Continue to Redis (projection repair) |
+| PostgreSQL | failure | Connection, timeout or constraint error | Not committed; retried, then DLQ |
+| Redis | `applied` | A strictly newer observation was written to hash + GEO | Committed |
+| Redis | `duplicate` | The same `event_id` is already stored; nothing is written | Committed |
+| Redis | `stale` | A newer `(recorded_at, event_id)` is already stored; nothing is written | Committed |
+| Redis | failure | Redis was unreachable, timed out or rejected the write (including OOM) | Not committed; retried, then DLQ |
 
-Redis failures are translated to the retryable `GpsHandlerError` with
-`failure_kind="redis"`; they are never classified as invalid GPS payloads.
-They do not mark the event processed, do not commit the offset and do not
-overwrite live state. If the bounded retry budget is exhausted, the original
-payload is quarantined with `error.type="redis_error"`; the offset advances
-only after the DLQ broker acknowledgement.
+PostgreSQL failures are translated to the retryable `GpsHandlerError` with
+`failure_kind="postgres"` and `error.type="postgres_error"` in the DLQ. They
+stop processing before Redis is touched. Redis failures use
+`failure_kind="redis"` and `error.type="redis_error"`; they are never classified
+as invalid GPS payloads. If the bounded retry budget is exhausted, the original
+payload is quarantined and the offset advances only after the DLQ broker
+acknowledgement.
+
+A PostgreSQL duplicate never prevents the Redis step. That is what allows a
+redelivery after a durable commit to repair a lost or flushed live projection.
+Within one worker process the composite handler always runs PostgreSQL first on
+each retry; across restarts the durable primary key, not an in-memory cache, is
+the idempotency source.
 
 ### Consumer group and ordering
 
-- `KAFKA_CONSUMER_GROUP_ID` defaults to `fleetpulse-gps-processors`. Run one
-  worker locally; multiple instances would share partitions through normal
-  Kafka rebalancing (and would each need their own deduplication store).
+- `KAFKA_CONSUMER_GROUP_ID` defaults to `fleetpulse-gps-processors`. Multiple
+  worker instances can share partitions through normal Kafka rebalancing;
+  durable idempotency lives in PostgreSQL and is shared by all instances.
 - Messages are processed **one at a time**, and `max_poll_records=1` prevents
   concurrent handling inside a partition. Because producers key by
   `vehicle_id`, all events of a vehicle share a partition and keep their order.
@@ -769,34 +808,37 @@ only after the DLQ broker acknowledgement.
 
 - Automatic commits are disabled (`enable_auto_commit=False`). The worker
   commits `record.offset + 1` for the record's partition only after the service
-  reports success, an in-memory duplicate, or a dead-letter acknowledgement.
-- A failed Redis update or a failed DLQ publication never commits: the worker
-  logs the failure, exits non-zero after retries are exhausted, and Kafka
-  redelivers the message on restart.
+  reports success (PostgreSQL committed and Redis applied, duplicate or stale),
+  a PostgreSQL duplicate, or a dead-letter acknowledgement.
+- A failed PostgreSQL write, a failed Redis update or a failed DLQ publication
+  never commits: the worker retries, then dead-letters and commits only after
+  the DLQ acknowledges the original payload.
 - Processing is therefore **at-least-once**, not exactly-once. A crash between
-  the Redis write and the offset commit replays the event. The in-memory
-  deduplicator may suppress it, but after a restart the atomic Redis
-  compare-and-set is the final protection: the repeated event is reported as a
-  duplicate, the position does not regress, and the offset can be committed.
+  the PostgreSQL commit and the offset commit replays the event. The durable
+  primary key reports a duplicate, Redis still gets the chance to repair a
+  missing projection, and no second telemetry row is created.
 
-### In-memory deduplication (non-durable)
+### Durable idempotency (PostgreSQL)
 
-- `InMemoryEventDeduplicator` tracks `event_id` values in a bounded FIFO
-  (default 100,000) behind the replaceable `EventDeduplicator` protocol.
-- An ID is marked **only after** the handler succeeds, so a failed Redis write
-  is retried on redelivery instead of being skipped.
-- The state is process-local: it does **not** survive worker restarts and is
-  **not** shared between instances. After a restart (or FIFO eviction) a
-  redelivered event reaches Redis again. Redis/PostgreSQL deduplication is
-  intentionally out of scope because the atomic update already makes the
-  projection idempotent per event.
+- `gps_telemetry.event_id` is the primary key and therefore the durable
+  idempotency key. `GpsTelemetryRepository` uses PostgreSQL-native
+  `INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING event_id`, so a
+  duplicate leaves the transaction usable instead of poisoning it with a
+  duplicate-key exception.
+- The worker injects `NoopEventDeduplicator`: redeliveries are never suppressed
+  in memory, because PostgreSQL and Redis are the idempotent stores and a
+  suppressed redelivery could leave a missing Redis projection unrepaired.
+- `InMemoryEventDeduplicator` remains available behind the
+  `EventDeduplicator` protocol for other pipelines and unit tests, but it is not
+  the source of durable idempotency.
 
 ### Retries and dead-letter handling
 
 - Invalid JSON, an empty value, or a payload that fails `GpsEvent` validation
   is quarantined immediately (no handler call, no silent discard).
-- Handler failures, including Redis unavailability, timeouts and rejected
-  writes, are retried up to `KAFKA_MAX_PROCESSING_ATTEMPTS` (default `3`) with
+- Handler failures, including PostgreSQL unavailability, Redis unavailability,
+  timeouts and rejected writes, are retried up to
+  `KAFKA_MAX_PROCESSING_ATTEMPTS` (default `3`) with
   `KAFKA_RETRY_DELAY_SECONDS` (default `1.0`). Exhausted attempts are
   quarantined.
 - Quarantine publishes to `KAFKA_GPS_DLQ_TOPIC` (default `gps.events.dlq`) and
@@ -805,26 +847,31 @@ only after the DLQ broker acknowledgement.
 - The DLQ envelope carries `original_topic`, `original_partition`,
   `original_offset`, `original_timestamp_ms`, the original key (also used as
   the DLQ message key), `event_id` when known, the raw payload as UTF-8 or
-  base64 (`payload_encoding`), and `error: {type, message}`. Redis failures use
+  base64 (`payload_encoding`), and `error: {type, message}`. PostgreSQL
+  failures use `error.type="postgres_error"`, Redis failures
   `error.type="redis_error"`; messages stay log-safe and never include the
-  Redis URL or credentials.
+  database or Redis URL or credentials.
 
 ### Statistics and logging
 
-The worker summary distinguishes `received`, `processed`, `applied`,
+The worker summary distinguishes `received`, `processed`,
+`telemetry_inserted`, `telemetry_duplicates`, `telemetry_failures`, `applied`,
 `duplicates` (in-memory), `location_duplicates` (Redis), `stale`, `invalid`,
-`handler_failures`, `redis_failures`, `retries` and `quarantined`. Logs include
-the event ID and vehicle ID for handler outcomes; full GPS payloads are not
-logged. Prometheus metrics are intentionally deferred to a later milestone.
+`handler_failures`, `redis_failures`, `retries` and `quarantined`. Failure
+counters are per handler attempt, so a single message retried three times
+increments the relevant failure counter three times. Logs include the event ID
+and vehicle ID for handler outcomes; full GPS payloads, database URLs and Redis
+credentials are never logged. Prometheus metrics are intentionally deferred to
+a later milestone.
 
 ### Shutdown and logging
 
 `SIGINT` and `SIGTERM` set a stop event: the worker stops fetching, finishes
 and commits the record in flight, closes the consumer, DLQ producer and Redis
-client, and logs the counter summary. No consumer runs inside the API process,
-and the worker is not a Compose service because the repository has no
-application image (Compose provides PostgreSQL, Kafka and Redis; API, simulator
-and worker run on the host).
+client, disposes the SQLAlchemy engine, and logs the counter summary. No
+consumer runs inside the API process, and the worker is not a Compose service
+because the repository has no application image (Compose provides PostgreSQL,
+Kafka and Redis; API, simulator and worker run on the host).
 
 ## Redis live-location projection (Milestones 6.1–6.3)
 
@@ -1056,8 +1103,8 @@ but cannot reach PostgreSQL. Database errors are not exposed in the response.
 
 Unit tests do not require PostgreSQL, Kafka or Redis. The suite sets
 `KAFKA_ENABLED=false` and `REDIS_ENABLED=false` (see `tests/conftest.py`), and
-the default selection excludes the `integration`, `kafka`, `redis` and
-`kafka_redis` markers:
+the default selection excludes the `integration`, `kafka`, `redis`,
+`kafka_redis` and `kafka_postgres_redis` markers:
 
 ```powershell
 pytest
@@ -1069,31 +1116,34 @@ read APIs, consumer→Redis handler, worker lifecycle and simulator tests are
 unit tests and need no infrastructure:
 
 ```powershell
-pytest tests/test_gps_schema.py tests/test_gps_ingestion_api.py tests/test_kafka_publisher.py tests/test_gps_consumer_service.py tests/test_gps_live_location_handler.py tests/test_gps_worker_redis.py tests/test_kafka_consumer_infra.py tests/test_live_location.py tests/test_live_location_api.py tests/test_redis_infrastructure.py tests/test_lifespan_redis.py tests/test_simulator.py
+pytest tests/test_gps_schema.py tests/test_gps_ingestion_api.py tests/test_kafka_publisher.py tests/test_gps_consumer_service.py tests/test_durable_gps_handler.py tests/test_gps_live_location_handler.py tests/test_gps_worker_redis.py tests/test_kafka_consumer_infra.py tests/test_live_location.py tests/test_live_location_api.py tests/test_redis_infrastructure.py tests/test_lifespan_redis.py tests/test_simulator.py
 ```
 
 They cover valid and invalid events, coordinate and heading boundaries, naive
 timestamps, GPS endpoint payload validation and OpenAPI wiring, producer
 configuration (`acks=all`, idempotence, JSON payload, `vehicle_id` key, topic
 creation), publish ordering and failure mapping, consumer JSON/schema
-validation, in-memory deduplication (including not marking failures), bounded
-retries, dead-letter envelopes, manual offset commits and commit ordering,
+validation, deduplication (including not marking failures), bounded retries,
+dead-letter envelopes, manual offset commits and commit ordering, PostgreSQL-
+then-Redis handler ordering, durable outcome propagation and failure kinds,
 graceful shutdown, applied/duplicate/stale Redis outcomes, Redis connection,
 timeout and OOM failures becoming retryable errors, Redis failure leaving the
-offset uncommitted, worker Redis initialization/closure, Redis key namespacing,
-hash serialisation, atomic updates, duplicate and out-of-order handling, GEO
-lookups, staleness, Redis error translation, the Redis lifespan, deterministic
-event generation, seed reproducibility, route interpolation, unique event IDs,
-HTTP payloads, HTTP publisher success/failure reporting and simulator shutdown.
-The live-location unit tests use `fakeredis` (including Lua) and never need a
-server.
+offset uncommitted, worker database/Redis initialization and disposal, Redis
+key namespacing, hash serialisation, atomic updates, duplicate and out-of-order
+handling, GEO lookups, staleness, Redis error translation, the Redis lifespan,
+deterministic event generation, seed reproducibility, route interpolation,
+unique event IDs, HTTP payloads, HTTP publisher success/failure reporting and
+simulator shutdown. The live-location unit tests use `fakeredis` (including Lua)
+and never need a server.
 
 Integration tests require the Docker PostgreSQL service with migrations
 applied, and are marked `integration`; they fail (not skip) if PostgreSQL is
 unreachable. They cover REST CRUD, pagination and filtering, duplicate records,
 shipment transitions, valid and invalid assignments, inactive resources,
 concurrent assignment attempts, assignment history, double-ending, GPS
-ingestion business rules and transaction rollback:
+ingestion business rules, transaction rollback, durable telemetry mapping
+(including `speed_kmph` → `speed_kmh` and `schema_version`), PostgreSQL-native
+duplicate suppression, commit-before-return and retryable persistence failures:
 
 ```powershell
 docker compose up -d postgres
@@ -1128,16 +1178,33 @@ docker compose up -d redis
 pytest -m redis
 ```
 
-End-to-end consumer→Redis tests are marked `kafka_redis` and need **both**
-services. They publish through the existing producer, run the real worker
-components, verify the Redis hash and GEO index, cover newer/older/duplicate
-delivery, and prove that a Redis outage leaves the Kafka offset uncommitted
-until the event is safely dead-lettered. Each test uses an isolated topic, DLQ,
-consumer group and key namespace:
+End-to-end consumer→Redis tests are marked `kafka_redis` and need Kafka, a
+migrated PostgreSQL database and Redis. They publish through the existing
+producer, run the real worker components, verify the PostgreSQL row, Redis hash
+and GEO index, cover newer/older/duplicate delivery, and prove that a Redis
+outage after the durable commit leaves the Kafka offset uncommitted until the
+event is safely dead-lettered. Each test uses an isolated topic, DLQ, consumer
+group and key namespace:
 
 ```powershell
-docker compose up -d kafka redis
+docker compose up -d kafka postgres redis
+alembic upgrade head
 pytest -m kafka_redis
+```
+
+Critical cross-component durability tests are marked `kafka_postgres_redis`.
+They prove that PostgreSQL commits before the offset, that PostgreSQL failures
+keep the offset uncommitted during retries and only advance it after DLQ
+acknowledgement, that redelivery does not duplicate the row but does repair a
+missing Redis projection, and that multiple events preserve partition ordering
+in both stores. The suite also contains the API → Kafka → worker → PostgreSQL +
+Redis smoke test, which posts through the real endpoint and asserts that the
+same `event_id` exists in both stores:
+
+```powershell
+docker compose up -d kafka postgres redis
+alembic upgrade head
+pytest -m kafka_postgres_redis
 ```
 
 For safe migration verification, use a dedicated test database rather than one
@@ -1232,18 +1299,20 @@ GPS producer failed to start", the broker was unreachable when the API booted.
 
 **The GPS worker exits immediately or logs fetch failures**
 
-The worker requires Kafka **and** Redis even when the API runs with
-`KAFKA_ENABLED=false`/`REDIS_ENABLED=false`. Start both services and verify
-connectivity:
+The worker requires PostgreSQL, Kafka **and** Redis even when the API runs with
+`KAFKA_ENABLED=false`/`REDIS_ENABLED=false`. Start all three services, apply
+migrations and verify connectivity:
 
 ```powershell
-docker compose ps kafka redis
+docker compose ps postgres kafka redis
+alembic upgrade head
 python -m app.workers.gps_worker --log-level DEBUG
 ```
 
-Confirm `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_CONSUMER_GROUP_ID`,
+Confirm `DATABASE_URL`, `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_CONSUMER_GROUP_ID`,
 `KAFKA_GPS_TOPIC` and `REDIS_URL` match the running services. If startup fails
-with "Redis is unavailable", the worker exits with code `1` before fetching.
+with "PostgreSQL is unavailable" or "Redis is unavailable", the worker exits
+with code `1` before fetching.
 If the worker reports that a message could not be dead-lettered, check
 `KAFKA_GPS_DLQ_TOPIC`; the original offset is intentionally left uncommitted
 until the DLQ acknowledges it.
@@ -1270,14 +1339,16 @@ credentials.
   variables only.
 - The database engine and Redis client are each created once per application
   process and disposed during FastAPI shutdown. The standalone GPS worker owns
-  a separate Redis client and closes it on shutdown.
-- Authentication, durable GPS persistence, location history, geofencing,
-  alerts, ETA and Kubernetes remain out of scope. Milestones 5A–5C.2 provide
-  the GPS event contract, a simulator, an HTTP ingestion endpoint, a Kafka
-  producer and a standalone consumer worker: events are validated, published
-  to `gps.events` and consumed at-least-once, but no GPS rows are stored, so
-  `persisted` is always `false` in ingestion responses. The worker's
-  deduplication is in-memory only.
+  a separate SQLAlchemy engine and Redis client and disposes both on shutdown.
+- Authentication, GPS history REST APIs, replay/backfill, retention,
+  partitioning, geofencing, alerts, ETA and Kubernetes remain out of scope.
+  Milestones 5A–5C.2 provide the GPS event contract, simulator, HTTP ingestion,
+  Kafka producer and consumer worker. Milestone 7.1 adds the durable
+  `gps_telemetry` model and Milestone 7.2 persists each handled event there
+  before projecting it into Redis. Processing is at-least-once with idempotent
+  PostgreSQL writes and retryable Redis updates, not exactly-once. The API
+  still returns `persisted: false` because persistence happens asynchronously
+  in the worker.
 - Milestone 6.1 adds the Redis client, live-location repository and service;
   Milestone 6.2 connects the Kafka consumer to that service; Milestone 6.3
   exposes single, paginated and nearby read endpoints. Redis holds a

@@ -16,21 +16,32 @@ import asyncio
 import logging
 import signal
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.infrastructure.database import (
+    DatabaseUnavailableError,
+    create_engine,
+    create_session_factory,
+    ensure_database_ready,
+)
 from app.infrastructure.kafka_consumer import (
     KafkaDeadLetterPublisher,
     KafkaGpsConsumer,
 )
 from app.infrastructure.redis import RedisClient, RedisUnavailableError
 from app.repositories.live_location import LiveLocationRepository
+from app.services.durable_gps_handler import DurableGpsEventHandler
 from app.services.gps_consumer import (
     GpsConsumerError,
     GpsConsumerService,
-    InMemoryEventDeduplicator,
+    NoopEventDeduplicator,
 )
+from app.services.gps_telemetry import GpsTelemetryService
 from app.services.live_location import LiveLocationService
 from app.services.live_location_handler import LiveLocationGpsEventHandler
 
@@ -100,20 +111,30 @@ def _install_shutdown_handlers(stop_event: asyncio.Event) -> Callable[[], None]:
     return restore
 
 
-def build_worker(
-    settings: Settings,
-) -> tuple[
-    KafkaGpsConsumer,
-    KafkaDeadLetterPublisher,
-    GpsConsumerService,
-    RedisClient,
-]:
-    """Wire Kafka transport, Redis live state and the processing service.
+@dataclass(slots=True)
+class WorkerResources:
+    """Long-lived resources owned by one GPS worker process."""
 
-    Exactly one ``RedisClient`` and one connection pool are created for the
-    worker process. The client is returned so the worker can start (ping) and
-    close it independently of the FastAPI lifespan.
+    consumer: KafkaGpsConsumer
+    dead_letters: KafkaDeadLetterPublisher
+    service: GpsConsumerService
+    redis_client: RedisClient
+    engine: AsyncEngine
+    telemetry: GpsTelemetryService
+
+
+def build_worker(settings: Settings) -> WorkerResources:
+    """Wire Kafka, PostgreSQL, Redis and the processing service.
+
+    Exactly one database engine/session factory, one ``RedisClient`` and one
+    Kafka consumer are created for the worker process. The resources are
+    returned so the worker can start, stop and dispose them independently of
+    the FastAPI lifespan.
     """
+    engine = create_engine(settings)
+    session_factory = create_session_factory(engine)
+    telemetry = GpsTelemetryService(session_factory)
+
     dead_letters = KafkaDeadLetterPublisher(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         topic=settings.kafka_gps_dlq_topic,
@@ -130,9 +151,14 @@ def build_worker(
         stale_after_seconds=settings.redis_location_stale_after_seconds,
     )
     service = GpsConsumerService(
-        handler=LiveLocationGpsEventHandler(live_location),
+        handler=DurableGpsEventHandler(
+            telemetry,
+            LiveLocationGpsEventHandler(live_location),
+        ),
         dead_letter_publisher=dead_letters,
-        deduplicator=InMemoryEventDeduplicator(),
+        # PostgreSQL and Redis are idempotent; suppressing redeliveries in
+        # memory would prevent a missing Redis projection from being repaired.
+        deduplicator=NoopEventDeduplicator(),
         max_attempts=settings.kafka_max_processing_attempts,
         retry_delay_seconds=settings.kafka_retry_delay_seconds,
     )
@@ -145,11 +171,18 @@ def build_worker(
         poll_timeout_seconds=settings.kafka_consumer_poll_timeout_seconds,
         service=service,
     )
-    return consumer, dead_letters, service, redis_client
+    return WorkerResources(
+        consumer=consumer,
+        dead_letters=dead_letters,
+        service=service,
+        redis_client=redis_client,
+        engine=engine,
+        telemetry=telemetry,
+    )
 
 
 async def _run(args: argparse.Namespace, settings: Settings) -> int:
-    consumer, dead_letters, service, redis_client = build_worker(settings)
+    resources = build_worker(settings)
     stop_event = asyncio.Event()
     restore_handlers = _install_shutdown_handlers(stop_event)
 
@@ -169,12 +202,21 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
 
     exit_code = 0
     try:
-        # Redis must be ready before the first record is fetched: a missing
-        # live-state store is a startup failure, not a per-message surprise.
-        await redis_client.start()
-        await dead_letters.start()
-        await consumer.start()
-        await consumer.run(stop_event)
+        # Both durable and live stores must be ready before the first record is
+        # fetched: a missing backend is a startup failure, not a per-message
+        # surprise.
+        await ensure_database_ready(resources.engine)
+        await resources.redis_client.start()
+        await resources.dead_letters.start()
+        await resources.consumer.start()
+        await resources.consumer.run(stop_event)
+    except DatabaseUnavailableError as exc:
+        logger.error(
+            "GPS worker cannot start because PostgreSQL is unavailable (%s); "
+            "verify DATABASE_URL and 'docker compose up -d postgres'",
+            type(exc).__name__,
+        )
+        exit_code = 1
     except GpsConsumerError as exc:
         logger.error("GPS worker stopped after a failure: %s", exc)
         exit_code = 1
@@ -188,11 +230,12 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     finally:
         if duration_timer is not None:
             duration_timer.cancel()
-        await consumer.stop()
-        await dead_letters.close()
-        await redis_client.close()
+        await resources.consumer.stop()
+        await resources.dead_letters.close()
+        await resources.redis_client.close()
+        await resources.engine.dispose()
         restore_handlers()
-        logger.info("GPS worker finished: %s", service.stats.summary())
+        logger.info("GPS worker finished: %s", resources.service.stats.summary())
 
     return exit_code
 

@@ -1,0 +1,71 @@
+"""Database helpers shared by the Kafka worker integration tests."""
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.models import GpsTelemetry, Shipment, Vehicle
+from app.models.enums import ShipmentStatus, VehicleStatus
+
+
+def unique(prefix: str) -> str:
+    """Return a unique value so tests do not depend on an empty database."""
+    return f"{prefix}-{uuid4().hex[:12]}"
+
+
+async def create_vehicle_record(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> UUID:
+    """Insert and commit an active vehicle, returning its id."""
+    async with session_factory() as session:
+        vehicle = Vehicle(
+            registration_number=unique("REG"),
+            vehicle_type="van",
+            status=VehicleStatus.ACTIVE,
+            device_id=unique("DEV"),
+        )
+        session.add(vehicle)
+        await session.commit()
+        await session.refresh(vehicle)
+        return vehicle.id
+
+
+async def create_shipment_record(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> UUID:
+    """Insert and commit a shipment, returning its id."""
+    async with session_factory() as session:
+        shipment = Shipment(
+            reference=unique("SHP"),
+            origin={"city": "Berlin", "latitude": 52.52, "longitude": 13.405},
+            destination={"city": "Hamburg", "latitude": 53.551, "longitude": 9.993},
+            status=ShipmentStatus.CREATED,
+            expected_delivery_at=datetime.now(UTC) + timedelta(hours=4),
+        )
+        session.add(shipment)
+        await session.commit()
+        await session.refresh(shipment)
+        return shipment.id
+
+
+async def telemetry_count(
+    session_factory: async_sessionmaker[AsyncSession],
+    event_id: UUID,
+) -> int:
+    """Count durable rows for one event id."""
+    async with session_factory() as session:
+        result = await session.execute(
+            select(func.count()).select_from(GpsTelemetry).where(GpsTelemetry.event_id == event_id)
+        )
+        return int(result.scalar_one())
+
+
+async def telemetry_row(
+    session_factory: async_sessionmaker[AsyncSession],
+    event_id: UUID,
+) -> GpsTelemetry | None:
+    """Load one durable telemetry row, or ``None``."""
+    async with session_factory() as session:
+        return await session.get(GpsTelemetry, event_id)

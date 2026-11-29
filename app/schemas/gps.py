@@ -6,6 +6,7 @@ consumer and validated in exactly the same way.
 """
 
 from datetime import UTC, datetime
+from enum import StrEnum
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -13,6 +14,13 @@ from pydantic import BaseModel, Field, field_validator
 from app.schemas.common import RequestModel
 
 GPS_SCHEMA_VERSION = "1.0"
+
+
+class GpsTelemetryOutcome(StrEnum):
+    """Result of a durable GPS telemetry insert attempt."""
+
+    INSERTED = "inserted"
+    DUPLICATE = "duplicate"
 
 
 def _normalise_recorded_at(value: datetime) -> datetime:

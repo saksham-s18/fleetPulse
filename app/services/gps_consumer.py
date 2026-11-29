@@ -27,7 +27,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
-from app.schemas.gps import GpsEvent
+from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -69,22 +69,37 @@ class GpsHandlerOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class GpsHandlerResult:
-    """Optional handler result used to refine processing statistics."""
+    """Optional handler result used to refine processing statistics.
+
+    ``telemetry_outcome`` is populated by handlers that durably persist the
+    event before projecting it. It is retained on the result so the consumer
+    can count an insert even when the later Redis step succeeds or fails.
+    """
 
     outcome: GpsHandlerOutcome
+    telemetry_outcome: GpsTelemetryOutcome | None = None
 
 
 class GpsHandlerError(Exception):
     """A retryable downstream failure raised by an event handler.
 
     ``failure_kind`` lets the consumer service distinguish, for example, a
-    Redis projection failure from a generic handler bug without importing
-    transport-specific exception types. The message must stay log-safe.
+    Redis projection failure from a PostgreSQL persistence failure without
+    importing transport-specific exception types. ``telemetry_outcome`` is
+    carried when persistence succeeded but a later step failed, so retry
+    statistics remain accurate. The message must stay log-safe.
     """
 
-    def __init__(self, message: str, *, failure_kind: str = "handler") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_kind: str = "handler",
+        telemetry_outcome: GpsTelemetryOutcome | None = None,
+    ) -> None:
         super().__init__(message)
         self.failure_kind = failure_kind
+        self.telemetry_outcome = telemetry_outcome
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +143,9 @@ class GpsConsumerStats:
 
     received: int = 0
     processed: int = 0
+    telemetry_inserted: int = 0
+    telemetry_duplicates: int = 0
+    telemetry_failures: int = 0
     applied: int = 0
     duplicates: int = 0
     location_duplicates: int = 0
@@ -142,6 +160,9 @@ class GpsConsumerStats:
         """Return a single-line, log-friendly counter summary."""
         return (
             f"received={self.received} processed={self.processed} "
+            f"telemetry_inserted={self.telemetry_inserted} "
+            f"telemetry_duplicates={self.telemetry_duplicates} "
+            f"telemetry_failures={self.telemetry_failures} "
             f"applied={self.applied} duplicates={self.duplicates} "
             f"location_duplicates={self.location_duplicates} stale={self.stale} "
             f"invalid={self.invalid} handler_failures={self.handler_failures} "
@@ -214,6 +235,22 @@ class InMemoryEventDeduplicator:
         return len(self._seen)
 
 
+class NoopEventDeduplicator:
+    """Never suppress a delivery.
+
+    Durable idempotency belongs to PostgreSQL and the Redis projection. The
+    worker uses this implementation so a redelivered event always reaches both
+    stores and can repair a missing live-location projection.
+    """
+
+    async def seen(self, event_id: UUID) -> bool:
+        del event_id
+        return False
+
+    async def mark(self, event_id: UUID) -> None:
+        del event_id
+
+
 class GpsConsumerService:
     """Decode, deduplicate, handle and quarantine one message at a time."""
 
@@ -272,8 +309,12 @@ class GpsConsumerService:
             except Exception as exc:  # explicit handler boundary: retry/quarantine
                 last_error = exc
                 self.stats.handler_failures += 1
-                if isinstance(exc, GpsHandlerError) and exc.failure_kind == "redis":
-                    self.stats.redis_failures += 1
+                if isinstance(exc, GpsHandlerError):
+                    self._record_telemetry_outcome(exc.telemetry_outcome)
+                    if exc.failure_kind == "redis":
+                        self.stats.redis_failures += 1
+                    elif exc.failure_kind == "postgres":
+                        self.stats.telemetry_failures += 1
                 logger.warning(
                     "GPS event %s for vehicle %s handler attempt %d/%d failed (%s)",
                     event.event_id,
@@ -293,6 +334,7 @@ class GpsConsumerService:
             await self._deduplicator.mark(event.event_id)
             self.stats.processed += 1
             if handler_result is not None:
+                self._record_telemetry_outcome(handler_result.telemetry_outcome)
                 if handler_result.outcome is GpsHandlerOutcome.APPLIED:
                     self.stats.applied += 1
                 elif handler_result.outcome is GpsHandlerOutcome.DUPLICATE:
@@ -323,6 +365,13 @@ class GpsConsumerService:
             event_id=event.event_id,
         )
         return ConsumeResult(GpsConsumeOutcome.QUARANTINED, event.event_id)
+
+    def _record_telemetry_outcome(self, outcome: GpsTelemetryOutcome | None) -> None:
+        """Count a durable persistence outcome reported by the handler."""
+        if outcome is GpsTelemetryOutcome.INSERTED:
+            self.stats.telemetry_inserted += 1
+        elif outcome is GpsTelemetryOutcome.DUPLICATE:
+            self.stats.telemetry_duplicates += 1
 
     async def _quarantine(
         self,

@@ -91,6 +91,23 @@ async def get_db_session(
             raise
 
 
+class DatabaseUnavailableError(Exception):
+    """Raised when PostgreSQL cannot be reached during startup.
+
+    Messages stay safe for logs: no URL, credentials or driver internals. The
+    original exception is retained only as a cause.
+    """
+
+
+async def ensure_database_ready(engine: AsyncEngine) -> None:
+    """Execute a trivial query or raise :class:`DatabaseUnavailableError`."""
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except (SQLAlchemyError, OSError, TimeoutError) as exc:
+        raise DatabaseUnavailableError("database readiness check failed") from exc
+
+
 async def check_database(engine: AsyncEngine) -> bool:
     """Return ``True`` when PostgreSQL answers a simple query.
 
@@ -98,9 +115,12 @@ async def check_database(engine: AsyncEngine) -> bool:
     driver details never leak into logs or health responses.
     """
     try:
-        async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
-    except (SQLAlchemyError, OSError, TimeoutError) as exc:
-        logger.warning("Database readiness check failed (%s)", type(exc).__name__)
+        await ensure_database_ready(engine)
+    except DatabaseUnavailableError as exc:
+        cause = exc.__cause__
+        logger.warning(
+            "Database readiness check failed (%s)",
+            type(cause if cause is not None else exc).__name__,
+        )
         return False
     return True
