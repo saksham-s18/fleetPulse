@@ -12,6 +12,7 @@ from app.repositories.live_location import LiveLocationRepository
 from app.services.assignment import AssignmentService
 from app.services.driver import DriverService
 from app.services.gps import GpsIngestService
+from app.services.gps_history import GpsHistoryService
 from app.services.gps_publisher import GpsEventPublisher
 from app.services.live_location import LiveLocationService
 from app.services.shipment import ShipmentService
@@ -34,6 +35,10 @@ def get_shipment_service(session: SessionDep) -> ShipmentService:
 
 def get_assignment_service(session: SessionDep) -> AssignmentService:
     return AssignmentService(session)
+
+
+def get_gps_history_service(session: SessionDep) -> GpsHistoryService:
+    return GpsHistoryService(session)
 
 
 def get_gps_publisher(request: Request) -> GpsEventPublisher:
@@ -78,6 +83,7 @@ VehicleServiceDep = Annotated[VehicleService, Depends(get_vehicle_service)]
 DriverServiceDep = Annotated[DriverService, Depends(get_driver_service)]
 ShipmentServiceDep = Annotated[ShipmentService, Depends(get_shipment_service)]
 AssignmentServiceDep = Annotated[AssignmentService, Depends(get_assignment_service)]
+GpsHistoryServiceDep = Annotated[GpsHistoryService, Depends(get_gps_history_service)]
 GpsEventPublisherDep = Annotated[GpsEventPublisher, Depends(get_gps_publisher)]
 GpsIngestServiceDep = Annotated[GpsIngestService, Depends(get_gps_ingest_service)]
 RedisClientDep = Annotated[Redis, Depends(get_redis_client)]

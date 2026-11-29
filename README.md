@@ -38,10 +38,12 @@ repository currently contains these milestones:
   event is inserted idempotently before the Redis projection, offsets advance
   only after both stores succeed, and redelivery repairs a missing projection
   without duplicating the durable row.
+- **Milestone 7.3** — durable GPS history REST APIs: vehicle and shipment
+  history read exclusively from PostgreSQL with inclusive time filters,
+  deterministic `recorded_at`/`event_id` ordering and stable pagination.
 
-Authentication, GPS history REST APIs, replay/backfill, retention,
-partitioning, geofencing and Kubernetes manifests remain intentionally out of
-scope.
+Authentication, replay/backfill, retention, partitioning, geofencing and
+Kubernetes manifests remain intentionally out of scope.
 
 ## Technology stack
 
@@ -113,7 +115,7 @@ fleetpulse/
 |   |   |-- assignment.py        # Assignment queries and active checks
 |   |   |-- driver.py
 |   |   |-- errors.py            # Integrity-error translation
-|   |   |-- gps_telemetry.py     # Idempotent INSERT ... ON CONFLICT DO NOTHING
+|   |   |-- gps_telemetry.py     # Idempotent inserts + PostgreSQL history queries
 |   |   |-- live_location.py     # Redis hashes, GEO index and atomic update
 |   |   |-- shipment.py
 |   |   `-- vehicle.py
@@ -123,6 +125,7 @@ fleetpulse/
 |   |   |-- driver.py
 |   |   |-- errors.py
 |   |   |-- gps.py               # Broker-independent GpsEvent contract
+|   |   |-- gps_history.py       # History query and telemetry response models
 |   |   |-- health.py
 |   |   |-- live_location.py     # Latest-location and GEO result models
 |   |   |-- shipment.py
@@ -134,6 +137,7 @@ fleetpulse/
 |   |   |-- durable_gps_handler.py # PostgreSQL first, then Redis projection
 |   |   |-- gps.py               # GPS ingestion: validate, then publish
 |   |   |-- gps_consumer.py      # Dedup, retries and quarantine pipeline
+|   |   |-- gps_history.py       # PostgreSQL-only history reads and 404 rules
 |   |   |-- gps_publisher.py     # GpsEventPublisher protocol and errors
 |   |   |-- gps_telemetry.py     # Commit-before-success persistence service
 |   |   |-- live_location.py     # Validation, mapping and staleness
@@ -158,6 +162,7 @@ fleetpulse/
 |   |-- test_gps_consumer_service.py # Dedup, retries and quarantine logic
 |   |-- test_gps_live_location_handler.py # Consumer→Redis outcomes and failures
 |   |-- test_gps_publish_service.py # Publish ordering and 503 mapping
+|   |-- test_gps_history_schema.py # History query validation and serialisation
 |   |-- test_gps_schema.py       # GPS contract validation tests
 |   |-- test_gps_worker_redis.py # Worker Redis/Kafka lifecycle (no broker)
 |   |-- test_health.py           # Unit tests (no PostgreSQL required)
@@ -177,6 +182,7 @@ fleetpulse/
 |       |-- test_api.py          # REST API tests against real PostgreSQL
 |       |-- test_assignment_concurrency.py
 |       |-- test_database.py     # Real PostgreSQL integration tests
+|       |-- test_gps_history.py   # Repository + REST history against PostgreSQL
 |       |-- test_gps_ingestion.py # GPS ingestion rules against PostgreSQL
 |       |-- test_gps_consumer_kafka.py # Consumer, offsets and DLQ (marked kafka)
 |       |-- test_gps_consumer_redis.py # Consumer→Redis flow (marked kafka_redis)
@@ -507,7 +513,7 @@ Known limitations as of Milestone 7.2:
   guarantee; `persisted` stays `false` (see "GPS ingestion" below). When Kafka
   is unavailable the endpoint answers `503`, which the simulator counts as a
   failed publication.
-- GPS history is not exposed through REST yet; replay/backfill, retention and
+- GPS history is read-only and paginated; replay/backfill, retention and
   partitioning are not implemented.
 - There are no retries, backoff, batching, authentication or TLS client
   settings in the HTTP transport.
@@ -527,6 +533,7 @@ All business endpoints are versioned under `/api/v1`. List endpoints accept
 | POST   | `/api/v1/vehicles`                        | Create a vehicle                             |
 | GET    | `/api/v1/vehicles`                        | List vehicles; filter `status`, `vehicle_type` |
 | GET    | `/api/v1/vehicles/{vehicle_id}`           | Get a vehicle                                |
+| GET    | `/api/v1/vehicles/{vehicle_id}/locations/history` | Vehicle GPS history from PostgreSQL |
 | PATCH  | `/api/v1/vehicles/{vehicle_id}`           | Update a vehicle                             |
 | PATCH  | `/api/v1/vehicles/{vehicle_id}/status`    | Change vehicle status                        |
 | POST   | `/api/v1/drivers`                         | Create a driver                              |
@@ -537,6 +544,7 @@ All business endpoints are versioned under `/api/v1`. List endpoints accept
 | POST   | `/api/v1/shipments`                       | Create a shipment                            |
 | GET    | `/api/v1/shipments`                       | List shipments; filter `status`              |
 | GET    | `/api/v1/shipments/{shipment_id}`         | Get a shipment                               |
+| GET    | `/api/v1/shipments/{shipment_id}/locations/history` | Shipment GPS history from PostgreSQL |
 | PATCH  | `/api/v1/shipments/{shipment_id}`         | Update a shipment                            |
 | PATCH  | `/api/v1/shipments/{shipment_id}/status`  | Apply an allowed status transition           |
 | POST   | `/api/v1/assignments`                     | Assign a vehicle and driver to a shipment    |
@@ -657,8 +665,7 @@ Kafka is the hand-off point between the HTTP API and the processing stages of
 the platform: the API validates a GPS event and streams it into `gps.events`,
 and the standalone worker consumes that topic, inserts each event into the
 durable `gps_telemetry` table and projects it into Redis live state. Geofencing,
-alerts, GPS history APIs, replay/backfill and retention belong to later
-milestones.
+alerts, replay/backfill and retention belong to later milestones.
 
 ### Topic design
 
@@ -710,7 +717,7 @@ queued by the API.
 ### Current limitations
 
 - The worker persists handled events into PostgreSQL and projects them into
-  Redis, but there is no GPS history REST API yet.
+  Redis. Historical reads are exposed by the GPS history API documented below.
 - If the delivery timeout elapses, the API answers `503` (delivery not
   confirmed). The producer may still deliver that event once the broker
   recovers; idempotence prevents duplicates, but clients must treat `503` as
@@ -884,7 +891,8 @@ source of truth.
 Milestone 6.1 introduced the repository, service and atomic update contract.
 Milestone 6.2 connects the standalone Kafka worker to
 `LiveLocationService.update_from_event`. Milestone 6.3 adds the read endpoints
-documented above. PostgreSQL GPS persistence still does not exist.
+documented above. Durable PostgreSQL persistence (Milestone 7.2) and the
+PostgreSQL-only history API (Milestone 7.3) are documented separately.
 
 ### Key naming and data structures
 
@@ -1071,8 +1079,104 @@ Malformed hashes encountered during a page or nearby scan are logged and
 skipped; a corrupt hash requested directly returns `503` instead of pretending
 the vehicle is unknown. Redis is required for these reads: if it is unavailable
 the API answers `503` with the standard envelope and no Redis internals. The
-live projection is rebuildable and is not the source of truth; history,
-geofencing, alerts and ETA features are later milestones.
+live projection is rebuildable and is not the source of truth; geofencing,
+alerts and ETA features are later milestones.
+
+## GPS history API (Milestone 7.3)
+
+Two read-only endpoints expose durable GPS telemetry. They query **PostgreSQL
+only** and never read the Redis live-location projection:
+
+| Method | Path                                                   | Purpose                          |
+| ------ | ------------------------------------------------------ | -------------------------------- |
+| GET    | `/api/v1/vehicles/{vehicle_id}/locations/history`      | History for one vehicle          |
+| GET    | `/api/v1/shipments/{shipment_id}/locations/history`    | History for one shipment         |
+
+This is the key split between the two location APIs:
+
+- **Live location** (`/api/v1/locations...`) answers "where is the vehicle
+  now?" from the Redis projection and can return `503` when Redis is
+  unavailable.
+- **History** (`.../locations/history`) answers "where was it between these
+  timestamps?" from the durable `gps_telemetry` table in PostgreSQL. It does not
+  contact Redis at all, so historical reads keep working when Redis is down.
+
+### Query parameters
+
+Both endpoints accept the same parameters:
+
+| Parameter   | Default | Rules                                                        |
+| ----------- | ------- | ------------------------------------------------------------ |
+| `from`      | —       | Optional inclusive lower bound for `recorded_at`             |
+| `to`        | —       | Optional inclusive upper bound for `recorded_at`             |
+| `page`      | `1`     | Integer, minimum `1`                                         |
+| `page_size` | `50`    | Integer, minimum `1`, maximum `200`                          |
+| `sort`      | `desc`  | `desc` (newest first) or `asc` (oldest first)                |
+
+`from` and `to` must be ISO 8601 timestamps **with a timezone offset**. They are
+normalised to UTC before querying, and both bounds are inclusive. Naive
+timestamps and ranges where `from` is later than `to` are rejected with `422`.
+
+Ordering is deterministic: `recorded_at` first, then `event_id` as the
+tie-breaker, in the requested direction. Pagination therefore stays stable for
+an unchanged dataset, including when several observations share the same
+timestamp.
+
+### Examples
+
+```powershell
+# Newest-first default page for a vehicle
+curl.exe "http://127.0.0.1:8000/api/v1/vehicles/0b6f2c9a-1d2e-4f3a-8b7c-9d0e1f2a3b4c/locations/history"
+
+# Inclusive UTC time window, oldest first, second page
+curl.exe "http://127.0.0.1:8000/api/v1/vehicles/0b6f2c9a-1d2e-4f3a-8b7c-9d0e1f2a3b4c/locations/history?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z&sort=asc&page=2&page_size=100"
+
+# History associated with a shipment
+curl.exe "http://127.0.0.1:8000/api/v1/shipments/7c9e6679-7425-40de-944b-e07fc1f90ae7/locations/history?page_size=20"
+```
+
+### Response shape
+
+History uses the same pagination envelope as the other list endpoints:
+`items`, `total`, `page`, `page_size` and `pages`. Each item contains only
+public telemetry fields; ORM objects are never exposed.
+
+```json
+{
+  "items": [
+    {
+      "event_id": "6f1c2b1e-9f7a-4b1a-9c2d-3a4b5c6d7e8f",
+      "vehicle_id": "0b6f2c9a-1d2e-4f3a-8b7c-9d0e1f2a3b4c",
+      "shipment_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      "latitude": 52.520008,
+      "longitude": 13.404954,
+      "speed_kmh": 42.5,
+      "heading": 90.0,
+      "recorded_at": "2026-01-01T12:00:00Z",
+      "received_at": "2026-01-01T12:00:02Z",
+      "schema_version": "1.0"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 50,
+  "pages": 1
+}
+```
+
+`total` is computed by a PostgreSQL `COUNT` using exactly the same entity and
+time filters as the page query. The page query applies `ORDER BY recorded_at,
+event_id` with `OFFSET`/`LIMIT`; it never loads the full history into Python.
+Vehicle queries use `ix_gps_telemetry_vehicle_recorded_at` and shipment queries
+use the partial `ix_gps_telemetry_shipment_recorded_at` index.
+
+### Errors
+
+| Condition                                      | Status | Error code         |
+| ---------------------------------------------- | ------ | ------------------ |
+| Unknown vehicle or shipment                    | `404`  | `not_found`        |
+| Invalid UUID, timestamp, range, page or sort   | `422`  | `validation_error` |
+| Entity exists but has no telemetry             | `200`  | — (empty `items`)  |
 
 ## Run the application
 
@@ -1340,15 +1444,16 @@ credentials.
 - The database engine and Redis client are each created once per application
   process and disposed during FastAPI shutdown. The standalone GPS worker owns
   a separate SQLAlchemy engine and Redis client and disposes both on shutdown.
-- Authentication, GPS history REST APIs, replay/backfill, retention,
-  partitioning, geofencing, alerts, ETA and Kubernetes remain out of scope.
-  Milestones 5A–5C.2 provide the GPS event contract, simulator, HTTP ingestion,
-  Kafka producer and consumer worker. Milestone 7.1 adds the durable
-  `gps_telemetry` model and Milestone 7.2 persists each handled event there
-  before projecting it into Redis. Processing is at-least-once with idempotent
-  PostgreSQL writes and retryable Redis updates, not exactly-once. The API
-  still returns `persisted: false` because persistence happens asynchronously
-  in the worker.
+- Authentication, replay/backfill, retention, partitioning, geofencing, alerts,
+  ETA and Kubernetes remain out of scope. Milestones 5A–5C.2 provide the GPS
+  event contract, simulator, HTTP ingestion, Kafka producer and consumer
+  worker. Milestone 7.1 adds the durable `gps_telemetry` model and Milestone 7.2
+  persists each handled event there before projecting it into Redis. Milestone
+  7.3 exposes PostgreSQL-only vehicle and shipment history endpoints with
+  inclusive time filters and stable pagination. Processing is at-least-once
+  with idempotent PostgreSQL writes and retryable Redis updates, not
+  exactly-once. The API still returns `persisted: false` because persistence
+  happens asynchronously in the worker.
 - Milestone 6.1 adds the Redis client, live-location repository and service;
   Milestone 6.2 connects the Kafka consumer to that service; Milestone 6.3
   exposes single, paginated and nearby read endpoints. Redis holds a

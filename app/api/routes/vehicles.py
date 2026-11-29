@@ -5,9 +5,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, status
 
-from app.api.dependencies import VehicleServiceDep
+from app.api.dependencies import GpsHistoryServiceDep, VehicleServiceDep
 from app.models.enums import VehicleStatus
 from app.schemas.common import Page
+from app.schemas.errors import ErrorResponse
+from app.schemas.gps_history import GpsHistoryQuery, GpsTelemetryRead
 from app.schemas.vehicle import (
     VehicleCreate,
     VehicleRead,
@@ -16,6 +18,11 @@ from app.schemas.vehicle import (
 )
 
 router = APIRouter(prefix="/vehicles", tags=["vehicles"])
+
+_HISTORY_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
+    404: {"model": ErrorResponse, "description": "The vehicle does not exist."},
+    422: {"model": ErrorResponse, "description": "A path or query parameter failed validation."},
+}
 
 
 @router.post(
@@ -61,6 +68,20 @@ async def get_vehicle(
     service: VehicleServiceDep,
 ) -> VehicleRead:
     return await service.get(vehicle_id)
+
+
+@router.get(
+    "/{vehicle_id}/locations/history",
+    response_model=Page[GpsTelemetryRead],
+    summary="Get a vehicle's GPS history",
+    responses=_HISTORY_ERROR_RESPONSES,
+)
+async def get_vehicle_location_history(
+    vehicle_id: UUID,
+    query: Annotated[GpsHistoryQuery, Query()],
+    service: GpsHistoryServiceDep,
+) -> Page[GpsTelemetryRead]:
+    return await service.for_vehicle(vehicle_id, query)
 
 
 @router.patch(
