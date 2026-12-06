@@ -51,6 +51,19 @@ class LiveLocationStoreError(Exception):
     """
 
 
+class LiveLocationRejectedError(LiveLocationStoreError):
+    """Raised for an observation Redis can never store, regardless of outages.
+
+    Retrying cannot succeed, so callers may skip the event instead of failing
+    the whole run. The durable PostgreSQL row is unaffected.
+    """
+
+
+#: Redis GEO indexes only accept latitudes inside the Web Mercator range.
+#: Wider values are valid GPS data but cannot be stored in the GEO index.
+GEO_MAX_LATITUDE = 85.05112878
+
+
 @dataclass(frozen=True, slots=True)
 class LiveLocationKeys:
     """Deterministic key names for one namespace prefix."""
@@ -100,6 +113,7 @@ if existing_ms then
   end
 end
 
+redis.call('GEOADD', KEYS[2], ARGV[5], ARGV[4], ARGV[1])
 redis.call('HSET', KEYS[1],
   'vehicle_id', ARGV[1],
   'event_id', ARGV[2],
@@ -112,7 +126,6 @@ redis.call('HSET', KEYS[1],
   'received_at', ARGV[9],
   'received_at_ms', ARGV[10],
   'shipment_id', ARGV[11])
-redis.call('GEOADD', KEYS[2], ARGV[5], ARGV[4], ARGV[1])
 return 1
 """
 
@@ -211,6 +224,10 @@ class LiveLocationRepository:
         equal timestamp whose ``event_id`` loses the deterministic tie-break)
         returns :attr:`LocationUpdateOutcome.STALE`. Neither mutates Redis.
         """
+        if abs(location.latitude) > GEO_MAX_LATITUDE:
+            raise LiveLocationRejectedError(
+                f"latitude is outside the Redis GEO range of +/-{GEO_MAX_LATITUDE}"
+            )
         fields = serialize_location(location)
         arguments = [
             fields["vehicle_id"],

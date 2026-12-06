@@ -17,7 +17,9 @@ from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.repositories.live_location import (
+    GEO_MAX_LATITUDE,
     LiveLocationKeys,
+    LiveLocationRejectedError,
     LiveLocationRepository,
     LiveLocationStoreError,
     deserialize_location,
@@ -462,3 +464,49 @@ async def test_repository_skips_malformed_hashes_in_pages(
     assert await repository.count_indexed() == 2
     page = await repository.page_indexed(offset=0, limit=10)
     assert [record.vehicle_id for record in page] == [valid.vehicle_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latitude", [GEO_MAX_LATITUDE + 0.001, -89.0, 90.0])
+async def test_latitude_outside_the_geo_range_is_rejected_without_writing(
+    latitude: float,
+) -> None:
+    """Redis GEO cannot index polar latitudes; reject before any Redis I/O."""
+    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    repository = LiveLocationRepository(cast(Redis, client), prefix=PREFIX)
+    vehicle_id = uuid4()
+    write = LiveLocationWrite(
+        vehicle_id=vehicle_id,
+        event_id=uuid4(),
+        latitude=latitude,
+        longitude=10.0,
+        speed_kmh=1.0,
+        heading=None,
+        recorded_at=RECORDED_AT,
+        received_at=RECORDED_AT,
+    )
+
+    with pytest.raises(LiveLocationRejectedError):
+        await repository.apply(write)
+
+    assert await client.keys("*") == []
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_latitude_at_the_geo_limit_is_accepted() -> None:
+    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    repository = LiveLocationRepository(cast(Redis, client), prefix=PREFIX)
+    write = LiveLocationWrite(
+        vehicle_id=uuid4(),
+        event_id=uuid4(),
+        latitude=GEO_MAX_LATITUDE,
+        longitude=10.0,
+        speed_kmh=1.0,
+        heading=None,
+        recorded_at=RECORDED_AT,
+        received_at=RECORDED_AT,
+    )
+
+    assert await repository.apply(write) is LocationUpdateOutcome.APPLIED
+    await client.aclose()

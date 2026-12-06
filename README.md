@@ -42,7 +42,11 @@ repository currently contains these milestones:
   history read exclusively from PostgreSQL with inclusive time filters,
   deterministic `recorded_at`/`event_id` ordering and stable pagination.
 
-Authentication, replay/backfill, retention, partitioning, geofencing and
+- **Milestone 7.4** — a standalone replay worker that re-applies durable
+  PostgreSQL telemetry to the Redis live-location projection (incremental
+  repair; see [GPS replay worker](#gps-replay-worker-milestone-74)).
+
+Authentication, full projection rebuild, retention, partitioning, geofencing and
 Kubernetes manifests remain intentionally out of scope.
 
 ## Technology stack
@@ -149,6 +153,7 @@ fleetpulse/
 |   |   `-- vehicle.py
 |   `-- workers/
 |       |-- __init__.py
+|       |-- gps_replay.py        # python -m app.workers.gps_replay
 |       `-- gps_worker.py        # python -m app.workers.gps_worker
 |-- alembic/
 |   |-- env.py                   # Async migration environment
@@ -513,8 +518,8 @@ Known limitations as of Milestone 7.2:
   guarantee; `persisted` stays `false` (see "GPS ingestion" below). When Kafka
   is unavailable the endpoint answers `503`, which the simulator counts as a
   failed publication.
-- GPS history is read-only and paginated; replay/backfill, retention and
-  partitioning are not implemented.
+- GPS history is read-only and paginated; retention and partitioning are not
+  implemented (Redis repair is covered by the replay worker).
 - There are no retries, backoff, batching, authentication or TLS client
   settings in the HTTP transport.
 - Vehicle discovery requires a running API and database. `--vehicle-id` allows
@@ -988,15 +993,109 @@ state. Those mechanisms are not a durability guarantee:
 - Kafka currently retains GPS events according to broker defaults, which are
   not configured for indefinite replay. Redis cannot be guaranteed fully
   reconstructible until retention is explicitly sized for the rebuild window.
-- No replay/rebuild worker exists yet. The live consumer projects new events
-  into Redis, but there is no operational rebuild command or runbook.
+- PostgreSQL, not Kafka, is the recovery source: after a Redis loss run the
+  [replay worker](#gps-replay-worker-milestone-74) to re-apply durable telemetry.
+  A *full* rebuild (clearing the namespace first) is not implemented; the
+  incremental mode only adds or advances state.
 
-A future rebuild process would clear the configured namespace, reset or seek
-the consumer group to the earliest retained offset and replay `gps.events`
-through the same idempotent update contract. Because updates are ordered by
-`recorded_at` and `event_id`, replaying retained events in any order converges
-on the same latest state. That worker, retention tuning and an operational
-rebuild runbook are later milestones; this milestone only documents the path.
+Because updates are ordered by `recorded_at` and `event_id`, replaying
+telemetry in any order converges on the same latest state.
+
+## GPS replay worker (Milestone 7.4)
+
+PostgreSQL (`gps_telemetry`) is the source of truth; Redis only holds the latest
+position per vehicle. After a Redis loss, a Redis outage during ingestion or an
+interrupted deployment, the replay worker repairs the projection from durable
+rows.
+
+```text
+PostgreSQL gps_telemetry --(batch, keyset on (recorded_at, event_id))--> replay worker
+replay worker --(Lua compare-and-set per event)--> Redis live-location projection
+```
+
+### Architecture
+
+- One process, independent of FastAPI and Kafka. It publishes nothing and never
+  touches consumer offsets, so it can run next to the live consumer.
+- It owns one SQLAlchemy engine and one Redis client, and releases both in a
+  `finally` block on success, failure and cancellation.
+- Rows are read in batches ordered by `(recorded_at, event_id)`. The cursor is
+  the strict tuple comparison `(recorded_at, event_id) > (last_recorded_at,
+  last_event_id)`, so rows sharing a timestamp are never skipped or repeated.
+  Memory is bounded by one batch (`--batch-size`, at most 5000).
+- Every batch is read in its own short-lived session that is closed *before*
+  any Redis write, so a slow Redis never holds a PostgreSQL connection or an
+  open transaction.
+- Each row goes through the same atomic Lua script as live ingestion. Older
+  telemetry can never overwrite a newer live location, and a concurrent live
+  event that is newer than a replayed row always wins.
+- Unfiltered replay is served by `ix_gps_telemetry_recorded_at_event_id`;
+  vehicle and shipment replays use their history indexes. Apply the migration
+  with `alembic upgrade head`.
+
+### Running it
+
+```powershell
+docker compose up -d postgres redis
+alembic upgrade head
+
+# Everything, oldest first
+python -m app.workers.gps_replay
+
+# One vehicle, small batches
+python -m app.workers.gps_replay --vehicle-id <uuid> --batch-size 500
+
+# One shipment inside an inclusive UTC window
+python -m app.workers.gps_replay --shipment-id <uuid> `
+  --from 2026-01-01T00:00:00+00:00 --to 2026-01-02T00:00:00+00:00
+
+# Smoke test: only the first 1000 events
+python -m app.workers.gps_replay --max-events 1000 --log-level DEBUG
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--vehicle-id UUID` | Replay only this vehicle. Mutually exclusive with `--shipment-id`. |
+| `--shipment-id UUID` | Replay only this shipment. |
+| `--from TS`, `--to TS` | Inclusive `recorded_at` bounds, ISO 8601 **with** a UTC offset (naive values are rejected). `--from` must not be after `--to`. |
+| `--batch-size N` | Rows per PostgreSQL batch, 1-5000 (default 100). |
+| `--max-events N` | Stop after `N` events in `(recorded_at, event_id)` order; `N >= 1`. Never reads more than the cap. |
+| `--mode incremental` | The only mode: re-apply without clearing Redis. Full rebuild is not implemented. |
+| `--log-level LEVEL` | Override `LOG_LEVEL`. |
+
+Invalid arguments exit with code 2. The worker requires `REDIS_ENABLED=true`.
+
+### Outcomes, failure and retry semantics
+
+A finished run logs `batches`, `scanned`, `applied`, `unchanged` (exact
+duplicate), `stale` (older than Redis) and `rejected`; `scanned` always equals
+the sum of the four outcomes.
+
+| Situation | Behaviour | Exit code |
+| --- | --- | --- |
+| Run completes | Counters logged | 0 |
+| PostgreSQL or Redis unavailable at start | Nothing applied, resources released | 1 |
+| Redis write fails mid-run | Fail-fast: the run aborts at that event, which is logged by id and not counted | 1 |
+| PostgreSQL read fails mid-run | Aborts after the batches already applied | 1 |
+| Event Redis can never store (latitude beyond +/-85.05112878, the Redis GEO limit) | Skipped, counted as `rejected`, logged by event id; the run continues | 1 at the end |
+| `Ctrl+C` | Resources released | 130 |
+
+Logs contain event ids and exception types, never connection URLs or
+credentials.
+
+### Cursor and restart limitations
+
+- Replay is **safe to rerun from the beginning**, any number of times: applied
+  rows are `unchanged` or `stale` on the second pass.
+- Replay does **not resume**. The cursor is in memory for one run only. After a
+  failure or interrupt, rerun the same command; it starts again from the first
+  row of the selected window (use `--from` to narrow it). A persisted cursor is
+  not implemented.
+- Concurrent live ingestion is safe, but replay is a snapshot-free scan: rows
+  committed behind the cursor while a run is in progress are not revisited
+  (the live consumer already projects them).
+- Redis is never cleared. Vehicles absent from PostgreSQL keep their Redis
+  state.
 
 ## Live-location read API (Milestone 6.3)
 
@@ -1208,7 +1307,7 @@ but cannot reach PostgreSQL. Database errors are not exposed in the response.
 Unit tests do not require PostgreSQL, Kafka or Redis. The suite sets
 `KAFKA_ENABLED=false` and `REDIS_ENABLED=false` (see `tests/conftest.py`), and
 the default selection excludes the `integration`, `kafka`, `redis`,
-`kafka_redis` and `kafka_postgres_redis` markers:
+`postgres_redis`, `kafka_redis` and `kafka_postgres_redis` markers:
 
 ```powershell
 pytest
@@ -1220,7 +1319,7 @@ read APIs, consumer→Redis handler, worker lifecycle and simulator tests are
 unit tests and need no infrastructure:
 
 ```powershell
-pytest tests/test_gps_schema.py tests/test_gps_ingestion_api.py tests/test_kafka_publisher.py tests/test_gps_consumer_service.py tests/test_durable_gps_handler.py tests/test_gps_live_location_handler.py tests/test_gps_worker_redis.py tests/test_kafka_consumer_infra.py tests/test_live_location.py tests/test_live_location_api.py tests/test_redis_infrastructure.py tests/test_lifespan_redis.py tests/test_simulator.py
+pytest tests/test_gps_schema.py tests/test_gps_ingestion_api.py tests/test_kafka_publisher.py tests/test_gps_consumer_service.py tests/test_durable_gps_handler.py tests/test_gps_live_location_handler.py tests/test_gps_worker_redis.py tests/test_kafka_consumer_infra.py tests/test_live_location.py tests/test_live_location_api.py tests/test_redis_infrastructure.py tests/test_lifespan_redis.py tests/test_simulator.py tests/test_gps_replay.py
 ```
 
 They cover valid and invalid events, coordinate and heading boundaries, naive
@@ -1294,6 +1393,20 @@ group and key namespace:
 docker compose up -d kafka postgres redis
 alembic upgrade head
 pytest -m kafka_redis
+```
+
+Replay worker tests run the real worker against PostgreSQL and Redis and are
+marked `postgres_redis` (the repository-level keyset tests are marked
+`integration`). They cover multi-batch replay, equal timestamps, `--max-events`
+edge cases, vehicle/shipment/time-window filters, idempotent reruns, older
+telemetry never overwriting newer Redis state, live ingestion during replay,
+Redis and PostgreSQL outages (including unreachable services without leaking
+URLs), cancellation and resource release, and events Redis cannot store:
+
+```powershell
+docker compose up -d postgres redis
+alembic upgrade head
+pytest -m "postgres_redis or integration" tests/integration/test_gps_replay.py tests/integration/test_gps_telemetry_replay.py
 ```
 
 Critical cross-component durability tests are marked `kafka_postgres_redis`.

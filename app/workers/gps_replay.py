@@ -1,25 +1,44 @@
 """Standalone GPS replay worker.
 
-Reads durable telemetry from PostgreSQL in bounded batches and applies it to
-the Redis live-location projection. Replay is safe to run repeatedly: older
-events never overwrite newer Redis state, and re-running is idempotent.
+Reads durable telemetry from PostgreSQL in bounded batches and re-applies it to
+the Redis live-location projection. PostgreSQL is the source of truth; Redis
+only holds the latest position per vehicle and can always be repaired from it.
 
 Run it as::
 
     python -m app.workers.gps_replay
 
-This entry point is completely independent of FastAPI and Kafka; no broker
-events are published, and the API ingestion lifecycle is untouched.
+Guarantees and limits:
+
+- Replay is **safe to rerun from the beginning**. Every write goes through the
+  Redis compare-and-set script, so older telemetry never overwrites a newer
+  live location and repeated runs change nothing.
+- Replay does **not** resume. The ``(recorded_at, event_id)`` cursor lives in
+  memory for one run only; a failed or interrupted run is repeated from the
+  start of the selected window.
+- A Redis outage or PostgreSQL read failure aborts the run (exit code 1).
+- Telemetry Redis can never store (see ``LiveLocationRejectedError``) is
+  skipped, counted and reported; the run then exits with code 1 because the
+  projection is knowingly incomplete for those events.
+
+The entry point is independent of FastAPI and Kafka: it publishes nothing and
+does not touch consumer offsets.
 """
 
 import argparse
 import asyncio
 import logging
 import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
 from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
 from app.infrastructure.database import (
     DatabaseUnavailableError,
     create_engine,
@@ -27,281 +46,303 @@ from app.infrastructure.database import (
     ensure_database_ready,
 )
 from app.infrastructure.redis import RedisClient, RedisUnavailableError
+from app.models.gps_telemetry import GpsTelemetry
 from app.repositories.gps_telemetry import GpsTelemetryRepository
-from app.repositories.live_location import LiveLocationRepository
+from app.repositories.live_location import (
+    LiveLocationRejectedError,
+    LiveLocationRepository,
+    LiveLocationStoreError,
+)
 from app.schemas.live_location import LiveLocationWrite, LocationUpdateOutcome
-from app.services.gps_consumer import GpsHandlerError
-from app.services.live_location import LiveLocationService
 
 logger = logging.getLogger(__name__)
 
-LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-
-#: Replay applies telemetry in chronological order. After each batch the
-#: worker records a run-id and can be restarted at any point. Failures in one
-#: batch do not advance the cursor; the run must be restarted.
 DEFAULT_BATCH_SIZE = 100
 MAX_BATCH_SIZE = 5000
 
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_INTERRUPTED = 130
+
 
 # ---------------------------------------------------------------------------
-# Replay resource lifecycle
+# Resources
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True, repr=False)
 class ReplayResources:
-    """Long-lived resources owned by the replay worker process."""
+    """Long-lived resources owned by one replay process.
 
-    engine: object
-    session_factory: object
+    ``repr`` is disabled on purpose so engine and client details can never end
+    up in a log line.
+    """
+
+    engine: AsyncEngine
+    session_factory: async_sessionmaker[AsyncSession]
     redis_client: RedisClient
-    live_location: LiveLocationService
-
-    def __init__(self, engine, session_factory, redis_client, live_location):
-        self.engine = engine
-        self.session_factory = session_factory
-        self.redis_client = redis_client
-        self.live_location = live_location
+    live_location: LiveLocationRepository
 
 
 def build_resources(settings: Settings) -> ReplayResources:
-    """Wire PostgreSQL, Redis and the live-location service for replay."""
+    """Create the PostgreSQL engine, Redis client and live-location repository."""
     engine = create_engine(settings)
-    session_factory = create_session_factory(engine)
     redis_client = RedisClient(settings)
-    live_location = LiveLocationService(
-        LiveLocationRepository(
+    return ReplayResources(
+        engine=engine,
+        session_factory=create_session_factory(engine),
+        redis_client=redis_client,
+        live_location=LiveLocationRepository(
             redis_client.client,
             prefix=settings.redis_key_prefix,
         ),
-        stale_after_seconds=settings.redis_location_stale_after_seconds,
-    )
-    return ReplayResources(
-        engine=engine,
-        session_factory=session_factory,
-        redis_client=redis_client,
-        live_location=live_location,
     )
 
 
 # ---------------------------------------------------------------------------
-# Replay cursor / keyset persistence
+# Replay core
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayOptions:
+    """Selection and sizing of one replay run."""
+
+    vehicle_id: UUID | None = None
+    shipment_id: UUID | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+    batch_size: int = DEFAULT_BATCH_SIZE
+    max_events: int | None = None
+
+
+@dataclass(slots=True)
+class ReplayStats:
+    """Operational counters for one run.
+
+    ``scanned`` counts events that received an outcome, so it always equals
+    ``applied + unchanged + stale + rejected``. An event whose Redis write
+    failed is not counted; it is reported by the abort log instead.
+    """
+
+    batches: int = 0
+    scanned: int = 0
+    applied: int = 0
+    unchanged: int = 0
+    stale: int = 0
+    rejected: int = 0
+
+    def summary(self) -> str:
+        return (
+            f"batches={self.batches} scanned={self.scanned} applied={self.applied} "
+            f"unchanged={self.unchanged} stale={self.stale} rejected={self.rejected}"
+        )
 
 
 class ReplayCursor:
-    """A simple in-memory cursor persisted across batches within a single run."""
+    """In-memory keyset cursor for one run (never persisted).
 
-    def __init__(self):
-        # Reset at the start of each replay run.
-        self.last_recorded_at: datetime | None = None
-        self.last_event_id: UUID | None = None
+    It holds the ``(recorded_at, event_id)`` pair of the last fully applied
+    row, so the next batch starts strictly after it.
+    """
 
-    def snapshot(self) -> tuple[datetime | None, UUID | None]:
-        return self.last_recorded_at, self.last_event_id
+    def __init__(self) -> None:
+        self.recorded_at: datetime | None = None
+        self.event_id: UUID | None = None
 
-    def restore(self, recorded_at: datetime | None, event_id: UUID | None):
-        self.last_recorded_at = recorded_at
-        self.last_event_id = event_id
+    def advance(self, row: GpsTelemetry) -> None:
+        """Move past ``row``; refuse to stand still or go backwards.
+
+        A cursor that does not strictly advance would refetch the same rows
+        forever, so it is treated as a bug and aborts the run.
+        """
+        if (
+            self.recorded_at is not None
+            and self.event_id is not None
+            and (row.recorded_at, row.event_id) <= (self.recorded_at, self.event_id)
+        ):
+            raise RuntimeError("replay cursor did not advance")
+        self.recorded_at = row.recorded_at
+        self.event_id = row.event_id
 
 
-# ---------------------------------------------------------------------------
-# Replay entry point
-# ---------------------------------------------------------------------------
-
-
-async def _run(args: argparse.Namespace, settings: Settings) -> int:
-    run_id = str(uuid.uuid4())
-    logger.info(
-        "GPS replay starting: run_id=%s vehicle_id=%s shipment_id=%s",
-        run_id,
-        args.vehicle_id,
-        args.shipment_id,
+def _to_live_write(row: GpsTelemetry) -> LiveLocationWrite:
+    return LiveLocationWrite(
+        vehicle_id=row.vehicle_id,
+        event_id=row.event_id,
+        latitude=row.latitude,
+        longitude=row.longitude,
+        speed_kmh=row.speed_kmh,
+        heading=row.heading,
+        recorded_at=row.recorded_at,
+        received_at=row.received_at,
+        shipment_id=row.shipment_id,
     )
 
-    # Defer the full rebuild capability. The incremental repair mode only.
-    if args.mode == "rebuild":
-        logger.error(
-            "Full projection rebuild is not yet supported. Run incremental repair instead."
+
+async def _fetch_batch(
+    session_factory: async_sessionmaker[AsyncSession],
+    options: ReplayOptions,
+    cursor: ReplayCursor,
+    limit: int,
+) -> list[GpsTelemetry]:
+    """Read one batch in its own short-lived session.
+
+    The session is closed (and its connection returned to the pool) before any
+    Redis call, so a slow or failing Redis never pins a PostgreSQL connection
+    or an open transaction.
+    """
+    async with session_factory() as session:
+        return await GpsTelemetryRepository(session).list_replay_batch(
+            vehicle_id=options.vehicle_id,
+            shipment_id=options.shipment_id,
+            start=options.start,
+            end=options.end,
+            after_recorded_at=cursor.recorded_at,
+            after_event_id=cursor.event_id,
+            limit=limit,
         )
-        return 1
+
+
+async def replay(
+    resources: ReplayResources,
+    options: ReplayOptions,
+    stats: ReplayStats,
+    *,
+    run_id: str,
+) -> None:
+    """Apply telemetry to Redis in ``(recorded_at, event_id)`` order.
+
+    Memory is bounded by one batch. ``stats`` is updated in place so the caller
+    can report accurate counters even when the run aborts. Redis failures and
+    PostgreSQL errors propagate; cancellation propagates untouched.
+    """
+    cursor = ReplayCursor()
+    while True:
+        limit = options.batch_size
+        if options.max_events is not None:
+            # Never fetch more rows than the cap still allows.
+            limit = min(limit, options.max_events - stats.scanned)
+        if limit < 1:
+            return
+
+        batch = await _fetch_batch(resources.session_factory, options, cursor, limit)
+        if not batch:
+            return
+        stats.batches += 1
+
+        for row in batch:
+            try:
+                outcome = await resources.live_location.apply(_to_live_write(row))
+            except LiveLocationRejectedError:
+                stats.rejected += 1
+                stats.scanned += 1
+                logger.warning(
+                    "Replay run_id=%s skipped event %s: Redis cannot store it", run_id, row.event_id
+                )
+                continue
+            except LiveLocationStoreError:
+                logger.error(
+                    "Replay run_id=%s batch=%d aborting: Redis write failed for event %s",
+                    run_id,
+                    stats.batches,
+                    row.event_id,
+                )
+                raise
+
+            stats.scanned += 1
+            if outcome is LocationUpdateOutcome.APPLIED:
+                stats.applied += 1
+            elif outcome is LocationUpdateOutcome.DUPLICATE:
+                stats.unchanged += 1
+            else:
+                stats.stale += 1
+
+        cursor.advance(batch[-1])
+        logger.debug("Replay run_id=%s batch %d done: %s", run_id, stats.batches, stats.summary())
+
+
+async def _run(options: ReplayOptions, settings: Settings) -> int:
+    """Run one replay and always release every resource. Returns an exit code."""
+    run_id = uuid.uuid4().hex[:12]
+    logger.info(
+        "Replay run_id=%s starting: vehicle_id=%s shipment_id=%s from=%s to=%s "
+        "batch_size=%d max_events=%s",
+        run_id,
+        options.vehicle_id,
+        options.shipment_id,
+        options.start,
+        options.end,
+        options.batch_size,
+        options.max_events,
+    )
 
     resources = build_resources(settings)
-    cursor = ReplayCursor()
-
+    stats = ReplayStats()
     try:
         await ensure_database_ready(resources.engine)
         await resources.redis_client.start()
-    except (DatabaseUnavailableError, RedisUnavailableError) as exc:
-        logger.error("%s: replay aborted (%s)", type(exc).__name__, exc)
-        return 1
-
-    try:
-        # Verify Redis connectivity.
-        await resources.redis_client.client.ping()
-        logger.info("Replay run_id=%s ready", run_id)
-
-        batch_count = 0
-        events_scanned = 0
-        events_applied = 0
-        events_unchanged = 0
-        events_stale = 0
-        events_failed = 0
-
-        async with resources.engine.begin() as session:
-            # Apply telemetry until an empty batch is returned.
-            while True:
-                batch_count += 1
-                batch = await _replay_batch(
-                    session,
-                    vehicle_id=args.vehicle_id,
-                    shipment_id=args.shipment_id,
-                    start=args.from_,
-                    to=args.to,
-                    batch_size=args.batch_size,
-                    cursor=cursor,
-                )
-
-                if not batch:
-                    logger.info(
-                        "Replay run_id=%s finished after %d batches: "
-                        "scanned=%d applied=%d unchanged=%d stale=%d failed=%d",
-                        run_id,
-                        batch_count,
-                        events_scanned,
-                        events_applied,
-                        events_unchanged,
-                        events_stale,
-                        events_failed,
-                    )
-                    break
-
-                events_scanned += len(batch)
-
-                # Apply every event in the batch to Redis.
-                for telemetry_event in batch:
-                    # Build the LiveLocationWrite model.
-                    write = LiveLocationWrite(
-                        vehicle_id=telemetry_event.vehicle_id,
-                        event_id=telemetry_event.event_id,
-                        latitude=telemetry_event.latitude,
-                        longitude=telemetry_event.longitude,
-                        speed_kmh=telemetry_event.speed_kmh,
-                        heading=telemetry_event.heading,
-                        recorded_at=telemetry_event.recorded_at,
-                        received_at=telemetry_event.received_at,
-                        shipment_id=telemetry_event.shipment_id,
-                    )
-
-                    try:
-                        outcome = await resources.live_location._repository.apply(write)
-                    except GpsHandlerError as exc:
-                        # Redis failure: do not advance the cursor. The run must
-                        # be restarted after Redis recovers.
-                        logger.warning(
-                            "Replay run_id=%s batch %d event %s Redis failed (%s)",
-                            run_id,
-                            batch_count,
-                            telemetry_event.event_id,
-                            exc,
-                        )
-                        events_failed += 1
-                    else:
-                        # outcome is a LocationUpdateOutcome code.
-                        # Map it to our statistics counters.
-                        if outcome == LocationUpdateOutcome.APPLIED:
-                            events_applied += 1
-                        elif outcome == LocationUpdateOutcome.DUPLICATE:
-                            events_unchanged += 1
-                        elif outcome == LocationUpdateOutcome.STALE:
-                            events_stale += 1
-                        else:
-                            events_failed += 1
-
-                # Advance the cursor to the last event in this batch.
-                # The cursor is set to the *last* event's recorded_at/event_id,
-                # so the next batch starts strictly after this pair.
-                if batch:
-                    last_event = batch[-1]
-                    cursor.last_recorded_at = last_event.recorded_at
-                    cursor.last_event_id = last_event.event_id
-
-                # Guard against infinite loops: two consecutive batches with no
-                # advancement means there's nothing new to apply.
-                if cursor.last_recorded_at is None:
-                    # First batch had zero events (empty replay).
-                    break
-
-                # Small safeguard: if no events were actually consumed in this
-                # iteration despite a non-empty batch, stop to avoid spinning.
-                if batch_count > 1 and events_scanned == 0:
-                    logger.warning(
-                        "Replay run_id=%s: no new events applied in batch %d despite "
-                        "non-empty data; stopping to avoid infinite loop",
-                        run_id,
-                        batch_count,
-                    )
-                    break
-
+        await replay(resources, options, stats, run_id=run_id)
     except asyncio.CancelledError:
-        logger.info(
-            "Replay run_id=%s interrupted (Ctrl+C); resources will be cleaned up",
-            run_id,
-        )
+        logger.warning("Replay run_id=%s cancelled: %s", run_id, stats.summary())
         raise
-    except Exception as exc:
-        logger.exception("Replay run_id=%s unexpected failure (%s)", run_id, exc)
-        return 1
-    finally:
-        await resources.redis_client.close()
-        await resources.engine.dispose()
-        logger.info("Replay run_id=%s finished: cleaned up resources", run_id)
-
-    return 0
-
-
-async def _replay_batch(
-    session: object,
-    *,
-    vehicle_id: UUID | None,
-    shipment_id: UUID | None,
-    start: datetime | None,
-    to: datetime | None,  # note: ``to`` is a Python keyword, used as the end bound
-    batch_size: int,
-    cursor: ReplayCursor,
-) -> list[object]:
-    """Fetch one replay batch using keyset pagination.
-
-    - For vehicle replays: traverses ``ix_gps_telemetry_vehicle_recorded_at``.
-    - For shipment replays: traverses the partial ``ix_gps_telemetry_shipment_recorded_at``.
-    - For unfiltered replays: walks ``pk_gps_telemetry`` in primary-key order.
-    """
-
-    limit = min(max(batch_size, 1), MAX_BATCH_SIZE)
-
-    # The cursor may be None on the very first batch (no prior events applied).
-    after_recorded_at: datetime | None = None
-    after_event_id: UUID | None = None
-
-    if cursor.last_recorded_at is not None and cursor.last_event_id is not None:
-        # Keyset cursor: the next batch starts strictly after this pair.
-        after_recorded_at = cursor.last_recorded_at
-        after_event_id = cursor.last_event_id
-
-    result = await session.execute(
-        GpsTelemetryRepository.list_replay_batch(
-            session,
-            vehicle_id=vehicle_id,
-            shipment_id=shipment_id,
-            start=start,
-            end=to,
-            after_recorded_at=after_recorded_at,
-            after_event_id=after_event_id,
-            order_by_recorded_at=True,
-            limit=limit,
+    except DatabaseUnavailableError:
+        logger.error("Replay run_id=%s aborted: PostgreSQL is unavailable", run_id)
+        return EXIT_FAILED
+    except RedisUnavailableError:
+        logger.error("Replay run_id=%s aborted: Redis is unavailable", run_id)
+        return EXIT_FAILED
+    except LiveLocationStoreError as exc:
+        logger.error(
+            "Replay run_id=%s aborted by a Redis failure (%s): %s",
+            run_id,
+            type(exc).__name__,
+            stats.summary(),
         )
-    )
-    return list(result.scalars().all())
+        return EXIT_FAILED
+    except (SQLAlchemyError, OSError, TimeoutError) as exc:
+        logger.error(
+            "Replay run_id=%s aborted by a PostgreSQL failure (%s): %s",
+            run_id,
+            type(exc).__name__,
+            stats.summary(),
+        )
+        return EXIT_FAILED
+    except Exception as exc:
+        # Log the type only: exception text from drivers can embed connection
+        # details. The traceback is available at DEBUG.
+        logger.error(
+            "Replay run_id=%s aborted by an unexpected %s: %s",
+            run_id,
+            type(exc).__name__,
+            stats.summary(),
+            exc_info=logger.isEnabledFor(logging.DEBUG),
+        )
+        return EXIT_FAILED
+    finally:
+        await _release(resources)
+
+    if stats.rejected:
+        logger.error(
+            "Replay run_id=%s finished with %d event(s) Redis cannot store: %s",
+            run_id,
+            stats.rejected,
+            stats.summary(),
+        )
+        return EXIT_FAILED
+    logger.info("Replay run_id=%s finished: %s", run_id, stats.summary())
+    return EXIT_OK
+
+
+async def _release(resources: ReplayResources) -> None:
+    """Close Redis, then dispose the engine; one failure never skips the other."""
+    await resources.redis_client.close()
+    try:
+        await resources.engine.dispose()
+    except Exception as exc:  # best effort during shutdown
+        logger.warning("PostgreSQL engine disposal failed (%s)", type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -309,80 +350,71 @@ async def _replay_batch(
 # ---------------------------------------------------------------------------
 
 
-def _normalise_utc(value: datetime) -> datetime:
-    """Reject naive timestamps and normalise aware values to UTC."""
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("live-location timestamps must include a timezone offset")
-    return value.astimezone(UTC)
+def _parse_timestamp(value: str) -> datetime:
+    """Parse an ISO 8601 timestamp that carries a UTC offset."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 timestamp: {value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError("timestamp must include a timezone offset")
+    return parsed.astimezone(UTC)
+
+
+def _int_between(minimum: int, maximum: int | None) -> Callable[[str], int]:
+    def parse(value: str) -> int:
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from exc
+        if number < minimum or (maximum is not None and number > maximum):
+            bound = f">= {minimum}" if maximum is None else f"between {minimum} and {maximum}"
+            raise argparse.ArgumentTypeError(f"must be {bound}, got {number}")
+        return number
+
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.workers.gps_replay",
         description=(
-            "Read durable GPS telemetry from PostgreSQL and replay it into "
-            "the Redis live-location projection. Replay is incremental, bounded, "
-            "and safe to run repeatedly: older events never overwrite newer "
-            "Redis state."
+            "Re-apply durable GPS telemetry from PostgreSQL to the Redis live-location "
+            "projection. Safe to rerun from the beginning; it does not resume."
         ),
     )
-    parser.add_argument(
-        "--vehicle-id",
-        type=UUID,
-        default=None,
-        help="Optional filter: replay only events for this vehicle.",
-    )
-    parser.add_argument(
-        "--shipment-id",
-        type=UUID,
-        default=None,
-        help="Optional filter: replay only events for this shipment.",
-    )
+    parser.add_argument("--vehicle-id", type=UUID, help="replay only this vehicle")
+    parser.add_argument("--shipment-id", type=UUID, help="replay only this shipment")
     parser.add_argument(
         "--from",
-        dest="from_",
-        type=lambda s: _normalise_utc(datetime.fromisoformat(s)),
-        default=None,
-        help="Optional inclusive lower bound for recorded_at (ISO 8601 with timezone).",
+        dest="start",
+        type=_parse_timestamp,
+        help="inclusive lower bound for recorded_at (ISO 8601 with offset)",
     )
     parser.add_argument(
         "--to",
-        type=lambda s: _normalise_utc(datetime.fromisoformat(s)),
-        default=None,
-        help="Optional inclusive upper bound for recorded_at (ISO 8601 with timezone).",
+        dest="end",
+        type=_parse_timestamp,
+        help="inclusive upper bound for recorded_at (ISO 8601 with offset)",
     )
     parser.add_argument(
         "--batch-size",
-        type=int,
+        type=_int_between(1, MAX_BATCH_SIZE),
         default=DEFAULT_BATCH_SIZE,
-        help="Number of events per batch (default 100, max 5000). "
-        "Use keyset pagination so each batch starts after the previous one's "
-        "last (recorded_at, event_id) pair.",
+        help=f"rows per PostgreSQL batch, 1-{MAX_BATCH_SIZE} (default: {DEFAULT_BATCH_SIZE})",
     )
     parser.add_argument(
         "--max-events",
-        type=int,
+        type=_int_between(1, None),
         default=None,
-        help="Maximum total events to apply. If ``--max-events 50`` only the "
-        "first 50 events (chronologically) are replayed, regardless of how many "
-        "are available.",
+        help="stop after this many events in (recorded_at, event_id) order; positive",
     )
     parser.add_argument(
         "--mode",
         choices=["incremental"],
         default="incremental",
-        help="Replay mode. Currently only ``incremental`` is supported; it re-applies "
-        "telemetry to Redis without destroying existing state. Full projection rebuild "
-        "is deferred.",
-    )
-    parser.add_argument(
-        "--continue-after-failure",
-        action="store_true",
-        default=False,
-        help="If set, replay continues past individual Redis failures instead of "
-        "stopping the batch. Failures are still counted and reported. Without "
-        "this flag the batch stops on the first Redis error and the run must be "
-        "restarted.",
+        help="'incremental' re-applies telemetry without clearing Redis; full "
+        "rebuild is not implemented",
     )
     parser.add_argument(
         "--log-level",
@@ -393,32 +425,39 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def options_from_args(args: argparse.Namespace) -> ReplayOptions:
+    """Map parsed CLI arguments onto :class:`ReplayOptions`."""
+    return ReplayOptions(
+        vehicle_id=args.vehicle_id,
+        shipment_id=args.shipment_id,
+        start=args.start,
+        end=args.end,
+        batch_size=args.batch_size,
+        max_events=args.max_events,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for ``python -m app.workers.gps_replay``."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    settings = get_settings()
-    if args.log_level is not None:
-        settings.log_level = args.log_level  # type: ignore[attr-assign]
-        from app.core.logging import configure_logging
-        configure_logging(args.log_level)
 
     if args.vehicle_id is not None and args.shipment_id is not None:
         parser.error("--vehicle-id and --shipment-id are mutually exclusive")
+    if args.start is not None and args.end is not None and args.start > args.end:
+        parser.error("--from must not be after --to")
 
-    if args.from_ is not None and args.to is not None and args.from_ > args.to:
-        parser.error("'--from' must not be after '--to'")
+    settings = get_settings()
+    configure_logging(args.log_level or settings.log_level)
+    if not settings.redis_enabled:
+        logger.error("REDIS_ENABLED=false: the replay worker requires Redis")
+        return EXIT_FAILED
 
-    # Ensure batch size is within safe bounds.
-    if args.batch_size < 1:
-        parser.error("'--batch-size' must be at least 1")
-    if args.batch_size > MAX_BATCH_SIZE:
-        parser.error(
-            f"'--batch-size' must not exceed {MAX_BATCH_SIZE}; "
-            "larger batches risk memory pressure and long-running transactions."
-        )
-
-    return asyncio.run(_run(args, settings))
+    try:
+        return asyncio.run(_run(options_from_args(args), settings))
+    except KeyboardInterrupt:
+        logger.warning("Replay interrupted; rerun from the beginning to complete it")
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

@@ -103,18 +103,20 @@ class GpsTelemetryRepository:
         end: datetime | None,
         after_recorded_at: datetime | None,
         after_event_id: UUID | None,
-        order_by_recorded_at: bool,
         limit: int,
     ) -> list[GpsTelemetry]:
-        """Return one replay batch using a strict keyset cursor.
+        """Return one replay batch in ``(recorded_at, event_id)`` order.
 
-        Filtered replays order by ``(recorded_at, event_id)`` so the existing
-        vehicle and shipment history indexes can serve the traversal. An
-        unfiltered replay has no matching time index, so it walks the primary
-        key instead and never forces PostgreSQL to sort the whole table.
+        The cursor is a strict tuple comparison on the same two columns used
+        for ordering, so rows sharing a ``recorded_at`` are neither skipped nor
+        repeated across batch boundaries. Vehicle and shipment replays are
+        served by their history indexes; an unfiltered replay uses
+        ``ix_gps_telemetry_recorded_at_event_id``.
         """
         if limit < 1:
             raise ValueError("limit must be at least 1")
+        if (after_recorded_at is None) != (after_event_id is None):
+            raise ValueError("after_recorded_at and after_event_id must be given together")
 
         filters: list[ColumnElement[bool]] = []
         if vehicle_id is not None:
@@ -125,21 +127,17 @@ class GpsTelemetryRepository:
             filters.append(GpsTelemetry.recorded_at >= start)
         if end is not None:
             filters.append(GpsTelemetry.recorded_at <= end)
-
-        if order_by_recorded_at:
-            if after_recorded_at is not None and after_event_id is not None:
-                filters.append(
-                    tuple_(GpsTelemetry.recorded_at, GpsTelemetry.event_id)
-                    > tuple_(after_recorded_at, after_event_id)
-                )
-            ordering = (GpsTelemetry.recorded_at.asc(), GpsTelemetry.event_id.asc())
-        else:
-            if after_event_id is not None:
-                filters.append(GpsTelemetry.event_id > after_event_id)
-            ordering = (GpsTelemetry.event_id.asc,)  # type: ignore[assignment]
+        if after_recorded_at is not None and after_event_id is not None:
+            filters.append(
+                tuple_(GpsTelemetry.recorded_at, GpsTelemetry.event_id)
+                > tuple_(after_recorded_at, after_event_id)
+            )
 
         result = await self._session.execute(
-            select(GpsTelemetry).where(*filters).order_by(*ordering).limit(limit)
+            select(GpsTelemetry)
+            .where(*filters)
+            .order_by(GpsTelemetry.recorded_at.asc(), GpsTelemetry.event_id.asc())
+            .limit(limit)
         )
         return list(result.scalars().all())
 

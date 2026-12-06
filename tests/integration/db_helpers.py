@@ -69,3 +69,32 @@ async def telemetry_row(
     """Load one durable telemetry row, or ``None``."""
     async with session_factory() as session:
         return await session.get(GpsTelemetry, event_id)
+
+
+def ordered_event_ids(count: int) -> list[UUID]:
+    """Return unique UUIDs whose numeric ordering matches list order."""
+    base = uuid4().int & ~0xFFFF
+    return [UUID(int=base + offset) for offset in range(count)]
+
+
+def make_telemetry_row(
+    vehicle_id: UUID,
+    *,
+    event_id: UUID,
+    recorded_at: datetime,
+    shipment_id: UUID | None = None,
+    latitude: float = 52.520008,
+    longitude: float = 13.404954,
+) -> GpsTelemetry:
+    """Build one telemetry row without inserting it."""
+    return GpsTelemetry(
+        event_id=event_id,
+        vehicle_id=vehicle_id,
+        shipment_id=shipment_id,
+        latitude=latitude,
+        longitude=longitude,
+        speed_kmh=42.5,
+        heading=90.0,
+        recorded_at=recorded_at,
+        schema_version="1.0",
+    )

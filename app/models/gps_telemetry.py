@@ -64,6 +64,9 @@ class GpsTelemetry(Base):
             desc("recorded_at"),
             postgresql_where=text("shipment_id IS NOT NULL"),
         ),
+        # Unfiltered replay walks the whole table in (recorded_at, event_id)
+        # order; without this index every batch would sort the full table.
+        Index("ix_gps_telemetry_recorded_at_event_id", "recorded_at", "event_id"),
     )
 
     event_id: Mapped[uuid.UUID] = mapped_column(

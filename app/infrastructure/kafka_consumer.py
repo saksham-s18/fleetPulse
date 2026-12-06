@@ -192,8 +192,9 @@ class KafkaGpsConsumer:
         try:
             await self._consumer.commit({topic_partition: OffsetAndMetadata(next_offset, "")})
         except CommitFailedError:
-            # The group rebalanced after processing. Dedup suppresses a
-            # duplicate handler run for the redelivered event.
+            # The group rebalanced after processing. The record is redelivered
+            # and reprocessed; PostgreSQL (event_id) and the Redis
+            # compare-and-set make that harmless.
             logger.warning(
                 "Offset commit rejected for %s; the record may be redelivered",
                 topic_partition,
