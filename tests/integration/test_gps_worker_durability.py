@@ -359,10 +359,28 @@ async def test_postgres_failure_keeps_offset_uncommitted_during_retries(
     event = make_event(vehicle_id=await create_vehicle_record(db_session_factory))
     resources = gps_worker.build_worker(settings)
 
+    attempts = 0
+    retry_started = asyncio.Event()
+    release = asyncio.Event()
+
     async def failing_persist(_event: GpsEvent) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            retry_started.set()
+            await release.wait()
         raise GpsTelemetryUnavailableError("telemetry persistence is unavailable")
 
     monkeypatch.setattr(resources.telemetry, "persist", failing_persist)
+
+    committed = asyncio.Event()
+    original_commit = resources.consumer._commit
+
+    async def observed_commit(topic_partition: TopicPartition, next_offset: int) -> None:
+        await original_commit(topic_partition, next_offset)
+        committed.set()
+
+    monkeypatch.setattr(resources.consumer, "_commit", observed_commit)
     stop_event = asyncio.Event()
     task: asyncio.Task[None] | None = None
 
@@ -373,18 +391,18 @@ async def test_postgres_failure_keeps_offset_uncommitted_during_retries(
         await publish_events(topic, [event])
         task = asyncio.create_task(resources.consumer.run(stop_event))
 
-        await wait_until(lambda: resources.service.stats.telemetry_failures >= 1)
-        # The first durable write failed and the consumer is inside its retry
-        # delay: nothing was processed and no offset may be committed.
+        # The first durable write failed; the second attempt is paused inside
+        # the persistence call. The consumer cannot commit while it is paused,
+        # so inspecting the broker here is deterministic.
+        await asyncio.wait_for(retry_started.wait(), timeout=30.0)
         assert resources.service.stats.processed == 0
         assert resources.service.stats.telemetry_failures == 1
+        assert not committed.is_set()
         assert await committed_offsets(group_id, topic) == {}
         assert await telemetry_count(db_session_factory, event.event_id) == 0
 
-        await wait_until(
-            lambda: resources.service.stats.quarantined == 1,
-            timeout_seconds=30.0,
-        )
+        release.set()
+        await asyncio.wait_for(committed.wait(), timeout=30.0)
         stop_event.set()
         await asyncio.wait_for(task, timeout=30.0)
         task = None
@@ -397,6 +415,7 @@ async def test_postgres_failure_keeps_offset_uncommitted_during_retries(
         assert await committed_offsets(group_id, topic) == {0: 1}
         assert await telemetry_count(db_session_factory, event.event_id) == 0
     finally:
+        release.set()
         if task is not None:
             stop_event.set()
             with contextlib.suppress(Exception):

@@ -27,10 +27,8 @@ from app.services.live_location import LiveLocationService
 
 pytestmark = pytest.mark.redis
 
-RECORDED_AT = datetime.now(UTC) - timedelta(seconds=10)
 
-
-def make_event(**overrides: object) -> GpsEvent:
+def make_event(recorded_at: datetime, **overrides: object) -> GpsEvent:
     payload: dict[str, object] = {
         "event_id": uuid4(),
         "vehicle_id": uuid4(),
@@ -38,7 +36,7 @@ def make_event(**overrides: object) -> GpsEvent:
         "longitude": 13.405,
         "speed_kmph": 31.5,
         "heading": 87.5,
-        "recorded_at": RECORDED_AT,
+        "recorded_at": recorded_at,
     }
     payload.update(overrides)
     return GpsEvent.model_validate(payload)
@@ -92,12 +90,21 @@ async def test_single_list_and_nearby_against_real_redis(
     client: httpx.AsyncClient,
     service: LiveLocationService,
 ) -> None:
-    near = make_event(latitude=52.5200, longitude=13.4050)
-    farther = make_event(latitude=52.5300, longitude=13.4150)
+    now = datetime.now(UTC)
+    near = make_event(
+        now - timedelta(seconds=10),
+        latitude=52.5200,
+        longitude=13.4050,
+    )
+    farther = make_event(
+        now - timedelta(seconds=5),
+        latitude=52.5300,
+        longitude=13.4150,
+    )
     stale = make_event(
+        now - timedelta(seconds=130),
         latitude=52.5400,
         longitude=13.4250,
-        recorded_at=RECORDED_AT - timedelta(seconds=120),
     )
     for event in (near, farther, stale):
         await service.update_from_event(event)

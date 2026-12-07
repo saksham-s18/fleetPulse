@@ -41,7 +41,11 @@ async def fake_client() -> AsyncIterator[fakeredis.aioredis.FakeRedis]:
 def test_settings_defaults_and_prefix_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.delenv("REDIS_KEY_PREFIX", raising=False)
-    settings = Settings()
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    # ``_env_file=None`` keeps this assertion about the built-in defaults
+    # independent of a developer's local .env file. Application settings still
+    # read .env normally everywhere else.
+    settings = Settings(_env_file=None)
 
     assert settings.redis_enabled is True
     assert settings.redis_url.get_secret_value() == "redis://localhost:6379/0"
@@ -51,11 +55,11 @@ def test_settings_defaults_and_prefix_validation(monkeypatch: pytest.MonkeyPatch
     assert settings.redis_max_connections >= 1
     assert settings.redis_location_stale_after_seconds >= 1
 
-    normalised = Settings(redis_key_prefix="  :tenant-a:  ")
+    normalised = Settings(_env_file=None, redis_key_prefix="  :tenant-a:  ")
     assert normalised.redis_key_prefix == "tenant-a"
 
     with pytest.raises(ValueError):
-        Settings(redis_key_prefix="bad prefix")
+        Settings(_env_file=None, redis_key_prefix="bad prefix")
 
 
 def test_redis_url_is_masked_in_settings_repr() -> None:

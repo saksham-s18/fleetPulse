@@ -38,6 +38,8 @@ from app.schemas.gps import GpsEvent
 from app.services.durable_gps_handler import DurableGpsEventHandler
 from app.services.gps_consumer import (
     GpsConsumerService,
+    GpsEventHandler,
+    GpsHandlerResult,
     NoopEventDeduplicator,
 )
 from app.services.gps_telemetry import GpsTelemetryService
@@ -69,6 +71,28 @@ def make_event(**overrides: object) -> GpsEvent:
     }
     payload.update(overrides)
     return GpsEvent.model_validate(payload)
+
+
+class _RetryGate:
+    """Delegate to a real handler and pause it at the start of the second try.
+
+    While the handler is paused the consumer cannot finish processing or
+    quarantine the record, so test assertions about committed offsets are made
+    against a stable state instead of racing a retry delay.
+    """
+
+    def __init__(self, inner: GpsEventHandler) -> None:
+        self._inner = inner
+        self.attempts = 0
+        self.retry_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def handle(self, event: GpsEvent) -> GpsHandlerResult | None:
+        self.attempts += 1
+        if self.attempts == 2:
+            self.retry_started.set()
+            await self.release.wait()
+        return await self._inner.handle(event)
 
 
 def worker_settings(
@@ -413,6 +437,7 @@ async def test_redis_duplicate_after_worker_restart_is_safely_acknowledged(
 async def test_redis_unavailable_after_postgres_commit_does_not_commit_before_dlq_acknowledgement(
     namespace: str,
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     topic = unique("gps.events.test")
     dlq_topic = unique("gps.events.dlq.test")
@@ -440,11 +465,14 @@ async def test_redis_unavailable_after_postgres_commit_does_not_commit_before_dl
         replication_factor=1,
         delivery_timeout_seconds=15.0,
     )
-    service = GpsConsumerService(
-        handler=DurableGpsEventHandler(
+    handler = _RetryGate(
+        DurableGpsEventHandler(
             GpsTelemetryService(db_session_factory),
             LiveLocationGpsEventHandler(live_location),
-        ),
+        )
+    )
+    service = GpsConsumerService(
+        handler=handler,
         dead_letter_publisher=dead_letters,
         deduplicator=NoopEventDeduplicator(),
         max_attempts=2,
@@ -459,6 +487,14 @@ async def test_redis_unavailable_after_postgres_commit_does_not_commit_before_dl
         poll_timeout_seconds=0.2,
         service=service,
     )
+    committed = asyncio.Event()
+    original_commit = consumer._commit
+
+    async def observed_commit(topic_partition: TopicPartition, next_offset: int) -> None:
+        await original_commit(topic_partition, next_offset)
+        committed.set()
+
+    monkeypatch.setattr(consumer, "_commit", observed_commit)
     stop_event = asyncio.Event()
     task: asyncio.Task[None] | None = None
 
@@ -468,14 +504,22 @@ async def test_redis_unavailable_after_postgres_commit_does_not_commit_before_dl
         await publish_events(topic, [event])
         task = asyncio.create_task(consumer.run(stop_event))
 
-        # The first Redis failure happens before the retry delay; nothing may
-        # be committed while the event is still unhandled.
-        await wait_until(lambda: service.stats.redis_failures >= 1)
-        assert await committed_offsets(group_id, topic) == {}
+        # The first Redis failure has happened and the second attempt is paused
+        # inside the handler. No offset can be committed while we inspect the
+        # broker, so this assertion is deterministic no matter how long the
+        # admin-client round trip takes.
+        await asyncio.wait_for(handler.retry_started.wait(), timeout=30.0)
+        assert service.stats.redis_failures == 1
+        assert service.stats.retries == 1
+        assert service.stats.telemetry_inserted == 1
+        assert service.stats.processed == 0
+        assert not committed.is_set()
         # PostgreSQL was committed before the failed Redis write.
         assert await telemetry_count(db_session_factory, event.event_id) == 1
+        assert await committed_offsets(group_id, topic) == {}
 
-        await wait_until(lambda: service.stats.quarantined == 1, timeout_seconds=30.0)
+        handler.release.set()
+        await asyncio.wait_for(committed.wait(), timeout=30.0)
         await stop_worker(consumer, dead_letters, task, stop_event)
         task = None
 
@@ -501,6 +545,7 @@ async def test_redis_unavailable_after_postgres_commit_does_not_commit_before_dl
         assert "127.0.0.1" not in envelope["error"]["message"]
         assert "redis://" not in envelope["error"]["message"]
     finally:
+        handler.release.set()
         if task is not None:
             stop_event.set()
             with contextlib.suppress(Exception):
