@@ -1,5 +1,6 @@
 """Database helpers shared by the Kafka worker integration tests."""
 
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -8,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import GpsTelemetry, Shipment, Vehicle
 from app.models.enums import ShipmentStatus, VehicleStatus
+
+SeedRows = Callable[[Sequence[GpsTelemetry]], Awaitable[None]]
 
 
 def unique(prefix: str) -> str:

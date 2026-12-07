@@ -67,6 +67,10 @@ class GpsTelemetry(Base):
         # Unfiltered replay walks the whole table in (recorded_at, event_id)
         # order; without this index every batch would sort the full table.
         Index("ix_gps_telemetry_recorded_at_event_id", "recorded_at", "event_id"),
+        # Rebuild catch-up selects rows by ingestion time (received_at).
+        Index("ix_gps_telemetry_received_at", "received_at"),
+        # The inactivity monitor asks "when did this vehicle last report?" per vehicle.
+        Index("ix_gps_telemetry_vehicle_received_at", "vehicle_id", desc("received_at")),
     )
 
     event_id: Mapped[uuid.UUID] = mapped_column(

@@ -20,8 +20,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.repositories.gps_telemetry import GpsTelemetryRepository
-from tests.integration.conftest import SeedRows
 from tests.integration.db_helpers import (
+    SeedRows,
     create_shipment_record,
     create_vehicle_record,
     make_telemetry_row,

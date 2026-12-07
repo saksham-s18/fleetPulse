@@ -8,11 +8,14 @@ from fastapi import FastAPI
 
 from app.api.errors import register_exception_handlers
 from app.api.routes import (
+    alerts,
     assignments,
     drivers,
+    geofences,
     health,
     locations,
     metrics,
+    replay_jobs,
     root,
     shipments,
     vehicles,
@@ -133,6 +136,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(shipments.router, prefix="/api/v1")
     app.include_router(assignments.router, prefix="/api/v1")
     app.include_router(locations.router, prefix="/api/v1")
+    app.include_router(alerts.router, prefix="/api/v1")
+    app.include_router(geofences.router, prefix="/api/v1")
+    app.include_router(replay_jobs.router, prefix="/api/v1")
     if resolved_settings.metrics_enabled:
         app.include_router(metrics.router)
 

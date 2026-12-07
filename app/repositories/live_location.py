@@ -5,6 +5,19 @@ Key design (all keys share the configured prefix, default ``fleetpulse``):
 - ``{prefix}:live:location:{vehicle_id}`` — hash with the latest observation.
 - ``{prefix}:live:geo`` — GEO sorted set of every currently indexed vehicle.
 
+Those two keys are the *legacy* namespace and stay valid forever. A projection
+rebuild writes a replacement under ``{prefix}:ns:{id}:live:...`` and then
+switches two pointer keys:
+
+- ``{prefix}:projection:active`` — id of the namespace readers and writers use
+  (absent means the legacy namespace).
+- ``{prefix}:projection:shadow`` — id of a namespace being rebuilt. While it is
+  set every live write is applied to both namespaces inside one Lua script.
+
+Writers and readers always resolve the pointer first, and the write script
+resolves it *inside* Redis, so a write can never land in a namespace that was
+deactivated between the resolve and the write.
+
 The hash and the GEO entry are updated by one Lua script so an accepted event
 can never leave the two structures out of sync. The script compares
 ``recorded_at`` (epoch milliseconds) first and the canonical ``event_id``
@@ -15,6 +28,8 @@ position.
 """
 
 import logging
+import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,6 +39,7 @@ from uuid import UUID
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from app.observability.metrics import REDIS_DURATION, REDIS_OPERATIONS
 from app.schemas.live_location import (
     LiveLocationRecord,
     LiveLocationWrite,
@@ -64,11 +80,26 @@ class LiveLocationRejectedError(LiveLocationStoreError):
 GEO_MAX_LATITUDE = 85.05112878
 
 
+_NAMESPACE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_namespace(namespace: str) -> str:
+    """Return ``namespace`` when it is a safe, key-friendly token."""
+    if not _NAMESPACE_PATTERN.match(namespace):
+        raise ValueError("namespace must be 1-64 characters of letters, digits, '-' or '_'")
+    return namespace
+
+
 @dataclass(frozen=True, slots=True)
 class LiveLocationKeys:
-    """Deterministic key names for one namespace prefix."""
+    """Deterministic key names for one projection namespace.
+
+    ``namespace=None`` is the legacy layout; any other value selects a
+    versioned namespace created by a projection rebuild.
+    """
 
     prefix: str = "fleetpulse"
+    namespace: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -77,56 +108,109 @@ class LiveLocationKeys:
             or any(character.isspace() for character in self.prefix)
         ):
             raise ValueError("prefix must be a non-empty string without whitespace")
+        if self.namespace is not None:
+            validate_namespace(self.namespace)
+
+    @property
+    def base(self) -> str:
+        """Common key prefix of this namespace."""
+        if self.namespace is None:
+            return f"{self.prefix}:live"
+        return f"{self.prefix}:ns:{self.namespace}:live"
 
     @property
     def geo(self) -> str:
         """Key of the GEO sorted set indexing every vehicle position."""
-        return f"{self.prefix}:{GEO_KEY_SUFFIX}"
+        return f"{self.base}:geo"
 
     def location(self, vehicle_id: UUID) -> str:
         """Key of the latest-location hash for ``vehicle_id``."""
-        return f"{self.prefix}:{LOCATION_KEY_SUFFIX}:{vehicle_id}"
+        return f"{self.base}:location:{vehicle_id}"
+
+    @property
+    def active_pointer(self) -> str:
+        """Key holding the id of the active namespace (absent = legacy)."""
+        return f"{self.prefix}:projection:active"
+
+    @property
+    def shadow_pointer(self) -> str:
+        """Key holding the id of the namespace currently being rebuilt."""
+        return f"{self.prefix}:projection:shadow"
 
 
 # Atomic compare-and-set. Returns 1 when applied, 0 for an exact duplicate and
 # -1 for an observation older than (or losing the tie-break to) the stored one.
 #
-# KEYS[1] = latest-location hash, KEYS[2] = GEO sorted set.
+# KEYS[1] = active-namespace pointer, KEYS[2] = shadow-namespace pointer.
 # ARGV: vehicle_id, event_id, recorded_at_ms, latitude, longitude, speed_kmh,
-#       heading, recorded_at, received_at, received_at_ms, shipment_id.
+#       heading, recorded_at, received_at, received_at_ms, shipment_id,
+#       mode ("route" | "pinned"), prefix, namespace (pinned mode only).
+#
+# "route" resolves the active namespace inside this script and, while a shadow
+# rebuild is registered, applies the same write to the shadow as well; the
+# result reported to the caller is the active namespace's. "pinned" writes to
+# exactly one namespace and is used by the rebuild worker itself.
+#
+# Keys are built from the prefix because the target namespace is only known
+# after reading the pointers. That is valid on a single Redis node (the
+# deployment this project targets) but not on Redis Cluster.
 UPDATE_SCRIPT = """
-local existing_ms = redis.call('HGET', KEYS[1], 'recorded_at_ms')
-if existing_ms then
-  local existing_event = redis.call('HGET', KEYS[1], 'event_id') or ''
-  local existing_number = tonumber(existing_ms)
-  local incoming_number = tonumber(ARGV[3])
-  if existing_number > incoming_number then
-    return -1
-  end
-  if existing_number == incoming_number then
-    if existing_event > ARGV[2] then
-      return -1
-    end
-    if existing_event == ARGV[2] then
-      return 0
-    end
-  end
+local function base(prefix, ns)
+  if ns == '' then return prefix .. ':live' end
+  return prefix .. ':ns:' .. ns .. ':live'
 end
 
-redis.call('GEOADD', KEYS[2], ARGV[5], ARGV[4], ARGV[1])
-redis.call('HSET', KEYS[1],
-  'vehicle_id', ARGV[1],
-  'event_id', ARGV[2],
-  'latitude', ARGV[4],
-  'longitude', ARGV[5],
-  'speed_kmh', ARGV[6],
-  'heading', ARGV[7],
-  'recorded_at', ARGV[8],
-  'recorded_at_ms', ARGV[3],
-  'received_at', ARGV[9],
-  'received_at_ms', ARGV[10],
-  'shipment_id', ARGV[11])
-return 1
+local function compare_and_set(hash_key, geo_key)
+  local existing_ms = redis.call('HGET', hash_key, 'recorded_at_ms')
+  if existing_ms then
+    local existing_event = redis.call('HGET', hash_key, 'event_id') or ''
+    local existing_number = tonumber(existing_ms)
+    local incoming_number = tonumber(ARGV[3])
+    if existing_number > incoming_number then
+      return -1
+    end
+    if existing_number == incoming_number then
+      if existing_event > ARGV[2] then
+        return -1
+      end
+      if existing_event == ARGV[2] then
+        return 0
+      end
+    end
+  end
+
+  redis.call('GEOADD', geo_key, ARGV[5], ARGV[4], ARGV[1])
+  redis.call('HSET', hash_key,
+    'vehicle_id', ARGV[1],
+    'event_id', ARGV[2],
+    'latitude', ARGV[4],
+    'longitude', ARGV[5],
+    'speed_kmh', ARGV[6],
+    'heading', ARGV[7],
+    'recorded_at', ARGV[8],
+    'recorded_at_ms', ARGV[3],
+    'received_at', ARGV[9],
+    'received_at_ms', ARGV[10],
+    'shipment_id', ARGV[11])
+  return 1
+end
+
+local prefix = ARGV[13]
+
+if ARGV[12] == 'pinned' then
+  local b = base(prefix, ARGV[14])
+  return compare_and_set(b .. ':location:' .. ARGV[1], b .. ':geo')
+end
+
+local active = redis.call('GET', KEYS[1]) or ''
+local shadow = redis.call('GET', KEYS[2])
+local ab = base(prefix, active)
+local result = compare_and_set(ab .. ':location:' .. ARGV[1], ab .. ':geo')
+if shadow and shadow ~= active then
+  local sb = base(prefix, shadow)
+  compare_and_set(sb .. ':location:' .. ARGV[1], sb .. ':geo')
+end
+return result
 """
 
 _OUTCOME_BY_CODE = {
@@ -205,16 +289,50 @@ def deserialize_location(fields: dict[str, Any]) -> LiveLocationRecord | None:
 
 
 class LiveLocationRepository:
-    """Atomic Redis reads and writes for live vehicle state."""
+    """Atomic Redis reads and writes for live vehicle state.
 
-    def __init__(self, client: Redis, *, prefix: str = "fleetpulse") -> None:
+    Without ``namespace`` the repository *follows the active projection*:
+    reads resolve the active pointer first and writes go through the routing
+    script (dual-writing to a shadow while a rebuild is registered). With
+    ``namespace`` it is pinned to exactly that namespace, which is how the
+    rebuild worker fills a shadow projection.
+    """
+
+    def __init__(
+        self,
+        client: Redis,
+        *,
+        prefix: str = "fleetpulse",
+        namespace: str | None = None,
+    ) -> None:
         self._client = client
-        self._keys = LiveLocationKeys(prefix)
+        self._pinned = namespace is not None
+        self._keys = LiveLocationKeys(prefix, namespace)
 
     @property
     def keys(self) -> LiveLocationKeys:
-        """Key generator for this repository's namespace."""
+        """Pinned keys, or the legacy keys for a repository that follows active.
+
+        For a following repository the legacy layout is only the *default*;
+        after a rebuild activates a namespace use :meth:`resolve_keys`.
+        """
         return self._keys
+
+    @property
+    def namespace(self) -> str | None:
+        """The pinned namespace, or ``None`` when following the active one."""
+        return self._keys.namespace if self._pinned else None
+
+    async def resolve_keys(self) -> LiveLocationKeys:
+        """Return the keys of the namespace this repository currently reads."""
+        if self._pinned:
+            return self._keys
+        try:
+            active = await cast(Awaitable[str | None], self._client.get(self._keys.active_pointer))
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Active projection lookup failed (%s)", type(exc).__name__)
+            raise LiveLocationStoreError("active projection lookup failed") from exc
+        return LiveLocationKeys(self._keys.prefix, active or None)
 
     async def apply(self, location: LiveLocationWrite) -> LocationUpdateOutcome:
         """Atomically write a newer observation and refresh the GEO index.
@@ -224,6 +342,20 @@ class LiveLocationRepository:
         equal timestamp whose ``event_id`` loses the deterministic tie-break)
         returns :attr:`LocationUpdateOutcome.STALE`. Neither mutates Redis.
         """
+        started = time.perf_counter()
+        try:
+            outcome = await self._apply(location)
+        except LiveLocationRejectedError:
+            REDIS_OPERATIONS.labels("apply", "rejected").inc()
+            raise
+        except LiveLocationStoreError:
+            REDIS_OPERATIONS.labels("apply", "error").inc()
+            raise
+        REDIS_OPERATIONS.labels("apply", outcome.value).inc()
+        REDIS_DURATION.labels("apply").observe(time.perf_counter() - started)
+        return outcome
+
+    async def _apply(self, location: LiveLocationWrite) -> LocationUpdateOutcome:
         if abs(location.latitude) > GEO_MAX_LATITUDE:
             raise LiveLocationRejectedError(
                 f"latitude is outside the Redis GEO range of +/-{GEO_MAX_LATITUDE}"
@@ -241,6 +373,9 @@ class LiveLocationRepository:
             fields["received_at"],
             fields["received_at_ms"],
             fields["shipment_id"],
+            "pinned" if self._pinned else "route",
+            self._keys.prefix,
+            self._keys.namespace or "",
         ]
         try:
             result = await cast(
@@ -248,8 +383,8 @@ class LiveLocationRepository:
                 self._client.eval(
                     UPDATE_SCRIPT,
                     2,
-                    self._keys.location(location.vehicle_id),
-                    self._keys.geo,
+                    self._keys.active_pointer,
+                    self._keys.shadow_pointer,
                     *arguments,
                 ),
             )
@@ -274,10 +409,11 @@ class LiveLocationRepository:
         error rather than a ``None`` result, because silently treating corrupt
         data as "vehicle unknown" would be misleading for a single lookup.
         """
+        keys = await self.resolve_keys()
         try:
             fields = await cast(
                 Awaitable[dict[str, Any]],
-                self._client.hgetall(self._keys.location(vehicle_id)),
+                self._client.hgetall(keys.location(vehicle_id)),
             )
         except (RedisError, OSError, TimeoutError) as exc:
             logger.warning(
@@ -302,8 +438,9 @@ class LiveLocationRepository:
         This is the instantaneous index cardinality, not a snapshot that stays
         valid across a paginated request sequence.
         """
+        keys = await self.resolve_keys()
         try:
-            total = await cast(Awaitable[int], self._client.zcard(self._keys.geo))
+            total = await cast(Awaitable[int], self._client.zcard(keys.geo))
         except (RedisError, OSError, TimeoutError) as exc:
             logger.warning("Live-location index count failed (%s)", type(exc).__name__)
             raise LiveLocationStoreError("live-location index count failed") from exc
@@ -322,8 +459,9 @@ class LiveLocationRepository:
             raise ValueError("offset must not be negative")
         if limit < 1:
             raise ValueError("limit must be at least 1")
-        members = await self._index_members(offset, offset + limit - 1)
-        return await self._fetch_records(members)
+        keys = await self.resolve_keys()
+        members = await self._index_members(keys, offset, offset + limit - 1)
+        return await self._fetch_records(keys, members)
 
     async def scan_indexed(
         self,
@@ -339,21 +477,24 @@ class LiveLocationRepository:
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
+        # One namespace for the whole scan, even if a rebuild activates a new
+        # one meanwhile: the superseded namespace outlives the cleanup grace.
+        keys = await self.resolve_keys()
         start = 0
         while True:
-            members = await self._index_members(start, start + batch_size - 1)
+            members = await self._index_members(keys, start, start + batch_size - 1)
             if not members:
                 return
-            records = await self._fetch_records(members)
+            records = await self._fetch_records(keys, members)
             if records:
                 yield records
             start += len(members)
 
-    async def _index_members(self, start: int, stop: int) -> list[str]:
+    async def _index_members(self, keys: LiveLocationKeys, start: int, stop: int) -> list[str]:
         try:
             raw = await cast(
                 Awaitable[list[str]],
-                self._client.zrange(self._keys.geo, start, stop),
+                self._client.zrange(keys.geo, start, stop),
             )
         except (RedisError, OSError, TimeoutError) as exc:
             logger.warning("Live-location index read failed (%s)", type(exc).__name__)
@@ -362,14 +503,16 @@ class LiveLocationRepository:
 
     async def _fetch_records(
         self,
+        keys: LiveLocationKeys,
         members: Sequence[str],
     ) -> list[LiveLocationRecord]:
         """Fetch hashes for ``members``, preserving their order."""
-        records = await self._fetch_records_by_member(members)
+        records = await self._fetch_records_by_member(keys, members)
         return [records[member] for member in members if member in records]
 
     async def _fetch_records_by_member(
         self,
+        namespace_keys: LiveLocationKeys,
         members: Sequence[str],
     ) -> dict[str, LiveLocationRecord]:
         """Fetch many hashes with one pipeline and skip malformed entries."""
@@ -383,7 +526,7 @@ class LiveLocationRepository:
             except (ValueError, TypeError):
                 logger.warning("Skipping malformed live-location GEO member")
                 continue
-            keys.append((member, self._keys.location(vehicle_id)))
+            keys.append((member, namespace_keys.location(vehicle_id)))
         if not keys:
             return {}
 
@@ -413,8 +556,9 @@ class LiveLocationRepository:
 
     async def coordinates(self, vehicle_id: UUID) -> tuple[float, float] | None:
         """Return ``(latitude, longitude)`` from the GEO index, if present."""
+        keys = await self.resolve_keys()
         try:
-            positions = await self._client.geopos(self._keys.geo, str(vehicle_id))
+            positions = await self._client.geopos(keys.geo, str(vehicle_id))
         except (RedisError, OSError, TimeoutError) as exc:
             logger.warning(
                 "Geo coordinate read failed for vehicle %s (%s)",
@@ -440,9 +584,10 @@ class LiveLocationRepository:
             raise ValueError("radius_km must be positive")
         if limit < 1:
             raise ValueError("limit must be at least 1")
+        keys = await self.resolve_keys()
         try:
             results = await self._client.geosearch(
-                self._keys.geo,
+                keys.geo,
                 longitude=longitude,
                 latitude=latitude,
                 radius=radius_km,
@@ -489,9 +634,10 @@ class LiveLocationRepository:
             raise ValueError("radius_km must be positive")
         if limit < 1:
             raise ValueError("limit must be at least 1")
+        keys = await self.resolve_keys()
         try:
             results = await self._client.geosearch(
-                self._keys.geo,
+                keys.geo,
                 longitude=longitude,
                 latitude=latitude,
                 radius=radius_km,
@@ -506,7 +652,7 @@ class LiveLocationRepository:
             raise LiveLocationStoreError("geo radius query failed") from exc
 
         members = [str(entry[0]) for entry in results]
-        records = await self._fetch_records_by_member(members)
+        records = await self._fetch_records_by_member(keys, members)
         nearby: list[NearbyLocationRecord] = []
         for entry in results:
             member, distance, _position = entry
@@ -523,10 +669,11 @@ class LiveLocationRepository:
 
     async def delete(self, vehicle_id: UUID) -> None:
         """Remove one vehicle from both the hash and the GEO index."""
+        keys = await self.resolve_keys()
         try:
             async with self._client.pipeline(transaction=True) as pipeline:
-                pipeline.delete(self._keys.location(vehicle_id))
-                pipeline.zrem(self._keys.geo, str(vehicle_id))
+                pipeline.delete(keys.location(vehicle_id))
+                pipeline.zrem(keys.geo, str(vehicle_id))
                 await pipeline.execute()
         except (RedisError, OSError, TimeoutError) as exc:
             raise LiveLocationStoreError("live-location delete failed") from exc

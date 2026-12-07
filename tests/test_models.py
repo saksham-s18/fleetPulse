@@ -8,8 +8,13 @@ from app.models.enums import DriverStatus, ShipmentStatus, VehicleStatus
 
 def test_all_domain_tables_are_registered() -> None:
     assert set(Base.metadata.tables) == {
+        "alert_transitions",
+        "alerts",
         "drivers",
+        "geofence_vehicle_states",
+        "geofences",
         "gps_telemetry",
+        "replay_jobs",
         "shipments",
         "vehicle_assignments",
         "vehicles",

@@ -17,28 +17,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-import pytest_asyncio
 from pydantic import SecretStr
 from redis.asyncio import Redis
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.core.config import Settings, get_settings
-from app.infrastructure.redis import RedisClient, create_redis_client, ensure_redis_ready
+from app.core.config import Settings
+from app.infrastructure.redis import RedisClient
 from app.models import GpsTelemetry
 from app.repositories.gps_telemetry import GpsTelemetryRepository
 from app.repositories.live_location import LiveLocationRepository, LiveLocationStoreError
 from app.schemas.live_location import LiveLocationWrite, LocationUpdateOutcome
 from app.workers import gps_replay
-from tests.integration.conftest import SeedRows
 from tests.integration.db_helpers import (
+    SeedRows,
     create_shipment_record,
     create_vehicle_record,
     make_telemetry_row,
@@ -139,37 +138,6 @@ async def run_replay(
 def assert_released(state: RunState) -> None:
     assert state.redis_closed is True
     assert state.engine_disposed is True
-
-
-@pytest_asyncio.fixture
-async def redis_client() -> AsyncIterator[Redis]:
-    client = create_redis_client(get_settings())
-    await ensure_redis_ready(client)
-    try:
-        yield client
-    finally:
-        await client.aclose()
-
-
-@pytest_asyncio.fixture
-async def namespace(redis_client: Redis) -> AsyncIterator[str]:
-    prefix = f"fleetpulse-test-{uuid4().hex[:12]}"
-    try:
-        yield prefix
-    finally:
-        keys = [key async for key in redis_client.scan_iter(match=f"{prefix}:*")]
-        if keys:
-            await redis_client.delete(*keys)
-
-
-@pytest.fixture
-def replay_settings(namespace: str) -> Settings:
-    return get_settings().model_copy(update={"redis_key_prefix": namespace})
-
-
-@pytest.fixture
-def live_repository(redis_client: Redis, namespace: str) -> LiveLocationRepository:
-    return LiveLocationRepository(redis_client, prefix=namespace)
 
 
 async def seed_vehicle_series(

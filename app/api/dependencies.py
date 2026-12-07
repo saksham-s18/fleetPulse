@@ -9,12 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.infrastructure.database import get_db_session
 from app.repositories.live_location import LiveLocationRepository
+from app.services.alert import AlertService
 from app.services.assignment import AssignmentService
 from app.services.driver import DriverService
+from app.services.geofence import GeofenceService
 from app.services.gps import GpsIngestService
 from app.services.gps_history import GpsHistoryService
 from app.services.gps_publisher import GpsEventPublisher
 from app.services.live_location import LiveLocationService
+from app.services.replay_jobs import ReplayJobService
 from app.services.shipment import ShipmentService
 from app.services.vehicle import VehicleService
 
@@ -39,6 +42,18 @@ def get_assignment_service(session: SessionDep) -> AssignmentService:
 
 def get_gps_history_service(session: SessionDep) -> GpsHistoryService:
     return GpsHistoryService(session)
+
+
+def get_alert_service(session: SessionDep) -> AlertService:
+    return AlertService(session)
+
+
+def get_geofence_service(session: SessionDep) -> GeofenceService:
+    return GeofenceService(session)
+
+
+def get_replay_job_service(session: SessionDep) -> ReplayJobService:
+    return ReplayJobService(session)
 
 
 def get_gps_publisher(request: Request) -> GpsEventPublisher:
@@ -84,6 +99,9 @@ DriverServiceDep = Annotated[DriverService, Depends(get_driver_service)]
 ShipmentServiceDep = Annotated[ShipmentService, Depends(get_shipment_service)]
 AssignmentServiceDep = Annotated[AssignmentService, Depends(get_assignment_service)]
 GpsHistoryServiceDep = Annotated[GpsHistoryService, Depends(get_gps_history_service)]
+AlertServiceDep = Annotated[AlertService, Depends(get_alert_service)]
+GeofenceServiceDep = Annotated[GeofenceService, Depends(get_geofence_service)]
+ReplayJobServiceDep = Annotated[ReplayJobService, Depends(get_replay_job_service)]
 GpsEventPublisherDep = Annotated[GpsEventPublisher, Depends(get_gps_publisher)]
 GpsIngestServiceDep = Annotated[GpsIngestService, Depends(get_gps_ingest_service)]
 RedisClientDep = Annotated[Redis, Depends(get_redis_client)]

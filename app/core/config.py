@@ -2,8 +2,9 @@
 
 from functools import lru_cache
 from typing import Literal
+from uuid import UUID
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnvironment = Literal["development", "staging", "production", "test"]
@@ -71,6 +72,18 @@ class Settings(BaseSettings):
     kafka_retry_delay_seconds: float = Field(default=1.0, ge=0)
     kafka_consumer_poll_timeout_seconds: float = Field(default=1.0, gt=0)
 
+    # The evaluation worker (geofences, route deviation) reads the same topic
+    # as the persistence worker but in its own consumer group, so each group
+    # receives every event and a slow evaluator never delays persistence.
+    kafka_evaluation_consumer_group_id: str = Field(
+        default="fleetpulse-evaluation", min_length=1, max_length=249
+    )
+    # Events the evaluator cannot process go to their own dead-letter topic so
+    # they are never mixed up with persistence failures.
+    kafka_evaluation_dlq_topic: str = Field(
+        default="gps.events.evaluation.dlq", min_length=1, max_length=249
+    )
+
     # Redis stores the live vehicle-location projection (latest location plus
     # a GEO index). The URL is a SecretStr so a password never appears in
     # reprs or logs. The API and the standalone GPS worker each own one client
@@ -91,6 +104,100 @@ class Settings(BaseSettings):
     redis_location_max_page_size: int = Field(default=100, ge=20, le=500)
     redis_location_nearby_max_radius_km: float = Field(default=100.0, gt=0)
     redis_location_nearby_max_limit: int = Field(default=500, ge=50, le=500)
+
+    # Managed replay jobs (``python -m app.workers.replay_worker``). A running
+    # job holds a lease that every checkpoint extends; when a worker dies the
+    # lease expires and another worker resumes from the persisted cursor.
+    replay_job_lease_seconds: int = Field(default=60, ge=5, le=3600)
+    replay_job_poll_interval_seconds: float = Field(default=2.0, gt=0)
+    replay_job_max_attempts: int = Field(default=3, ge=1, le=20)
+    replay_job_retry_backoff_seconds: float = Field(default=5.0, ge=0)
+    # Rebuild: rows received within this margin before the rebuild watermark
+    # are replayed again during catch-up, and the superseded Redis namespace
+    # is kept for the grace period so in-flight readers finish before it is
+    # deleted.
+    projection_catchup_margin_seconds: int = Field(default=300, ge=0)
+    projection_cleanup_grace_seconds: float = Field(default=30.0, ge=0)
+
+    # Operational alerts. A vehicle is inactive when its newest telemetry is at
+    # least this old. Route deviation compares a position with the straight
+    # great-circle corridor between shipment origin and destination.
+    alert_inactivity_threshold_seconds: int = Field(default=900, ge=60)
+    alert_monitor_interval_seconds: float = Field(default=60.0, ge=1)
+    # Safe-by-default scanning. The monitor refuses to start unless it is told what
+    # to watch: an explicit list of vehicle ids (comma separated) *or* the whole
+    # fleet. Old test data and decommissioned vehicles in a shared database would
+    # otherwise all raise alerts on the first run.
+    alert_monitor_vehicle_ids: str = ""
+    alert_monitor_fleet_scope: bool = False
+    # Vehicles silent for longer than this are dormant, not "newly inactive", and
+    # are never alerted (historical data, retired vehicles). Must exceed the threshold.
+    alert_inactivity_max_age_seconds: int = Field(default=86_400, ge=120, le=31_536_000)
+    # A freshly started monitor raises no new alerts for this long, giving a
+    # recovering ingestion pipeline time to persist its backlog (silence measured
+    # while the pipeline was down says nothing about the vehicles). Resolving
+    # continues. Not applied to ``--once``.
+    alert_monitor_startup_grace_seconds: int = Field(default=300, ge=0, le=86_400)
+    route_deviation_enabled: bool = True
+    route_deviation_threshold_meters: float = Field(default=2000.0, gt=0, le=100_000)
+    route_deviation_min_consecutive_events: int = Field(default=3, ge=1, le=100)
+    # A deviation alert is auto-resolved once the vehicle is within
+    # ``threshold * clear_ratio`` of the route (hysteresis against flapping).
+    route_deviation_clear_ratio: float = Field(default=0.8, gt=0, le=1)
+    # How long geofence/shipment definitions are cached by the evaluation worker.
+    # A new or changed geofence takes effect within this time; 0 disables caching.
+    evaluation_cache_ttl_seconds: float = Field(default=5.0, ge=0, le=3600)
+
+    @field_validator("alert_monitor_vehicle_ids", mode="before")
+    @classmethod
+    def _validate_monitor_vehicle_ids(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = ",".join(part.strip() for part in value.split(",") if part.strip())
+        for part in cleaned.split(",") if cleaned else []:
+            try:
+                UUID(part)
+            except ValueError as exc:
+                raise ValueError(
+                    "ALERT_MONITOR_VEHICLE_IDS must be a comma-separated list of UUIDs"
+                ) from exc
+        return cleaned
+
+    @property
+    def monitor_vehicle_ids(self) -> list[UUID]:
+        """The configured inactivity-monitor scope as UUIDs (empty when unset)."""
+        return [UUID(part) for part in self.alert_monitor_vehicle_ids.split(",") if part]
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> "Settings":
+        """Reject combinations that would silently misbehave at runtime."""
+        if self.kafka_evaluation_consumer_group_id == self.kafka_consumer_group_id:
+            raise ValueError(
+                "KAFKA_EVALUATION_CONSUMER_GROUP_ID must differ from KAFKA_CONSUMER_GROUP_ID: "
+                "a shared group would split events between the two workers"
+            )
+        if self.kafka_evaluation_dlq_topic in (self.kafka_gps_topic, self.kafka_gps_dlq_topic):
+            raise ValueError(
+                "KAFKA_EVALUATION_DLQ_TOPIC must differ from the GPS and GPS dead-letter topics"
+            )
+        if self.replay_job_poll_interval_seconds >= self.replay_job_lease_seconds:
+            raise ValueError(
+                "REPLAY_JOB_POLL_INTERVAL_SECONDS must be shorter than REPLAY_JOB_LEASE_SECONDS"
+            )
+        if self.alert_inactivity_max_age_seconds <= self.alert_inactivity_threshold_seconds:
+            raise ValueError(
+                "ALERT_INACTIVITY_MAX_AGE_SECONDS must exceed ALERT_INACTIVITY_THRESHOLD_SECONDS"
+            )
+        if self.alert_monitor_interval_seconds >= self.alert_inactivity_threshold_seconds:
+            raise ValueError(
+                "ALERT_MONITOR_INTERVAL_SECONDS must be shorter than "
+                "ALERT_INACTIVITY_THRESHOLD_SECONDS"
+            )
+        if self.monitor_vehicle_ids and self.alert_monitor_fleet_scope:
+            raise ValueError(
+                "ALERT_MONITOR_VEHICLE_IDS and ALERT_MONITOR_FLEET_SCOPE are mutually exclusive"
+            )
+        return self
 
     @field_validator("log_format", mode="before")
     @classmethod

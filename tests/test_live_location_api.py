@@ -67,6 +67,10 @@ async def seed(
 class BrokenRedis:
     """Client whose read commands always fail like an unreachable Redis."""
 
+    async def get(self, *args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise RedisConnectionError("connection lost")
+
     async def hgetall(self, *args: object, **kwargs: object) -> object:
         del args, kwargs
         raise RedisConnectionError("connection lost")

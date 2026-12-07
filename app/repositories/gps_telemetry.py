@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.gps_telemetry import GpsTelemetry
+from app.models.vehicle import Vehicle
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 
 
@@ -104,8 +105,12 @@ class GpsTelemetryRepository:
         after_recorded_at: datetime | None,
         after_event_id: UUID | None,
         limit: int,
+        received_since: datetime | None = None,
     ) -> list[GpsTelemetry]:
         """Return one replay batch in ``(recorded_at, event_id)`` order.
+
+        ``received_since`` (inclusive) keeps only rows ingested at or after that
+        instant; the projection rebuild uses it for its catch-up pass.
 
         The cursor is a strict tuple comparison on the same two columns used
         for ordering, so rows sharing a ``recorded_at`` are neither skipped nor
@@ -127,6 +132,8 @@ class GpsTelemetryRepository:
             filters.append(GpsTelemetry.recorded_at >= start)
         if end is not None:
             filters.append(GpsTelemetry.recorded_at <= end)
+        if received_since is not None:
+            filters.append(GpsTelemetry.received_at >= received_since)
         if after_recorded_at is not None and after_event_id is not None:
             filters.append(
                 tuple_(GpsTelemetry.recorded_at, GpsTelemetry.event_id)
@@ -177,3 +184,66 @@ class GpsTelemetryRepository:
             select(GpsTelemetry).where(*filters).order_by(*ordering).offset(offset).limit(limit)
         )
         return list(page_result.scalars().all()), total
+
+    async def count_vehicles_with_telemetry(self) -> int:
+        """Number of vehicles that have at least one durable observation.
+
+        This is the number of entries a complete live-location projection must
+        contain, and is what a rebuild verifies against. It probes the
+        ``(vehicle_id, recorded_at)`` index once per vehicle instead of
+        scanning the telemetry table.
+        """
+        result = await self._session.execute(
+            select(func.count())
+            .select_from(Vehicle)
+            .where(
+                select(GpsTelemetry.event_id).where(GpsTelemetry.vehicle_id == Vehicle.id).exists()
+            )
+        )
+        return int(result.scalar_one())
+
+    async def database_time(self) -> datetime:
+        """The PostgreSQL wall clock, used as a rebuild watermark.
+
+        ``received_at`` is assigned by PostgreSQL, so watermarks must come from
+        the same clock rather than from a worker host.
+        """
+        result = await self._session.execute(select(func.clock_timestamp()))
+        value: datetime = result.scalar_one()
+        return value
+
+    async def has_telemetry(self, vehicle_id: UUID) -> bool:
+        """Whether ``vehicle_id`` has any durable observation."""
+        result = await self._session.execute(
+            select(GpsTelemetry.event_id).where(GpsTelemetry.vehicle_id == vehicle_id).limit(1)
+        )
+        return result.first() is not None
+
+    async def previous_positions(
+        self, vehicle_id: UUID, shipment_id: UUID, *, before: datetime, limit: int
+    ) -> list[tuple[float, float]]:
+        """Positions reported strictly before ``before`` for one vehicle on one shipment.
+
+        Newest first, at most ``limit``. Route deviation uses them to require
+        several consecutive off-route observations.
+        """
+        rows = await self._session.execute(
+            select(GpsTelemetry.latitude, GpsTelemetry.longitude)
+            .where(
+                GpsTelemetry.vehicle_id == vehicle_id,
+                GpsTelemetry.shipment_id == shipment_id,
+                GpsTelemetry.recorded_at < before,
+            )
+            .order_by(GpsTelemetry.recorded_at.desc())
+            .limit(limit)
+        )
+        return [(float(latitude), float(longitude)) for latitude, longitude in rows.all()]
+
+    async def has_newer(self, vehicle_id: UUID, *, after: datetime) -> bool:
+        """Whether the vehicle has a durable observation recorded after ``after``."""
+        result = await self._session.execute(
+            select(GpsTelemetry.event_id)
+            .where(GpsTelemetry.vehicle_id == vehicle_id, GpsTelemetry.recorded_at > after)
+            .limit(1)
+        )
+        return result.first() is not None

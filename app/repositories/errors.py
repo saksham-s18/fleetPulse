@@ -13,6 +13,7 @@ _CONSTRAINT_MESSAGES: dict[str, str] = {
     "uq_vehicle_assignments_active_vehicle": "The vehicle already has an active assignment.",
     "uq_vehicle_assignments_active_driver": "The driver already has an active assignment.",
     "uq_vehicle_assignments_active_shipment": "The shipment already has an active assignment.",
+    "uq_replay_jobs_active_scope": "An identical replay job is already queued or running.",
 }
 
 
