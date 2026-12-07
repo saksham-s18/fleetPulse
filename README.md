@@ -46,8 +46,14 @@ repository currently contains these milestones:
   PostgreSQL telemetry to the Redis live-location projection (incremental
   repair; see [GPS replay worker](#gps-replay-worker-milestone-74)).
 
-Authentication, full projection rebuild, retention, partitioning, geofencing and
-Kubernetes manifests remain intentionally out of scope.
+- **Operational intelligence** — durable managed replay jobs and a safe full
+  Redis projection rebuild, circle/polygon geofences with entry/exit detection,
+  durable alerts with an acknowledge/resolve lifecycle (geofence, inactivity,
+  route deviation), and Prometheus/Grafana observability (see
+  [Operational intelligence](#operational-intelligence-replay-jobs-geofences-alerts-observability)).
+
+Authentication, retention, partitioning and Kubernetes manifests remain
+intentionally out of scope.
 
 ## Technology stack
 
@@ -91,17 +97,26 @@ fleetpulse/
 |   |   |-- dependencies.py      # Session and service dependencies
 |   |   |-- errors.py            # Consistent error envelope and handlers
 |   |   `-- routes/
+|   |       |-- alerts.py        # List, inspect, acknowledge, resolve alerts
 |   |       |-- assignments.py   # Assignment endpoints and history
 |   |       |-- drivers.py       # Driver endpoints
+|   |       |-- geofences.py     # Geofence CRUD, (de)activation, vehicle states
 |   |       |-- health.py        # GET /health/live, GET /health/ready
 |   |       |-- locations.py     # GPS ingestion + live-location read endpoints
+|   |       |-- metrics.py       # GET /metrics (Prometheus)
+|   |       |-- replay_jobs.py   # Create, inspect, list, cancel replay jobs
 |   |       |-- root.py          # GET /
 |   |       |-- shipments.py     # Shipment endpoints and transitions
 |   |       `-- vehicles.py      # Vehicle endpoints
 |   |-- core/
 |   |   |-- config.py            # Pydantic Settings (app + database)
+|   |   |-- context.py           # Correlation id context variable
 |   |   |-- exceptions.py        # Domain errors mapped to HTTP responses
-|   |   `-- logging.py           # Logging setup
+|   |   `-- logging.py           # Text/JSON logging with correlation ids
+|   |-- observability/
+|   |   |-- http.py              # Correlation-id and request-metrics middleware
+|   |   |-- metrics.py           # Private Prometheus registry and all metrics
+|   |   `-- server.py            # /metrics and /health/* for workers
 |   |-- infrastructure/
 |   |   |-- __init__.py
 |   |   |-- database.py          # Async engine, session factory, Base, probes
@@ -110,17 +125,24 @@ fleetpulse/
 |   |   `-- redis.py             # Async Redis client lifecycle and readiness
 |   |-- models/
 |   |   |-- __init__.py          # Central model registration for Alembic
-|   |   |-- enums.py             # Vehicle, driver and shipment statuses
+|   |   |-- enums.py             # Statuses, alert, geofence and job enums
+|   |   |-- alert.py             # alerts and alert_transitions
+|   |   |-- geofence.py          # geofences and geofence_vehicle_states
+|   |   |-- replay_job.py        # replay_jobs (durable job + lease + cursor)
 |   |   |-- vehicle.py
 |   |   |-- driver.py
 |   |   |-- shipment.py
 |   |   `-- vehicle_assignment.py
 |   |-- repositories/
+|   |   |-- alert.py             # Idempotent alert creation and lifecycle writes
 |   |   |-- assignment.py        # Assignment queries and active checks
 |   |   |-- driver.py
 |   |   |-- errors.py            # Integrity-error translation
+|   |   |-- geofence.py          # Geofence persistence
 |   |   |-- gps_telemetry.py     # Idempotent inserts + PostgreSQL history queries
 |   |   |-- live_location.py     # Redis hashes, GEO index and atomic update
+|   |   |-- projection.py        # Shadow/active namespace pointers and cleanup
+|   |   |-- replay_job.py        # Lease-based claim and fenced checkpoints
 |   |   |-- shipment.py
 |   |   `-- vehicle.py
 |   |-- schemas/
@@ -136,25 +158,42 @@ fleetpulse/
 |   |   |-- system.py
 |   |   `-- vehicle.py
 |   |-- services/
+|   |   |-- alert.py             # Alert queries and acknowledge/resolve rules
 |   |   |-- assignment.py        # Assignment business rules
 |   |   |-- driver.py
 |   |   |-- durable_gps_handler.py # PostgreSQL first, then Redis projection
+|   |   |-- evaluation_handler.py # Geofence + route-deviation handler
+|   |   |-- geofence.py          # Geofence CRUD rules
+|   |   |-- geofence_evaluation.py # Per-event evaluation and alert creation
+|   |   |-- geofence_state.py    # Pure enter/exit/dwell state machine
+|   |   |-- geometry.py          # Haversine, circle, polygon, segment distance
 |   |   |-- gps.py               # GPS ingestion: validate, then publish
 |   |   |-- gps_consumer.py      # Dedup, retries and quarantine pipeline
 |   |   |-- gps_history.py       # PostgreSQL-only history reads and 404 rules
 |   |   |-- gps_publisher.py     # GpsEventPublisher protocol and errors
 |   |   |-- gps_telemetry.py     # Commit-before-success persistence service
+|   |   |-- inactivity_monitor.py # Vehicle-inactivity alerts
 |   |   |-- live_location.py     # Validation, mapping and staleness
 |   |   |-- live_location_handler.py # GPS event → Redis projection handler
 |   |   |-- pagination.py
+|   |   |-- projection_rebuild.py # Shadow rebuild, verify, activate
+|   |   |-- replay.py            # Batch replay of telemetry into Redis
+|   |   |-- replay_context.py    # Checkpoint/cancel/stop contract of a job
+|   |   |-- replay_jobs.py       # Job create/list/cancel rules
+|   |   |-- replay_runner.py     # Claim and execute jobs under a lease
+|   |   |-- route_deviation.py   # Corridor deviation and hysteresis
 |   |   |-- shipment.py
 |   |   |-- shipment_transitions.py
 |   |   |-- transactions.py      # Commit/rollback and integrity translation
 |   |   `-- vehicle.py
 |   `-- workers/
 |       |-- __init__.py
+|       |-- alert_monitor.py     # python -m app.workers.alert_monitor
+|       |-- evaluation_worker.py # python -m app.workers.evaluation_worker
 |       |-- gps_replay.py        # python -m app.workers.gps_replay
-|       `-- gps_worker.py        # python -m app.workers.gps_worker
+|       |-- gps_worker.py        # python -m app.workers.gps_worker
+|       |-- replay_worker.py     # python -m app.workers.replay_worker
+|       `-- runtime.py           # Shutdown handlers, worker id, metrics server
 |-- alembic/
 |   |-- env.py                   # Async migration environment
 |   |-- script.py.mako
@@ -199,6 +238,9 @@ fleetpulse/
 |       |-- test_live_location_redis.py # Real Redis hashes, GEO, paging and freshness
 |       |-- test_live_location_api_redis.py # Read API smoke tests against Redis
 |       `-- test_models.py       # Constraints and relationship tests
+|-- ops/
+|   |-- prometheus/              # prometheus.yml (scrape targets), rules.yml
+|   `-- grafana/                 # Provisioned datasource and dashboard
 |-- simulator/
 |   |-- __init__.py
 |   |-- __main__.py              # python -m simulator
@@ -262,6 +304,32 @@ logs and representations.
 | `REDIS_LOCATION_MAX_PAGE_SIZE` | `100`                                                  | Maximum `page_size` for live-location lists  |
 | `REDIS_LOCATION_NEARBY_MAX_RADIUS_KM` | `100`                                             | Maximum nearby search radius in kilometres   |
 | `REDIS_LOCATION_NEARBY_MAX_LIMIT` | `500`                                                 | Maximum nearby result limit                  |
+| `LOG_FORMAT`               | `text`                                                   | `text` or `json` (one object per line); both carry the correlation id |
+| `METRICS_ENABLED`          | `true`                                                   | Serve `GET /metrics` and record request metrics |
+| `WORKER_METRICS_HOST`      | `127.0.0.1`                                              | Bind address of worker `/metrics` and `/health/*` |
+| `WORKER_METRICS_PORT`      | `0`                                                      | Worker endpoint port; `0` disables it (override with `--metrics-port`) |
+| `KAFKA_EVALUATION_CONSUMER_GROUP_ID` | `fleetpulse-evaluation`                        | Consumer group of the evaluation worker; must differ from `KAFKA_CONSUMER_GROUP_ID` |
+| `KAFKA_EVALUATION_DLQ_TOPIC` | `gps.events.evaluation.dlq`                            | Evaluation dead-letter topic; must differ from the GPS and GPS DLQ topics |
+| `EVALUATION_CACHE_TTL_SECONDS` | `5`                                                  | Geofence/shipment definition cache; `0` disables |
+| `ALERT_INACTIVITY_THRESHOLD_SECONDS` | `900`                                           | Silence after which a vehicle is inactive (min 60) |
+| `ALERT_MONITOR_INTERVAL_SECONDS` | `60`                                                | Alert monitor cycle interval (must be shorter than the threshold) |
+| `ALERT_MONITOR_VEHICLE_IDS` | empty                                                | Comma-separated vehicle UUIDs the monitor watches |
+| `ALERT_MONITOR_FLEET_SCOPE` | `false`                                              | Opt in to watching every active vehicle (exclusive with the list) |
+| `ALERT_INACTIVITY_MAX_AGE_SECONDS` | `86400`                                       | Vehicles silent longer are dormant and never alerted |
+| `ALERT_MONITOR_STARTUP_GRACE_SECONDS` | `300`                                      | No new alerts this long after the monitor starts |
+| `ALLOWED_HOSTS` | `*`                                                          | Accepted Host headers; `*` rejected in staging/production |
+| `PUBLISH_HOST` | `127.0.0.1`                                                   | Interface Compose publishes PostgreSQL, Kafka and Redis on |
+| `ROUTE_DEVIATION_ENABLED`  | `true`                                                   | Evaluate route deviation in the evaluation worker |
+| `ROUTE_DEVIATION_THRESHOLD_METERS` | `2000`                                           | Distance from the route that counts as off route |
+| `ROUTE_DEVIATION_MIN_CONSECUTIVE_EVENTS` | `3`                                        | Consecutive off-route events needed for an alert |
+| `ROUTE_DEVIATION_CLEAR_RATIO` | `0.8`                                                 | Back on route at or below `threshold * ratio` |
+| `REPLAY_JOB_LEASE_SECONDS` | `60`                                                     | Job lease; a dead worker's job is resumed after it expires |
+| `REPLAY_JOB_POLL_INTERVAL_SECONDS` | `2`                                              | Idle poll interval (must be below the lease) |
+| `REPLAY_JOB_MAX_ATTEMPTS`  | `3`                                                      | Attempts before a job fails after transient errors |
+| `REPLAY_JOB_RETRY_BACKOFF_SECONDS` | `5`                                              | Delay before a re-queued job can be claimed |
+| `PROJECTION_CATCHUP_MARGIN_SECONDS` | `300`                                           | Rebuild catch-up overlap before the watermark |
+| `PROJECTION_CLEANUP_GRACE_SECONDS` | `30`                                             | Wait before the superseded namespace is deleted |
+| `PROMETHEUS_PORT`, `GRAFANA_PORT`, `GRAFANA_ADMIN_PASSWORD` | `9090`, `3000`, `fleetpulse-local` | Optional observability profile (Compose only) |
 
 OpenAPI documentation (`/docs`, `/redoc`, `/openapi.json`) is enabled only when
 `APP_ENV=development`.
@@ -1060,7 +1128,7 @@ python -m app.workers.gps_replay --max-events 1000 --log-level DEBUG
 | `--from TS`, `--to TS` | Inclusive `recorded_at` bounds, ISO 8601 **with** a UTC offset (naive values are rejected). `--from` must not be after `--to`. |
 | `--batch-size N` | Rows per PostgreSQL batch, 1-5000 (default 100). |
 | `--max-events N` | Stop after `N` events in `(recorded_at, event_id)` order; `N >= 1`. Never reads more than the cap. |
-| `--mode incremental` | The only mode: re-apply without clearing Redis. Full rebuild is not implemented. |
+| `--mode incremental` | The only mode of this one-shot CLI: re-apply without clearing Redis. For a full rebuild use a `rebuild` [replay job](#managed-replay-jobs). |
 | `--log-level LEVEL` | Override `LOG_LEVEL`. |
 
 Invalid arguments exit with code 2. The worker requires `REDIS_ENABLED=true`.
@@ -1087,15 +1155,431 @@ credentials.
 
 - Replay is **safe to rerun from the beginning**, any number of times: applied
   rows are `unchanged` or `stale` on the second pass.
-- Replay does **not resume**. The cursor is in memory for one run only. After a
-  failure or interrupt, rerun the same command; it starts again from the first
-  row of the selected window (use `--from` to narrow it). A persisted cursor is
-  not implemented.
+- This one-shot CLI does **not resume**: its cursor is in memory for one run
+  only. After a failure or interrupt, rerun the same command (use `--from` to
+  narrow it). Durable, resumable replay is provided by the
+  [managed replay jobs](#managed-replay-jobs).
 - Concurrent live ingestion is safe, but replay is a snapshot-free scan: rows
   committed behind the cursor while a run is in progress are not revisited
   (the live consumer already projects them).
 - Redis is never cleared. Vehicles absent from PostgreSQL keep their Redis
   state.
+
+## Operational intelligence (replay jobs, geofences, alerts, observability)
+
+PostgreSQL stays the source of truth. Redis is a projection that can be thrown
+away and rebuilt. Kafka delivers **at least once**: every effect below is
+idempotent, and nothing here claims exactly-once processing.
+
+```text
+                  POST /api/v1/locations
+                            |
+                            v
+                 Kafka  gps.events  (key = vehicle_id)
+                  |                         |
+   group fleetpulse-gps-processors   group fleetpulse-evaluation
+                  |                         |
+          gps_worker                evaluation_worker
+        PostgreSQL + Redis      geofence state + alerts (PostgreSQL)
+                                            |
+   alert_monitor (every 60 s) --------------+--> alerts, alert_transitions
+   replay_worker (jobs table) --> Redis projection (active / shadow namespace)
+```
+
+### Processes
+
+Every worker is an independent process; none is started by the API.
+
+| Command | Role | Needs |
+| --- | --- | --- |
+| `uvicorn app.main:app` | REST API, `GET /metrics` | PostgreSQL, Kafka, Redis |
+| `python -m app.workers.gps_worker` | Persist telemetry, then project to Redis | Kafka, PostgreSQL, Redis |
+| `python -m app.workers.evaluation_worker` | Geofence enter/exit and route-deviation alerts | Kafka, PostgreSQL |
+| `python -m app.workers.alert_monitor` | Vehicle-inactivity alerts (`--once` runs one cycle) | PostgreSQL |
+| `python -m app.workers.replay_worker` | Executes replay and rebuild jobs (`--once` drains the queue) | PostgreSQL, Redis |
+| `python -m app.workers.gps_replay` | Legacy one-shot incremental replay (Milestone 7.4) | PostgreSQL, Redis |
+
+All workers accept `--duration-seconds`, `--log-level` and `--metrics-port`, and
+stop gracefully on `Ctrl+C`/`SIGTERM` (the record or job in flight is finished
+or checkpointed first). Several instances of the same worker can run at once.
+
+### Kafka topics and consumer groups
+
+| Topic | Producer | Consumer group | Purpose |
+| --- | --- | --- | --- |
+| `gps.events` | API | `fleetpulse-gps-processors` | Persistence and Redis projection |
+| `gps.events` | API | `fleetpulse-evaluation` | Geofences and route deviation |
+| `gps.events.dlq` | gps worker | - | Persistence/projection failures |
+| `gps.events.evaluation.dlq` | evaluation worker | - | Evaluation failures |
+
+Each group keeps its own offsets and receives every event, so a slow or stopped
+evaluator never delays persistence, and either group can be replayed by giving
+it a new group id. Settings validation rejects equal group ids and shared DLQ
+topics. The two workers are not ordered against each other: the evaluator never
+assumes an event is already persisted (see *Known limitations*).
+
+### Managed replay jobs
+
+`POST /api/v1/replay-jobs` creates a durable job in PostgreSQL (`replay_jobs`);
+a replay worker executes it. Jobs survive restarts: the cursor `(recorded_at,
+event_id)` and the counters are checkpointed together, so a crashed worker's job
+is resumed by another worker from the last checkpoint without double counting.
+
+```powershell
+# Re-apply one vehicle's last day to the active projection
+curl -X POST http://127.0.0.1:8000/api/v1/replay-jobs -H "Content-Type: application/json" -d '{
+  "kind": "incremental", "vehicle_id": "<uuid>", "batch_size": 500,
+  "window_start": "2026-06-01T00:00:00+00:00", "window_end": "2026-06-02T00:00:00+00:00"
+}'
+
+# Full, safe rebuild of the whole projection
+curl -X POST http://127.0.0.1:8000/api/v1/replay-jobs -H "Content-Type: application/json" -d '{"kind": "rebuild"}'
+
+curl http://127.0.0.1:8000/api/v1/replay-jobs/<job-id>             # status, progress, cursor, phase
+curl "http://127.0.0.1:8000/api/v1/replay-jobs?status=running"      # list (also ?kind=, paging)
+curl -X POST http://127.0.0.1:8000/api/v1/replay-jobs/<job-id>/cancel
+```
+
+| Endpoint | Meaning |
+| --- | --- |
+| `POST /api/v1/replay-jobs` | `202` + the queued job. `kind` is `incremental` (default) or `rebuild`. Scope: `vehicle_id` *or* `shipment_id`, optional inclusive `window_start`/`window_end` (with UTC offset), `batch_size` 1-5000, `max_events`. A rebuild always covers everything, so scope filters are `422`. An equal active job is `409`. |
+| `GET /api/v1/replay-jobs/{id}` | Status (`queued`, `running`, `completed`, `failed`, `cancelled`), `progress` (batches, scanned/applied/unchanged/stale/rejected, cursor), `phase`, attempts, lease holder, error code/message. |
+| `GET /api/v1/replay-jobs` | Newest first; filters `status`, `kind`; `page`, `page_size`. |
+| `POST /api/v1/replay-jobs/{id}/cancel` | A queued job is cancelled at once; a running job stops at its next checkpoint (`cancel_requested` is set), and immediately if its worker is gone. A job that already finished or was cancelled is `409`. A rebuild past activation cannot be undone and completes instead. |
+
+Coordination: workers claim jobs with `FOR UPDATE SKIP LOCKED` under a lease
+(`REPLAY_JOB_LEASE_SECONDS`); every write is fenced by the lease holder, so a
+worker that lost its lease cannot overwrite the new owner. A partial unique index
+on `(kind, scope_key)` allows one active job per scope. Transient Redis or
+PostgreSQL failures re-queue the job with a backoff (`REPLAY_JOB_MAX_ATTEMPTS`),
+then it is `failed` with an error code. Replay is a compare-and-set, so repeating
+a batch is harmless and older telemetry never overwrites a newer live location.
+
+### Safe full projection rebuild
+
+A `rebuild` job never touches the active projection until the new one is proven:
+
+1. **Register** a shadow namespace (`projection:shadow` pointer). From this
+   instant one Lua script applies every live write to the active namespace
+   *and* the shadow, so events that arrive during the rebuild are not lost.
+2. **Replay** all durable telemetry into the shadow with the same atomic
+   compare-and-set (a late row can never overwrite a newer one).
+3. **Catch up**: rows received since `watermark - PROJECTION_CATCHUP_MARGIN_SECONDS`
+   are replayed once more (idempotent defence in depth).
+4. **Verify**: every vehicle with telemetry must exist in the shadow, and the
+   shadow must be at least as new as the active projection for every vehicle.
+   A failed verification aborts the job and discards the shadow.
+5. **Activate**: a single Lua script switches `projection:active` and drops the
+   shadow registration. All readers and writers resolve the active namespace per
+   operation, so none of them sees a half-switched state.
+6. **Clean up**: after `PROJECTION_CLEANUP_GRACE_SECONDS` the superseded namespace
+   is deleted (only keys of that exact namespace; never `FLUSHDB`).
+
+Keys are `{prefix}:ns:{namespace}:...` for namespaces created by rebuilds;
+the original un-namespaced keys remain the active projection until the first
+activation, so existing data keeps working. A failed or cancelled rebuild
+discards only its shadow. If the worker crashes, the job resumes from its
+persisted phase and cursor; if the shadow registration was lost, it restarts
+from scratch. A stale namespace left by a crash is removed by the next rebuild's
+cleanup.
+
+### Geofences
+
+Circles and simple polygons, fleet-wide or bound to one vehicle, with an optional
+dwell time. Entry/exit detection runs in the evaluation worker, never in the
+ingestion API, so it cannot slow event acceptance.
+
+```powershell
+# Circle, fleet-wide, a vehicle must stay on the other side for 30 s before an alert
+curl -X POST http://127.0.0.1:8000/api/v1/geofences -H "Content-Type: application/json" -d '{
+  "name": "Berlin depot", "shape": "circle",
+  "center_latitude": 52.52, "center_longitude": 13.405, "radius_meters": 500,
+  "dwell_seconds": 30
+}'
+
+# Polygon bound to one vehicle (at least 3 vertices; the closing vertex is optional)
+curl -X POST http://127.0.0.1:8000/api/v1/geofences -H "Content-Type: application/json" -d '{
+  "name": "Yard", "shape": "polygon", "vehicle_id": "<uuid>",
+  "vertices": [{"latitude": 52.51, "longitude": 13.40}, {"latitude": 52.51, "longitude": 13.42},
+               {"latitude": 52.53, "longitude": 13.42}, {"latitude": 52.53, "longitude": 13.40}]
+}'
+```
+
+| Endpoint | Meaning |
+| --- | --- |
+| `POST /api/v1/geofences` | `201`. Validation errors are `422` (see below). Unknown `vehicle_id` is `404`. |
+| `GET /api/v1/geofences` | Newest first; filters `vehicle_id`, `is_active`, `shape`; paging. |
+| `GET /api/v1/geofences/{id}` | One geofence. |
+| `PATCH /api/v1/geofences/{id}` | Partial update. Geometry is replaced as a whole (send `shape` with its fields); `"vehicle_id": null` makes it fleet-wide. |
+| `POST /api/v1/geofences/{id}/deactivate`, `/activate` | Idempotent. Deactivated geofences are ignored by the evaluator but kept. Activating resets the per-vehicle states. |
+| `DELETE /api/v1/geofences/{id}` | `204`. Alerts that referenced it are kept (`geofence_id` becomes `null`). |
+| `GET /api/v1/geofences/{id}/vehicles?state=inside` | Per-vehicle state (`inside`/`outside`, pending transition, last event). |
+
+Validation: latitude -90..90, longitude -180..180; circle radius > 0 and at most
+500 000 m; polygon 3-200 vertices, no self-intersection, not degenerate
+(collinear), longitude span at most 180 degrees (no antimeridian crossing);
+`dwell_seconds` 0-86400. Planar ray casting is used for polygons, so very large
+polygons near the poles are not supported.
+
+Semantics:
+
+- A boundary point is **inside** (circle: great-circle distance <= radius).
+- Per (geofence, vehicle) state lives in PostgreSQL. An event is applied only if
+  its `(recorded_at, event_id)` is **strictly newer** than the stored pair: a
+  redelivery (equal) is a duplicate and a late event (older) is out of order;
+  both change nothing.
+- A vehicle first seen inside counts as an **enter**; first seen outside raises
+  nothing.
+- With `dwell_seconds = D` the vehicle must be observed on the other side of the
+  boundary for `D` seconds (measured on event timestamps) before the transition
+  is confirmed. Coming back cancels the pending transition (flapping is
+  suppressed).
+- The state change and its alert are written in **one transaction**; the alert's
+  `dedupe_key` contains the confirming event id, so a crash can never leave one
+  without the other and a redelivery never duplicates the alert.
+- Definitions are cached for `EVALUATION_CACHE_TTL_SECONDS`; whether a geofence
+  is still active is always re-checked inside the transaction.
+
+### Alerts
+
+Alert types: `GEOFENCE_ENTER`, `GEOFENCE_EXIT`, `VEHICLE_INACTIVE`,
+`ROUTE_DEVIATION`. Severity: `info`, `warning`, `critical`. Lifecycle:
+`open -> acknowledged -> resolved` (or `open -> resolved`); every change is
+recorded in `alert_transitions` with its actor and note.
+
+```powershell
+curl "http://127.0.0.1:8000/api/v1/alerts?status=open&type=VEHICLE_INACTIVE&vehicle_id=<uuid>"
+curl "http://127.0.0.1:8000/api/v1/alerts?unresolved_only=true&created_from=2026-06-01T00:00:00%2B00:00"
+curl http://127.0.0.1:8000/api/v1/alerts/<alert-id>                 # includes the history
+curl -X POST http://127.0.0.1:8000/api/v1/alerts/<alert-id>/acknowledge -H "Content-Type: application/json" -d '{"actor": "dispatcher-1", "note": "calling the driver"}'
+curl -X POST http://127.0.0.1:8000/api/v1/alerts/<alert-id>/resolve
+```
+
+| Endpoint | Meaning |
+| --- | --- |
+| `GET /api/v1/alerts` | Newest first. Filters: `status`, `type`, `severity`, `vehicle_id`, `shipment_id`, `geofence_id`, `created_from`/`created_to` (inclusive, with offset), `unresolved_only`; `page`, `page_size` (max 100). |
+| `GET /api/v1/alerts/{id}` | Alert with its status history. |
+| `POST /api/v1/alerts/{id}/acknowledge` | Optional body `{actor, note}`. Repeating it changes nothing; a resolved alert is `409`. |
+| `POST /api/v1/alerts/{id}/resolve` | Optional body. Repeating it changes nothing. |
+
+`actor` is a free-text label: FleetPulse has no user accounts yet, so it is
+**not authenticated** and must not be treated as proof of identity.
+
+Idempotent creation and re-trigger rules:
+
+| Alert | Deduplication | Re-trigger |
+| --- | --- | --- |
+| Geofence enter/exit | `geofence:{id}:{vehicle}:{enter\|exit}:{event_id}` | A new transition has a new confirming event, so a new alert |
+| `VEHICLE_INACTIVE` | one per silence **episode** (`inactive:{vehicle}:{last_seen_ms}`) and one unresolved per vehicle (partial unique index) | Raised again only after the vehicle reported and went silent again; an operator resolving an alert does not re-raise the same episode |
+| `ROUTE_DEVIATION` | keyed by the triggering event; one unresolved per vehicle and shipment | If an operator resolves it while the vehicle is still off route, the next off-route event raises a fresh alert |
+
+Creation is `INSERT ... ON CONFLICT DO NOTHING`, so concurrent workers and
+redeliveries cannot create duplicates, and metrics count each alert once.
+
+**Inactivity.** A vehicle with status `active` that has reported at least once is
+inactive when its newest telemetry was *received* (`received_at`, assigned by
+PostgreSQL, so a wrong device clock cannot hide silence) more than
+`ALERT_INACTIVITY_THRESHOLD_SECONDS` ago. The monitor
+(`python -m app.workers.alert_monitor`) scans in keyset batches, raises alerts,
+and resolves them automatically when the vehicle reports again or stops being
+`active`. Several monitors may run at once.
+
+The monitor is **safe by default** and will not start until it is told what to
+watch (exit code 2 and a log line explain what is missing):
+
+```powershell
+# 1. See what would happen. Writes nothing (the real statements run, then roll back).
+python -m app.workers.alert_monitor --fleet --once --dry-run
+
+# 2. Watch explicit vehicles only ...
+python -m app.workers.alert_monitor --vehicle-id <uuid> --vehicle-id <uuid>
+
+# 3. ... or opt in to the whole fleet.
+python -m app.workers.alert_monitor --fleet
+```
+
+| Guard | Setting / flag | Default | Effect |
+|---|---|---|---|
+| Explicit scope | `--vehicle-id` (repeatable), `--fleet`; `ALERT_MONITOR_VEHICLE_IDS`, `ALERT_MONITOR_FLEET_SCOPE` | none: refuses to start | Never alerts on vehicles nobody asked about |
+| Dormancy ceiling | `--max-age-seconds`, `ALERT_INACTIVITY_MAX_AGE_SECONDS` | 86400 | A vehicle silent for longer is *dormant* (old test data, retired vehicle): no alert |
+| Startup grace | `--startup-grace-seconds`, `ALERT_MONITOR_STARTUP_GRACE_SECONDS` | 300 | No *new* alerts for this long after start, so a recovering pipeline can persist its backlog first. Resolving continues. Not applied to `--once` |
+| Dry run | `--dry-run` | off | Reports `would_be_created` / `would_be_resolved` and the first 20 vehicle ids; no writes, no metrics |
+
+Startup validation rejects an interval that is not shorter than the threshold, a
+ceiling that does not exceed the threshold, a malformed vehicle list, and a list
+combined with the fleet flag. A shutdown request is honoured between batches
+(each batch is its own transaction, so a stop never leaves a half-written batch);
+the next cycle simply continues, because every step is idempotent.
+`/health/ready` of the monitor reports *not ready* when no cycle has completed for
+three intervals plus 60 s, so a wedged loop is visible even though the process is up.
+
+**Route deviation.** The expected route of a shipment is the great-circle segment
+from its origin to its destination (both must contain `latitude`/`longitude`).
+For an event carrying the `shipment_id` of an `in_transit` shipment, the
+deviation is the shortest distance from the position to that segment. It is
+*off route* above `ROUTE_DEVIATION_THRESHOLD_METERS` and *back on route* at or
+below `threshold * ROUTE_DEVIATION_CLEAR_RATIO` (hysteresis). An alert needs
+`ROUTE_DEVIATION_MIN_CONSECUTIVE_EVENTS` consecutive off-route observations
+(previous ones come from persisted telemetry, so a restart reaches the same
+decision), is `critical` above twice the threshold, and is resolved
+automatically when the vehicle is back on route or the shipment leaves
+`in_transit`. A late event describing a past deviation is ignored.
+
+### Observability
+
+**Metrics.** The API serves `GET /metrics`; each worker serves `/metrics`,
+`/health/live` and `/health/ready` when given a port (`--metrics-port`, or
+`WORKER_METRICS_PORT`; `0` disables it). Workers bind to `127.0.0.1` unless
+`WORKER_METRICS_HOST` says otherwise. `/health/ready` is `503` until the worker is
+the worker has connected its dependencies. The replay worker and the alert
+monitor also report not-ready while they cannot reach PostgreSQL or Redis.
+
+| Family | Metrics (prefix `fleetpulse_`) |
+| --- | --- |
+| API | `http_requests_total{method,route,status}`, `http_request_duration_seconds{method,route}`, `gps_ingest_total{result}` |
+| Consumers | `consumer_messages_total{consumer,outcome}`, `consumer_processing_seconds{consumer}`, `kafka_consumer_lag{consumer,topic,partition}` |
+| Redis | `redis_operations_total{operation,outcome}`, `redis_operation_duration_seconds{operation}` |
+| Replay | `replay_jobs_total{kind,status}`, `replay_jobs_running{kind}`, `replay_events_total{outcome}`, `replay_batch_duration_seconds`, `projection_activations_total` |
+| Geofences and alerts | `geofence_evaluations_total{result}`, `geofence_transitions_total{direction}`, `alerts_created_total{type,severity}`, `alerts_auto_resolved_total{type}`, `alerts_unresolved{type,status}`, `alert_monitor_cycles_total{result}` |
+| Workers | `worker_up{worker}` |
+
+Label values are fixed enumerations and route **templates**; vehicle ids, event
+ids, URLs, connection strings and other request data never become labels, and
+unmatched URLs share one `unmatched` label. The endpoints are operational data:
+expose them to the monitoring network only. Set `METRICS_ENABLED=false` to remove
+the API endpoint and request metrics.
+
+**Correlation ids.** Every API response carries `X-Correlation-ID` (the request's
+header when it is a safe value up to 64 characters of `A-Z a-z 0-9 . _ : -`,
+otherwise a generated one). The id appears in every log line of the request
+(`[id]` in text logs, `correlation_id` in JSON logs) and is sent to Kafka as the
+`x-correlation-id` message header, so the consumers' log lines for that event
+carry the same id. It is a header, never part of the event payload.
+`LOG_FORMAT=json` switches to one JSON object per line; passwords and
+connection strings are not logged (exception text is omitted in JSON logs).
+
+**Prometheus and Grafana (optional, local).**
+
+```powershell
+docker compose --profile observability up -d prometheus grafana
+```
+
+Both containers bind to `127.0.0.1` (Prometheus `:9090`, Grafana `:3000`, login
+`admin` with `GRAFANA_ADMIN_PASSWORD`, default `fleetpulse-local` - change it for
+anything shared). Prometheus reaches the host processes through
+`host.docker.internal`, so start them on the host with these ports and
+`WORKER_METRICS_HOST=0.0.0.0` (the container cannot reach a loopback-only
+endpoint):
+
+```powershell
+$env:WORKER_METRICS_HOST = "0.0.0.0"
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m app.workers.gps_worker --metrics-port 9101
+python -m app.workers.evaluation_worker --metrics-port 9102
+python -m app.workers.alert_monitor --metrics-port 9103
+python -m app.workers.replay_worker --metrics-port 9104
+```
+
+Prometheus scrape targets, six alert rules (target down, consumer lag, messages
+dead-lettered, consumer errors, API 5xx ratio, failing monitor) and the provisioned
+**FleetPulse - Operations** dashboard live in [ops/](ops/). `0.0.0.0` exposes the
+worker endpoints on every network interface of the host: use it on a development
+machine only.
+
+### Production hardening and deployment restrictions
+
+**There is no authentication or authorisation anywhere in FleetPulse.** Anyone who
+can reach the API can create geofences, acknowledge or resolve alerts, start replay
+and rebuild jobs and read every location. Until authentication exists, run it only
+on a private network behind an authenticating reverse proxy or VPN, and treat
+these restrictions as part of the deployment, not as suggestions:
+
+- **Do not expose the API, `/metrics`, the worker metrics ports, PostgreSQL,
+  Redis or Kafka to the internet.** Redis and Kafka have no authentication or TLS
+  in this stack. `compose.yaml` now publishes PostgreSQL, Kafka and Redis on
+  `127.0.0.1` only (`PUBLISH_HOST`, default `127.0.0.1`; it used to listen on all
+  interfaces, which exposed an unauthenticated Redis to the local network). Existing
+  containers pick this up with `docker compose up -d`.
+- **Workers bind their metrics endpoint to `127.0.0.1`.** `WORKER_METRICS_HOST=0.0.0.0`
+  is only for a Prometheus container on the same host or a private scrape network.
+- **`/metrics` of the API is unauthenticated** (`METRICS_ENABLED=false` removes it
+  and the request metrics). Block it at the proxy for external clients. Metric labels are
+  low-cardinality and never contain ids, URLs or configuration; the exposition is
+  covered by a test that searches it for connection strings and secrets.
+- **Host header allow-list.** `ALLOWED_HOSTS` (comma separated, default `*`) enables
+  Starlette's trusted-host check; `*` is **rejected at startup** when `APP_ENV` is
+  `staging` or `production`. No CORS headers are sent, so browsers cannot call the
+  API cross-origin; add a CORS policy at the proxy if a browser UI needs one.
+- **Interactive docs** (`/docs`, `/redoc`, `/openapi.json`) exist only when
+  `APP_ENV=development`.
+- **Input limits.** Geofence polygons are limited in vertices, circles in radius,
+  dwell time is capped, list endpoints are paginated with a maximum page size, replay
+  batch sizes are capped, and every identifier is a validated UUID. Error responses
+  never echo driver messages, connection strings or stack traces; unhandled
+  exceptions are logged with their correlation id and answered with a generic 500.
+- **Secrets.** Connection URLs are `SecretStr` and never logged. `.env` is ignored by git.
+  Use real secrets (not the Compose development defaults) outside local development.
+- **Redis namespaces.** The projection uses `{prefix}:ns:{id}:*` keys and two
+  pointers. Anything that can reach Redis can rewrite them, so Redis access control
+  is a network concern here. Rebuilds only ever delete keys under their own prefix and
+  never the active or the registered shadow namespace; `FLUSHDB` is never used.
+- **Worker restarts.** Every worker handles `SIGTERM`/`SIGINT` gracefully and is safe
+  to restart at any time: Kafka consumers use manual commits (at-least-once, idempotent
+  effects), replay jobs resume from their last fenced checkpoint, and the monitor
+  continues idempotently. Use `restart: unless-stopped` (or the platform equivalent) and
+  one process per role; running several of a role is supported.
+- **Replay job fencing.** A job claim increments `attempts`; every checkpoint, requeue and
+  terminal update is conditional on `status = running`, `locked_by` **and** `attempts`
+  matching the claim. A zombie worker that wakes up after its lease expired is rejected
+  even if an operator pinned the same `--worker-id` on both replicas (worker ids are
+  validated: 1-128 characters of letters, digits and `. _ : -`). A worker only discards a
+  rebuild's shadow namespace after confirming it still owns the job, and a cancelled or
+  retry-exhausted rebuild taken over from a dead worker discards the shadow its predecessor
+  registered (it used to stay registered and keep dual-writing).
+
+### Known limitations and production risks
+
+- **The two Kafka groups are not ordered against each other.** The evaluator
+  works from the event itself, but route deviation reads *previous* positions
+  from `gps_telemetry`. If the persistence worker lags, an event may be judged
+  with fewer previous points (it is then `pending`, not wrongly alerted) and the
+  next event decides. Run the persistence worker alongside the evaluator.
+- **Dead-lettering is final for the group.** After `KAFKA_MAX_PROCESSING_ATTEMPTS`
+  database failures a message goes to the DLQ and the offset advances; a long
+  PostgreSQL outage can therefore dead-letter many events. Nothing replays the
+  DLQ automatically. Geofence state is repaired by newer events; a missed
+  transition alert is not re-created.
+- **Geofence state is per (geofence, vehicle) and eventually consistent.** Edits
+  take effect within `EVALUATION_CACHE_TTL_SECONDS`; changing geometry or the
+  vehicle binding resets the states, so a vehicle already inside is treated as a
+  first sighting and raises an enter alert.
+- **Geometry is planar** for polygons (accurate for city-scale areas; not for
+  polygons spanning many degrees, near the poles or across the antimeridian,
+  which are rejected). Route deviation uses the straight great-circle line, not
+  the road network.
+- **A fleet-wide monitor scans every active vehicle each cycle.** Cost is bounded by
+  keyset batches and the `(vehicle_id, received_at DESC)` index but grows with fleet
+  size; shard very large fleets with `--vehicle-id` lists (one monitor per shard).
+- **No authentication or authorisation.** Alert `actor` values and every API are
+  unauthenticated. See "Production hardening and deployment restrictions": run on a
+  private network only.
+- **Reader/writer switch.** Live writers resolve the active and shadow namespaces
+  inside one Lua script, so activation is atomic for writers. Readers resolve the
+  pointer and then read in a second round trip; a request that straddles activation
+  can still read the superseded namespace, which is why it is kept for
+  `PROJECTION_CLEANUP_GRACE_SECONDS` (30 s) before deletion. A read slower than the grace
+  period could miss a vehicle once.
+- **A projection rebuild cannot be cancelled once activated.** Cancelling during the
+  post-activation grace period is ignored; leftovers of the superseded namespace are
+  swept by the next rebuild.
+- **Retention.** `gps_telemetry`, `alerts` and `alert_transitions` grow without
+  bound; there is no partitioning or retention job.
+- **A rebuild reads all telemetry** in keyset batches (bounded memory), so its
+  duration grows with the table. Redis needs room for two copies of the
+  projection while it runs (the 256 MB `noeviction` limit in `compose.yaml` is
+  for development).
+- **Single-broker, single-node development stack.** Replication, TLS, SASL and
+  Kafka/Redis high availability are not configured.
 
 ## Live-location read API (Milestone 6.3)
 
@@ -1296,6 +1780,7 @@ The API listens on <http://127.0.0.1:8000> by default.
 | `GET /`             | Basic API information                                     |
 | `GET /health/live`  | Liveness probe; never touches PostgreSQL                  |
 | `GET /health/ready` | Readiness probe; returns 200 or 503 based on `SELECT 1`   |
+| `GET /metrics`      | Prometheus metrics (operational data: private network only) |
 | `GET /docs`         | Swagger UI (development only)                             |
 | `GET /redoc`        | ReDoc (development only)                                  |
 
@@ -1424,6 +1909,15 @@ alembic upgrade head
 pytest -m kafka_postgres_redis
 ```
 
+### Test inventory (operational intelligence phase)
+
+Last full run: 661 unit tests (default selection) plus, against the Compose
+services, 223 `integration`, 82 `postgres_redis`, 12 `redis`, 17 `kafka`,
+3 `kafka_redis` and 8 `kafka_postgres_redis` tests (1006 in total). Every marker
+suite is run with its own command above. Integration tests for the evaluation
+worker, consumer-group isolation and correlation headers use unique topics and
+groups and delete them afterwards; geofence and alert tests clean up their rows.
+
 For safe migration verification, use a dedicated test database rather than one
 containing data you need to keep:
 
@@ -1457,6 +1951,35 @@ ruff check --fix .
 ```
 
 ## Troubleshooting
+
+**Prometheus shows a worker as down**
+
+The container reaches your host through `host.docker.internal`, so the worker
+must listen on a non-loopback address and on the port in `ops/prometheus/prometheus.yml`:
+set `WORKER_METRICS_HOST=0.0.0.0` and start it with `--metrics-port` (9101 gps,
+9102 evaluation, 9103 alert monitor, 9104 replay; the API is scraped on 8000).
+A busy port makes the worker exit with code 1 and a log line naming the cause.
+
+**The alert monitor created hundreds of alerts**
+
+The monitor now refuses to start without an explicit scope, ignores vehicles silent
+longer than `ALERT_INACTIVITY_MAX_AGE_SECONDS` (default 24 h) and raises nothing
+during its startup grace period. Preview with `--fleet --once --dry-run`. Alerts
+created by an earlier unscoped run can be resolved through the API.
+
+**`alert_monitor` exits with code 2**
+
+The configuration is unsafe or inconsistent; the log line names the problem (no
+scope, interval not shorter than the threshold, ceiling not above the threshold, ...).
+
+**A geofence does not raise alerts**
+
+Check that the evaluation worker is running in its own group
+(`KAFKA_EVALUATION_CONSUMER_GROUP_ID`), that the geofence is active, and allow
+`EVALUATION_CACHE_TTL_SECONDS` for a new geofence to be picked up. With a dwell
+time the vehicle must stay on the other side of the boundary for that long, and
+`GET /api/v1/geofences/{id}/vehicles` shows each vehicle's confirmed and pending
+state.
 
 **Docker daemon is not running**
 

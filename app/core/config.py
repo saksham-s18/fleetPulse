@@ -148,6 +148,10 @@ class Settings(BaseSettings):
     # A new or changed geofence takes effect within this time; 0 disables caching.
     evaluation_cache_ttl_seconds: float = Field(default=5.0, ge=0, le=3600)
 
+    # Host header allow-list (comma separated). ``*`` allows any host and is
+    # rejected for staging/production, where Host-header attacks matter.
+    allowed_hosts: str = Field(default="*", min_length=1)
+
     @field_validator("alert_monitor_vehicle_ids", mode="before")
     @classmethod
     def _validate_monitor_vehicle_ids(cls, value: object) -> object:
@@ -167,6 +171,10 @@ class Settings(BaseSettings):
     def monitor_vehicle_ids(self) -> list[UUID]:
         """The configured inactivity-monitor scope as UUIDs (empty when unset)."""
         return [UUID(part) for part in self.alert_monitor_vehicle_ids.split(",") if part]
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        return [part.strip() for part in self.allowed_hosts.split(",") if part.strip()]
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> "Settings":
@@ -196,6 +204,10 @@ class Settings(BaseSettings):
         if self.monitor_vehicle_ids and self.alert_monitor_fleet_scope:
             raise ValueError(
                 "ALERT_MONITOR_VEHICLE_IDS and ALERT_MONITOR_FLEET_SCOPE are mutually exclusive"
+            )
+        if self.app_env in ("staging", "production") and "*" in self.allowed_host_list:
+            raise ValueError(
+                "ALLOWED_HOSTS must list explicit hosts (no '*') in staging/production"
             )
         return self
 

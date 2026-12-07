@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.errors import register_exception_handlers
 from app.api.routes import (
@@ -128,6 +129,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Correlation ids are always on; request metrics and the scrape endpoint
     # follow METRICS_ENABLED.
     app.add_middleware(ObservabilityMiddleware)
+    if "*" not in resolved_settings.allowed_host_list:
+        # Added last so it runs first: a request for an unexpected host is refused
+        # before any application code (or metric label) sees it.
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=resolved_settings.allowed_host_list)
 
     app.include_router(root.router)
     app.include_router(health.router)
