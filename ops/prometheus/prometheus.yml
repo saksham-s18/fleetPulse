@@ -1,0 +1,39 @@
+# Local Prometheus for FleetPulse (docker compose --profile observability up -d).
+#
+# FleetPulse processes run on the host (uvicorn and `python -m app.workers...`),
+# so Prometheus reaches them through host.docker.internal. Workers bind to
+# loopback by default; for this local setup start them with
+# WORKER_METRICS_HOST=0.0.0.0 (see README, "Observability").
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: fleetpulse-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+        labels: { service: api }
+
+  - job_name: fleetpulse-gps-worker
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+        labels: { service: gps-worker }
+
+  - job_name: fleetpulse-evaluation-worker
+    static_configs:
+      - targets: ["host.docker.internal:9102"]
+        labels: { service: evaluation-worker }
+
+  - job_name: fleetpulse-alert-monitor
+    static_configs:
+      - targets: ["host.docker.internal:9103"]
+        labels: { service: alert-monitor }
+
+  - job_name: fleetpulse-replay-worker
+    static_configs:
+      - targets: ["host.docker.internal:9104"]
+        labels: { service: replay-worker }

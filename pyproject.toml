@@ -74,6 +74,12 @@ ignore_missing_imports = true
 module = ["asyncpg", "asyncpg.*"]
 ignore_missing_imports = true
 
+# PyYAML (pulled in by uvicorn[standard]) ships no type stubs; only the
+# observability-asset test imports it.
+[[tool.mypy.overrides]]
+module = ["yaml"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config -m 'not integration and not kafka and not redis and not postgres_redis and not kafka_redis and not kafka_postgres_redis'"

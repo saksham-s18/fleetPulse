@@ -1,0 +1,45 @@
+groups:
+  - name: fleetpulse
+    rules:
+      - alert: FleetPulseTargetDown
+        expr: up{job=~"fleetpulse-.*"} == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} is not being scraped"
+          description: "Prometheus cannot reach {{ $labels.instance }}. The process may be stopped or bound to another address."
+
+      - alert: FleetPulseConsumerLagHigh
+        expr: sum by (consumer) (fleetpulse_kafka_consumer_lag) > 10000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Consumer {{ $labels.consumer }} is falling behind"
+          description: "More than 10000 records are waiting for the {{ $labels.consumer }} consumer."
+
+      - alert: FleetPulseDeadLettersGrowing
+        expr: sum by (consumer) (increase(fleetpulse_consumer_messages_total{outcome="quarantined"}[15m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Messages are being dead-lettered by {{ $labels.consumer }}"
+          description: "Inspect the dead-letter topic of the {{ $labels.consumer }} consumer."
+
+      - alert: FleetPulseConsumerErrors
+        expr: sum by (consumer) (increase(fleetpulse_consumer_messages_total{outcome="error"}[5m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Consumer {{ $labels.consumer }} could not process or quarantine a message"
+          description: "The consumer stops on this error; its offset has not advanced."
+
+      - alert: FleetPulseApiServerErrors
+        expr: sum(rate(fleetpulse_http_requests_total{status=~"5.."}[5m])) / sum(rate(fleetpulse_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of API requests fail with a 5xx status"
+
+      - alert: FleetPulseAlertMonitorFailing
+        expr: sum(increase(fleetpulse_alert_monitor_cycles_total{result="error"}[10m])) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: "The inactivity monitor keeps failing"
