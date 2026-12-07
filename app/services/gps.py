@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError
 from app.models.enums import VehicleStatus
+from app.observability.metrics import GPS_INGEST
 from app.repositories.assignment import AssignmentRepository
 from app.repositories.shipment import ShipmentRepository
 from app.repositories.vehicle import VehicleRepository
@@ -41,6 +42,18 @@ class GpsIngestService:
         self._assignments = AssignmentRepository(session)
 
     async def ingest(self, event: GpsEvent) -> GpsIngestAck:
+        try:
+            ack = await self._ingest(event)
+        except (NotFoundError, ConflictError):
+            GPS_INGEST.labels("rejected").inc()
+            raise
+        except ServiceUnavailableError:
+            GPS_INGEST.labels("unavailable").inc()
+            raise
+        GPS_INGEST.labels("accepted").inc()
+        return ack
+
+    async def _ingest(self, event: GpsEvent) -> GpsIngestAck:
         vehicle = await self._vehicles.get(event.vehicle_id)
         if vehicle is None:
             raise NotFoundError("Vehicle not found.")

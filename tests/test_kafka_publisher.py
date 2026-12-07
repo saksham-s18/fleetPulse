@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 from aiokafka.errors import KafkaError, TopicAlreadyExistsError
 
+from app.core.context import correlation_scope
 from app.infrastructure.kafka import KafkaGpsEventPublisher
 from app.schemas.gps import GpsEvent
 from app.services.gps_publisher import GpsPublishError
@@ -57,12 +58,19 @@ class FakeProducer:
     async def stop(self) -> None:
         self.stopped = True
 
-    async def send_and_wait(self, topic: str, *, value: object = None, key: object = None) -> None:
+    async def send_and_wait(
+        self,
+        topic: str,
+        *,
+        value: object = None,
+        key: object = None,
+        headers: list[tuple[str, bytes]] | None = None,
+    ) -> None:
         if self.send_error is not None:
             raise self.send_error
         if self.hang_seconds > 0:
             await asyncio.sleep(self.hang_seconds)
-        self.sent.append({"topic": topic, "value": value, "key": key})
+        self.sent.append({"topic": topic, "value": value, "key": key, "headers": headers})
 
 
 class FakeAdmin:
@@ -266,6 +274,35 @@ async def test_publish_uses_vehicle_id_as_message_key(fake_kafka: SimpleNamespac
 
     sent = fake_kafka.producer.instances[0].sent[0]
     assert sent["key"] == str(event.vehicle_id).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_publish_carries_the_bound_correlation_id_as_a_header(
+    fake_kafka: SimpleNamespace,
+) -> None:
+    publisher = make_publisher()
+    await publisher.start()
+    event = make_event()
+
+    with correlation_scope("req-42"):
+        await publisher.publish(event)
+
+    sent = fake_kafka.producer.instances[0].sent[0]
+    assert sent["headers"] == [("x-correlation-id", b"req-42")]
+    # The event contract is untouched: the id is a header, not a payload field.
+    assert "correlation" not in json.loads(sent["value"])
+
+
+@pytest.mark.asyncio
+async def test_publish_without_a_correlation_id_sends_no_headers(
+    fake_kafka: SimpleNamespace,
+) -> None:
+    publisher = make_publisher()
+    await publisher.start()
+
+    await publisher.publish(make_event())
+
+    assert fake_kafka.producer.instances[0].sent[0]["headers"] is None
 
 
 @pytest.mark.asyncio

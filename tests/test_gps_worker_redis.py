@@ -273,5 +273,70 @@ def test_main_rejects_disabled_required_backends(
 
 
 def _run_once() -> int:
-    args = argparse.Namespace(duration_seconds=0.0)
+    args = argparse.Namespace(duration_seconds=0.0, metrics_port=0)
     return asyncio.run(gps_worker._run(args, get_settings()))
+
+
+def test_the_metrics_endpoint_is_ready_while_the_consumer_runs_and_closed_afterwards(
+    wired: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from app.core.config import get_settings as settings_factory
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    resources, consumer, _dead_letters, _redis_client, _engine = build_fakes()
+    monkeypatch.setattr(gps_worker, "build_worker", lambda _settings: resources)
+    seen: dict[str, Any] = {}
+
+    async def fetch(path: str) -> tuple[int, str]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        await writer.drain()
+        raw = (await reader.read()).decode()
+        writer.close()
+        head, _, body = raw.partition("\r\n\r\n")
+        return int(head.split()[1]), body
+
+    async def run_and_probe(_stop_event: Any) -> None:
+        seen["ready"] = (await fetch("/health/ready"))[0]
+        seen["live"] = (await fetch("/health/live"))[0]
+        seen["metrics"] = await fetch("/metrics")
+
+    monkeypatch.setattr(consumer, "run", run_and_probe)
+    args = argparse.Namespace(duration_seconds=0.0, metrics_port=port)
+
+    exit_code = asyncio.run(gps_worker._run(args, settings_factory()))
+
+    assert exit_code == 0
+    assert seen["ready"] == 200 and seen["live"] == 200
+    status, body = seen["metrics"]
+    assert status == 200 and 'fleetpulse_worker_up{worker="gps"} 1.0' in body
+    with pytest.raises(OSError):  # the endpoint is closed with the worker
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+def test_a_busy_metrics_port_fails_the_worker_cleanly(
+    wired: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    resources, consumer, dead_letters, redis_client, engine = build_fakes()
+    monkeypatch.setattr(gps_worker, "build_worker", lambda _settings: resources)
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        args = argparse.Namespace(duration_seconds=0.0, metrics_port=occupied.getsockname()[1])
+        exit_code = asyncio.run(gps_worker._run(args, get_settings()))
+
+    assert exit_code == 1
+    assert "run" not in consumer.events  # never started consuming without its endpoint
+    assert consumer.events[-1] == "stop"
+    assert redis_client.events == ["start", "close"]
+    assert dead_letters.events == ["start", "close"]
+    assert engine.events == ["ready", "dispose"]

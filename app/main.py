@@ -7,12 +7,22 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.errors import register_exception_handlers
-from app.api.routes import assignments, drivers, health, locations, root, shipments, vehicles
+from app.api.routes import (
+    assignments,
+    drivers,
+    health,
+    locations,
+    metrics,
+    root,
+    shipments,
+    vehicles,
+)
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.infrastructure.database import create_engine, create_session_factory
 from app.infrastructure.kafka import KafkaGpsEventPublisher
 from app.infrastructure.redis import RedisClient, RedisUnavailableError
+from app.observability.http import ObservabilityMiddleware
 from app.services.gps_publisher import (
     GpsEventPublisher,
     GpsPublishError,
@@ -112,6 +122,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     register_exception_handlers(app)
+    # Correlation ids are always on; request metrics and the scrape endpoint
+    # follow METRICS_ENABLED.
+    app.add_middleware(ObservabilityMiddleware)
 
     app.include_router(root.router)
     app.include_router(health.router)
@@ -120,6 +133,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(shipments.router, prefix="/api/v1")
     app.include_router(assignments.router, prefix="/api/v1")
     app.include_router(locations.router, prefix="/api/v1")
+    if resolved_settings.metrics_enabled:
+        app.include_router(metrics.router)
 
     return app
 

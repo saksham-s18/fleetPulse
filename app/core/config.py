@@ -8,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnvironment = Literal["development", "staging", "production", "test"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+LogFormat = Literal["text", "json"]
 
 
 class Settings(BaseSettings):
@@ -28,6 +29,15 @@ class Settings(BaseSettings):
     app_version: str = Field(default="0.1.0", min_length=1)
     app_env: AppEnvironment = "development"
     log_level: LogLevel = "INFO"
+    # "text" is a readable single line; "json" emits one object per line.
+    log_format: LogFormat = "text"
+
+    # Prometheus. The API serves GET /metrics when enabled. Workers expose
+    # /metrics and /health/* on WORKER_METRICS_PORT (or --metrics-port); port 0
+    # disables the worker endpoint. Workers bind to loopback by default.
+    metrics_enabled: bool = True
+    worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
+    worker_metrics_port: int = Field(default=0, ge=0, le=65535)
 
     # SecretStr keeps the DSN (and its password) out of reprs and log output.
     # The local default has no password; set DATABASE_URL in `.env` for Docker.
@@ -81,6 +91,11 @@ class Settings(BaseSettings):
     redis_location_max_page_size: int = Field(default=100, ge=20, le=500)
     redis_location_nearby_max_radius_km: float = Field(default=100.0, gt=0)
     redis_location_nearby_max_limit: int = Field(default=500, ge=50, le=500)
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _normalise_log_format(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("app_env", mode="before")
     @classmethod

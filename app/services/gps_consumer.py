@@ -19,6 +19,7 @@ offset stays uncommitted.
 import asyncio
 import json
 import logging
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import StrEnum
@@ -27,6 +28,8 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from app.core.context import KAFKA_CORRELATION_HEADER, correlation_scope
+from app.observability.metrics import CONSUMER_DURATION, CONSUMER_MESSAGES
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 
 logger = logging.getLogger(__name__)
@@ -112,6 +115,18 @@ class GpsMessage:
     timestamp_ms: int | None
     key: bytes | None
     value: bytes | None
+    headers: tuple[tuple[str, bytes], ...] = ()
+
+    @property
+    def correlation_id(self) -> str | None:
+        """The producer's correlation id header, when present and readable."""
+        for name, value in self.headers:
+            if name == KAFKA_CORRELATION_HEADER:
+                try:
+                    return value.decode("ascii")
+                except UnicodeDecodeError:
+                    return None
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +277,7 @@ class GpsConsumerService:
         deduplicator: EventDeduplicator | None = None,
         max_attempts: int = 3,
         retry_delay_seconds: float = 1.0,
+        consumer_name: str = "gps",
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -275,10 +291,28 @@ class GpsConsumerService:
         )
         self._max_attempts = max_attempts
         self._retry_delay_seconds = retry_delay_seconds
+        #: Low-cardinality label that tells consumers apart in metrics.
+        self._consumer_name = consumer_name
         self.stats = GpsConsumerStats()
 
     async def process(self, message: GpsMessage) -> ConsumeResult:
-        """Process one message; return only when it is safe to commit."""
+        """Process one message; return only when it is safe to commit.
+
+        The producer's correlation id (a Kafka header) is bound for the duration
+        of the call, so every log line of this message carries it.
+        """
+        started = time.perf_counter()
+        with correlation_scope(message.correlation_id):
+            try:
+                result = await self._process(message)
+            except Exception:
+                CONSUMER_MESSAGES.labels(self._consumer_name, "error").inc()
+                raise
+        CONSUMER_MESSAGES.labels(self._consumer_name, result.outcome.value).inc()
+        CONSUMER_DURATION.labels(self._consumer_name).observe(time.perf_counter() - started)
+        return result
+
+    async def _process(self, message: GpsMessage) -> ConsumeResult:
         self.stats.received += 1
 
         event, error_type, error_message = self._deserialize(message)

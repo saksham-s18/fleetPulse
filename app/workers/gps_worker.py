@@ -14,10 +14,8 @@ a graceful stop after the record in flight has been finished and committed.
 import argparse
 import asyncio
 import logging
-import signal
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -44,10 +42,13 @@ from app.services.gps_consumer import (
 from app.services.gps_telemetry import GpsTelemetryService
 from app.services.live_location import LiveLocationService
 from app.services.live_location_handler import LiveLocationGpsEventHandler
+from app.workers.runtime import WorkerObservability
+from app.workers.runtime import install_shutdown_handlers as _install_shutdown_handlers
 
 logger = logging.getLogger(__name__)
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+ROLE = "gps"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,47 +69,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop gracefully after N seconds; 0 runs until interrupted (default: 0)",
     )
     parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="serve /metrics and /health/* on this port (0 disables; default WORKER_METRICS_PORT)",
+    )
+    parser.add_argument(
         "--log-level",
         default=None,
         choices=LOG_LEVELS,
         help="override LOG_LEVEL from settings",
     )
     return parser
-
-
-def _install_shutdown_handlers(stop_event: asyncio.Event) -> Callable[[], None]:
-    """Request a graceful stop on SIGINT or SIGTERM.
-
-    ``loop.add_signal_handler`` is unavailable on Windows, so the function falls
-    back to the :mod:`signal` module. The returned callable restores every
-    handler it changed.
-    """
-    loop = asyncio.get_running_loop()
-    loop_handlers: list[signal.Signals] = []
-    fallback_handlers: dict[signal.Signals, Any] = {}
-
-    for signal_name in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(signal_name, stop_event.set)
-        except (NotImplementedError, RuntimeError, ValueError):
-            try:
-                fallback_handlers[signal_name] = signal.getsignal(signal_name)
-                signal.signal(
-                    signal_name,
-                    lambda *_: loop.call_soon_threadsafe(stop_event.set),
-                )
-            except (OSError, ValueError):
-                logger.debug("Could not install a handler for %s", signal_name)
-        else:
-            loop_handlers.append(signal_name)
-
-    def restore() -> None:
-        for signal_name in loop_handlers:
-            loop.remove_signal_handler(signal_name)
-        for signal_name, handler in fallback_handlers.items():
-            signal.signal(signal_name, handler)
-
-    return restore
 
 
 @dataclass(slots=True)
@@ -185,6 +158,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     resources = build_worker(settings)
     stop_event = asyncio.Event()
     restore_handlers = _install_shutdown_handlers(stop_event)
+    observability = WorkerObservability(settings, ROLE, port=args.metrics_port)
 
     duration_timer: asyncio.TimerHandle | None = None
     if args.duration_seconds > 0:
@@ -209,6 +183,8 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         await resources.redis_client.start()
         await resources.dead_letters.start()
         await resources.consumer.start()
+        await observability.start()
+        observability.set_ready(True)
         await resources.consumer.run(stop_event)
     except DatabaseUnavailableError as exc:
         logger.error(
@@ -227,9 +203,13 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             type(exc).__name__,
         )
         exit_code = 1
+    except OSError as exc:
+        logger.error("GPS worker could not open its metrics endpoint (%s)", type(exc).__name__)
+        exit_code = 1
     finally:
         if duration_timer is not None:
             duration_timer.cancel()
+        await observability.close()
         await resources.consumer.stop()
         await resources.dead_letters.close()
         await resources.redis_client.close()

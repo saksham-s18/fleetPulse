@@ -23,6 +23,7 @@ from app.infrastructure.kafka_consumer import (
     KafkaDeadLetterPublisher,
     KafkaGpsConsumer,
 )
+from app.observability.metrics import REGISTRY
 from app.schemas.gps import GpsEvent
 from app.services.gps_consumer import (
     ConsumeResult,
@@ -44,6 +45,7 @@ class FakeRecord:
     timestamp: int
     key: bytes | None
     value: bytes | None
+    headers: list[tuple[str, bytes]] | None = None
 
 
 class FakeConsumer:
@@ -62,6 +64,9 @@ class FakeConsumer:
         self.getmany_error: BaseException | None = None
         self.assignment_result: list[TopicPartition] = []
         self.on_getmany: Callable[[], None] | None = None
+        self.getmany_calls = 0
+        self.highwaters: dict[TopicPartition, int | None] = {}
+        self.positions: dict[TopicPartition, int] = {}
         FakeConsumer.instances.append(self)
 
     async def start(self) -> None:
@@ -74,6 +79,7 @@ class FakeConsumer:
         self, *, timeout_ms: int, max_records: int
     ) -> dict[TopicPartition, list[FakeRecord]]:
         del timeout_ms, max_records
+        self.getmany_calls += 1
         if self.getmany_error is not None:
             raise self.getmany_error
         callback = self.on_getmany
@@ -91,6 +97,12 @@ class FakeConsumer:
 
     def assignment(self) -> list[TopicPartition]:
         return self.assignment_result
+
+    def highwater(self, partition: TopicPartition) -> int | None:
+        return self.highwaters.get(partition)
+
+    async def position(self, partition: TopicPartition) -> int:
+        return self.positions[partition]
 
 
 class FakeAdmin:
@@ -219,6 +231,7 @@ def make_record(
     timestamp: int = 1_767_268_800_000,
     key: bytes | None = b"vehicle-key",
     value: bytes | None = b"{}",
+    headers: list[tuple[str, bytes]] | None = None,
 ) -> FakeRecord:
     return FakeRecord(
         topic=topic,
@@ -227,6 +240,7 @@ def make_record(
         timestamp=timestamp,
         key=key,
         value=value,
+        headers=headers,
     )
 
 
@@ -291,6 +305,14 @@ def test_consumer_uses_manual_offsets_and_configured_group() -> None:
     assert fake.kwargs["client_id"] == "fleetpulse-gps-consumer"
     assert consumer.topic == "gps.events"
     assert consumer.group_id == "fleetpulse-gps-processors"
+
+
+def test_consumer_client_id_is_configurable_and_never_empty() -> None:
+    make_consumer(client_id="fleetpulse-evaluation-consumer")
+
+    assert FakeConsumer.instances[0].kwargs["client_id"] == "fleetpulse-evaluation-consumer"
+    with pytest.raises(ValueError, match="client_id"):
+        make_consumer(client_id="")
 
 
 @pytest.mark.parametrize(
@@ -649,3 +671,95 @@ async def test_dlq_close_before_start_does_not_touch_the_producer() -> None:
     await publisher.close()
 
     assert FakeProducer.instances[0].stopped is False
+
+
+# ---------------------------------------------------------------------------
+# Correlation headers and consumer lag
+# ---------------------------------------------------------------------------
+
+
+def lag_sample(consumer_name: str, partition: int) -> float | None:
+    return REGISTRY.get_sample_value(
+        "fleetpulse_kafka_consumer_lag",
+        {"consumer": consumer_name, "topic": "gps.events", "partition": str(partition)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_record_headers_reach_the_service() -> None:
+    service = FakeService()
+    consumer = make_consumer(service=service)
+    await consumer.start()
+    stop_event = asyncio.Event()
+    fake = FakeConsumer.instances[0]
+    partition = TopicPartition("gps.events", 1)
+
+    fake.batches.append(
+        {
+            partition: [
+                make_record(headers=[("x-correlation-id", b"req-7"), ("other", b"\xff")]),
+            ]
+        }
+    )
+    fake.on_getmany = stop_event.set
+    await consumer.run(stop_event)
+    stop_event.clear()
+    fake.batches.append({partition: [make_record(offset=6, headers=None)]})
+    fake.on_getmany = stop_event.set
+    await consumer.run(stop_event)
+
+    assert [message.correlation_id for message in service.messages] == ["req-7", None]
+    assert service.messages[0].headers[1] == ("other", b"\xff")
+
+
+@pytest.mark.asyncio
+async def test_lag_is_published_per_assigned_partition_and_removed_on_revocation() -> None:
+    consumer = make_consumer(consumer_name="lag-test", lag_interval_seconds=0)
+    await consumer.start()
+    stop_event = asyncio.Event()
+    fake = FakeConsumer.instances[0]
+    first, second = TopicPartition("gps.events", 0), TopicPartition("gps.events", 1)
+    fake.assignment_result = [first, second]
+    fake.highwaters = {first: 120, second: None}  # no fetch yet for the second
+    fake.positions = {first: 100, second: 0}
+
+    fake.on_getmany = stop_event.set  # one poll is enough: lag follows the assignment log
+
+    await consumer.run(stop_event)
+
+    assert lag_sample("lag-test", 0) == 20.0
+    assert lag_sample("lag-test", 1) is None  # unknown high-water mark: nothing published
+
+    # A rebalance takes the partition away: its gauge must disappear.
+    stop_event.clear()
+    fake.assignment_result = [second]
+    fake.on_getmany = stop_event.set
+    await consumer.run(stop_event)
+    assert lag_sample("lag-test", 0) is None
+
+    await consumer.stop()
+
+
+@pytest.mark.asyncio
+async def test_lag_never_goes_negative_and_is_throttled() -> None:
+    consumer = make_consumer(consumer_name="lag-throttle", lag_interval_seconds=3600)
+    await consumer.start()
+    stop_event = asyncio.Event()
+    fake = FakeConsumer.instances[0]
+    partition = TopicPartition("gps.events", 0)
+    fake.assignment_result = [partition]
+    fake.highwaters = {partition: 5}
+    fake.positions = {partition: 9}  # position ahead of a stale high-water mark
+    fake.on_getmany = stop_event.set
+
+    await consumer.run(stop_event)
+    assert lag_sample("lag-throttle", 0) == 0.0
+
+    fake.highwaters = {partition: 500}
+    stop_event.clear()
+    fake.on_getmany = stop_event.set
+    await consumer.run(stop_event)
+    assert lag_sample("lag-throttle", 0) == 0.0  # within the throttle window: unchanged
+
+    await consumer.stop()
+    assert lag_sample("lag-throttle", 0) is None

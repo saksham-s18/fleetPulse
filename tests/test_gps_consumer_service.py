@@ -6,6 +6,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.context import get_correlation_id
+from app.observability.metrics import REGISTRY
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 from app.services.gps_consumer import (
     ConsumeResult,
@@ -452,3 +454,114 @@ async def test_noop_deduplicator_processes_redeliveries() -> None:
     assert handler.calls == 2
     assert service.stats.duplicates == 0
     assert service.stats.processed == 2
+
+
+# ---------------------------------------------------------------------------
+# Correlation ids and metrics
+# ---------------------------------------------------------------------------
+
+
+class CorrelationProbe:
+    """Record the correlation id visible while the handler runs."""
+
+    def __init__(self) -> None:
+        self.seen: list[str | None] = []
+
+    async def handle(self, event: GpsEvent) -> None:
+        del event
+        self.seen.append(get_correlation_id())
+
+
+def consumer_sample(name: str, outcome: str) -> float:
+    value = REGISTRY.get_sample_value(
+        "fleetpulse_consumer_messages_total", {"consumer": name, "outcome": outcome}
+    )
+    return value or 0.0
+
+
+@pytest.mark.asyncio
+async def test_the_producer_correlation_id_is_bound_while_the_handler_runs() -> None:
+    probe = CorrelationProbe()
+    service = make_service(handler=probe)
+    message = make_message(event_bytes())
+    tagged = GpsMessage(
+        topic=message.topic,
+        partition=message.partition,
+        offset=message.offset,
+        timestamp_ms=message.timestamp_ms,
+        key=message.key,
+        value=message.value,
+        headers=(("x-correlation-id", b"req-abc.123"),),
+    )
+
+    await service.process(tagged)
+    await service.process(make_message(event_bytes()))  # no header: a fresh id is generated
+
+    assert probe.seen[0] == "req-abc.123"
+    assert probe.seen[1] is not None and probe.seen[1] != "req-abc.123"
+    assert get_correlation_id() is None  # nothing leaks out of the call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", [b"bad id with spaces", b"x" * 200, bytes([0xFF, 0xFE])])
+async def test_an_unsafe_correlation_header_is_replaced(header: bytes) -> None:
+    probe = CorrelationProbe()
+    service = make_service(handler=probe)
+    message = GpsMessage(
+        topic="gps.events",
+        partition=0,
+        offset=1,
+        timestamp_ms=None,
+        key=None,
+        value=event_bytes(),
+        headers=(("x-correlation-id", header),),
+    )
+
+    await service.process(message)
+
+    assert probe.seen[0] is not None
+    assert probe.seen[0] != header.decode("latin-1")
+    assert " " not in probe.seen[0] and len(probe.seen[0]) <= 64
+
+
+@pytest.mark.asyncio
+async def test_messages_are_counted_per_consumer_and_outcome() -> None:
+    dead_letters = RecordingDeadLetterPublisher()
+    service = GpsConsumerService(
+        handler=RecordingHandler(),
+        dead_letter_publisher=dead_letters,
+        deduplicator=InMemoryEventDeduplicator(),
+        retry_delay_seconds=0,
+        consumer_name="metrics-test",
+    )
+    event = make_event()
+    outcomes = ("processed", "duplicate", "quarantined")
+    before = {outcome: consumer_sample("metrics-test", outcome) for outcome in outcomes}
+
+    await service.process(make_message(event_bytes(event_id=event.event_id)))
+    await service.process(make_message(event_bytes(event_id=event.event_id)))
+    await service.process(make_message(b"not json"))
+
+    for outcome in before:
+        assert consumer_sample("metrics-test", outcome) - before[outcome] == 1.0
+    assert (
+        REGISTRY.get_sample_value(
+            "fleetpulse_consumer_processing_seconds_count", {"consumer": "metrics-test"}
+        )
+        == 3.0
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_quarantine_is_counted_as_an_error() -> None:
+    service = GpsConsumerService(
+        handler=RecordingHandler(),
+        dead_letter_publisher=RecordingDeadLetterPublisher(fail=True),
+        consumer_name="metrics-error",
+    )
+    before = consumer_sample("metrics-error", "error")
+
+    with pytest.raises(GpsConsumerError):
+        await service.process(make_message(b"not json"))
+
+    assert consumer_sample("metrics-error", "error") - before == 1.0

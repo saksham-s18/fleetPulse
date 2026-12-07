@@ -26,6 +26,7 @@ from aiokafka import AIOKafkaProducer
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from aiokafka.errors import KafkaError, TopicAlreadyExistsError
 
+from app.core.context import KAFKA_CORRELATION_HEADER, get_correlation_id
 from app.schemas.gps import GpsEvent
 from app.services.gps_publisher import GpsPublishError
 
@@ -153,11 +154,20 @@ class KafkaGpsEventPublisher:
 
         payload = self._serialize(event)
         key = str(event.vehicle_id).encode("utf-8")
+        # The correlation id of the HTTP request travels with the message so the
+        # consumers' log lines can be tied back to it. It is a header, never part
+        # of the payload, so the event contract is unchanged.
+        correlation_id = get_correlation_id()
+        extra: dict[str, list[tuple[str, bytes]]] = (
+            {"headers": [(KAFKA_CORRELATION_HEADER, correlation_id.encode("ascii"))]}
+            if correlation_id is not None
+            else {}
+        )
         try:
             # aiokafka retries retriable errors forever, so cap the total
             # acknowledgement wait: a downed broker must yield 503, not hang.
             await asyncio.wait_for(
-                self._producer.send_and_wait(self._topic, value=payload, key=key),
+                self._producer.send_and_wait(self._topic, value=payload, key=key, **extra),
                 timeout=self._delivery_timeout_seconds,
             )
         except (TimeoutError, KafkaError, OSError) as exc:

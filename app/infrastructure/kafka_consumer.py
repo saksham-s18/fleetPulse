@@ -23,8 +23,10 @@ partitions can be added later without changing the handler contract.
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -32,6 +34,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, OffsetAndMetadata, Topi
 from aiokafka.errors import CommitFailedError, KafkaError
 
 from app.infrastructure.kafka import ensure_topic
+from app.observability.metrics import CONSUMER_LAG
 from app.services.gps_consumer import (
     DeadLetterPublishError,
     DeadLetterRecord,
@@ -42,6 +45,9 @@ from app.services.gps_consumer import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CLIENT_ID = "fleetpulse-gps-consumer"
+DEFAULT_LAG_INTERVAL_SECONDS = 10.0
 
 
 class KafkaGpsConsumer:
@@ -57,6 +63,9 @@ class KafkaGpsConsumer:
         replication_factor: int,
         poll_timeout_seconds: float,
         service: GpsConsumerService,
+        client_id: str = DEFAULT_CLIENT_ID,
+        consumer_name: str = "gps",
+        lag_interval_seconds: float = DEFAULT_LAG_INTERVAL_SECONDS,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -64,6 +73,8 @@ class KafkaGpsConsumer:
             raise ValueError("topic must not be empty")
         if not group_id:
             raise ValueError("group_id must not be empty")
+        if not client_id:
+            raise ValueError("client_id must not be empty")
         if partitions < 1:
             raise ValueError("partitions must be at least 1")
         if replication_factor < 1:
@@ -78,6 +89,9 @@ class KafkaGpsConsumer:
         self._replication_factor = replication_factor
         self._poll_timeout_ms = max(1, int(poll_timeout_seconds * 1000))
         self._service = service
+        self._consumer_name = consumer_name
+        self._lag_interval = lag_interval_seconds
+        self._lag_checked_at: float | None = None
         self._started = False
         self._closed = False
         self._consumer_started = False
@@ -85,7 +99,7 @@ class KafkaGpsConsumer:
         self._consumer = AIOKafkaConsumer(
             topic,
             bootstrap_servers=bootstrap_servers,
-            client_id="fleetpulse-gps-consumer",
+            client_id=client_id,
             group_id=group_id,
             enable_auto_commit=False,
             auto_offset_reset="earliest",
@@ -149,6 +163,7 @@ class KafkaGpsConsumer:
                 raise GpsConsumerError("Kafka GPS consumer fetch failed") from exc
 
             await self._log_assignment()
+            await self._update_lag()
 
             for topic_partition, records in batches.items():
                 for record in records:
@@ -169,6 +184,10 @@ class KafkaGpsConsumer:
             timestamp_ms=record.timestamp,
             key=record.key,
             value=record.value,
+            headers=tuple(
+                (str(name), bytes(value))
+                for name, value in (getattr(record, "headers", None) or ())
+            ),
         )
         result = await self._service.process(message)
         await self._commit(topic_partition, record.offset + 1)
@@ -210,6 +229,8 @@ class KafkaGpsConsumer:
             return
         if assignment == self._assignment:
             return
+        for revoked in self._assignment - assignment:
+            self._forget_lag(revoked)
         self._assignment = assignment
         if assignment:
             rendered = ", ".join(
@@ -219,12 +240,44 @@ class KafkaGpsConsumer:
         else:
             logger.info("GPS consumer has no partitions assigned yet")
 
+    async def _update_lag(self) -> None:
+        """Publish ``high-water mark - position`` per assigned partition.
+
+        Both values come from the client's cached fetch state, so this makes no
+        extra broker round trip in the steady state; it is throttled anyway.
+        """
+        now = time.monotonic()
+        if self._lag_checked_at is not None and now - self._lag_checked_at < self._lag_interval:
+            return
+        self._lag_checked_at = now
+        for topic_partition in self._assignment:
+            try:
+                highwater = self._consumer.highwater(topic_partition)
+                if highwater is None:
+                    continue
+                position = await self._consumer.position(topic_partition)
+            except (TimeoutError, KafkaError, OSError):  # pragma: no cover - best effort
+                continue
+            CONSUMER_LAG.labels(
+                self._consumer_name, topic_partition.topic, str(topic_partition.partition)
+            ).set(max(0, highwater - position))
+
+    def _forget_lag(self, topic_partition: TopicPartition) -> None:
+        """Drop the gauge of a partition this consumer no longer owns."""
+        with contextlib.suppress(KeyError):  # never published
+            CONSUMER_LAG.remove(
+                self._consumer_name, topic_partition.topic, str(topic_partition.partition)
+            )
+
     async def stop(self) -> None:
         """Close the consumer; safe to call more than once."""
         if self._closed:
             return
         self._closed = True
         self._started = False
+        for topic_partition in self._assignment:
+            self._forget_lag(topic_partition)
+        self._assignment = frozenset()
         if not self._consumer_started:
             return
         self._consumer_started = False
