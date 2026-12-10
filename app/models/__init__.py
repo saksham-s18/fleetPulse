@@ -23,6 +23,7 @@ from app.models.geofence import Geofence, GeofenceVehicleState
 from app.models.gps_telemetry import GpsTelemetry
 from app.models.replay_job import ReplayJob
 from app.models.shipment import Shipment
+from app.models.user import AuditEvent, RefreshToken, User, UserRole
 from app.models.vehicle import Vehicle
 from app.models.vehicle_assignment import VehicleAssignment
 
@@ -32,6 +33,7 @@ __all__ = [
     "AlertStatus",
     "AlertTransition",
     "AlertType",
+    "AuditEvent",
     "Base",
     "Driver",
     "DriverStatus",
@@ -39,11 +41,14 @@ __all__ = [
     "GeofenceShape",
     "GeofenceVehicleState",
     "GpsTelemetry",
+    "RefreshToken",
     "ReplayJob",
     "ReplayJobKind",
     "ReplayJobStatus",
     "Shipment",
     "ShipmentStatus",
+    "User",
+    "UserRole",
     "Vehicle",
     "VehicleAssignment",
     "VehicleStatus",

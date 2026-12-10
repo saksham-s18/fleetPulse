@@ -9,9 +9,10 @@ ingestion path.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.api.dependencies import GeofenceServiceDep
+from app.api.security import require_permission
 from app.models.enums import GeofenceShape, ZoneState
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
@@ -21,8 +22,12 @@ from app.schemas.geofence import (
     GeofenceStateRead,
     GeofenceUpdate,
 )
+from app.security.permissions import Permission
 
 router = APIRouter(prefix="/geofences", tags=["geofences"])
+
+_READ = [Depends(require_permission(Permission.GEOFENCE_READ))]
+_WRITE = [Depends(require_permission(Permission.GEOFENCE_WRITE))]
 
 _NOT_FOUND: dict[int | str, dict[str, object]] = {
     404: {"model": ErrorResponse, "description": "The geofence does not exist."},
@@ -37,6 +42,7 @@ _INVALID: dict[int | str, dict[str, object]] = {
     response_model=GeofenceRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create a circular or polygonal geofence",
+    dependencies=_WRITE,
     responses={
         404: {"model": ErrorResponse, "description": "The vehicle does not exist."},
         **_INVALID,
@@ -46,7 +52,12 @@ async def create_geofence(payload: GeofenceCreate, service: GeofenceServiceDep) 
     return await service.create(payload)
 
 
-@router.get("", response_model=Page[GeofenceRead], summary="List geofences, newest first")
+@router.get(
+    "",
+    response_model=Page[GeofenceRead],
+    summary="List geofences, newest first",
+    dependencies=_READ,
+)
 async def list_geofences(
     service: GeofenceServiceDep,
     page: Annotated[int, Query(ge=1)] = 1,
@@ -61,7 +72,11 @@ async def list_geofences(
 
 
 @router.get(
-    "/{geofence_id}", response_model=GeofenceRead, summary="Get a geofence", responses=_NOT_FOUND
+    "/{geofence_id}",
+    response_model=GeofenceRead,
+    summary="Get a geofence",
+    responses=_NOT_FOUND,
+    dependencies=_READ,
 )
 async def get_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> GeofenceRead:
     return await service.get(geofence_id)
@@ -72,6 +87,7 @@ async def get_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> Geofen
     response_model=GeofenceRead,
     summary="Update a geofence",
     responses={**_NOT_FOUND, **_INVALID},
+    dependencies=_WRITE,
 )
 async def update_geofence(
     geofence_id: UUID, payload: GeofenceUpdate, service: GeofenceServiceDep
@@ -84,6 +100,7 @@ async def update_geofence(
     response_model=GeofenceRead,
     summary="Stop evaluating a geofence",
     responses=_NOT_FOUND,
+    dependencies=_WRITE,
 )
 async def deactivate_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> GeofenceRead:
     return await service.deactivate(geofence_id)
@@ -94,6 +111,7 @@ async def deactivate_geofence(geofence_id: UUID, service: GeofenceServiceDep) ->
     response_model=GeofenceRead,
     summary="Resume evaluating a geofence from a clean state",
     responses=_NOT_FOUND,
+    dependencies=_WRITE,
 )
 async def activate_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> GeofenceRead:
     return await service.activate(geofence_id)
@@ -104,6 +122,7 @@ async def activate_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> G
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a geofence (its alerts are kept)",
     responses=_NOT_FOUND,
+    dependencies=_WRITE,
 )
 async def delete_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> Response:
     await service.delete(geofence_id)
@@ -115,6 +134,7 @@ async def delete_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> Res
     response_model=Page[GeofenceStateRead],
     summary="Vehicles the evaluator has seen for this geofence, with their zone state",
     responses=_NOT_FOUND,
+    dependencies=_READ,
 )
 async def list_geofence_vehicle_states(
     geofence_id: UUID,

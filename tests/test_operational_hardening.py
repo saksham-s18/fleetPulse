@@ -91,7 +91,13 @@ def test_unsafe_settings_fail_at_startup(kwargs: dict[str, object]) -> None:
 
 
 def test_production_accepts_explicit_hosts() -> None:
-    settings = Settings(app_env="production", allowed_hosts="api.example.com,ops.example.com")
+    settings = Settings(
+        _env_file=None,
+        app_env="production",
+        allowed_hosts="api.example.com,ops.example.com",
+        auth_enabled=True,
+        auth_jwt_secret="a-production-signing-secret-with-enough-entropy",
+    )
     assert settings.allowed_host_list == ["api.example.com", "ops.example.com"]
 
 

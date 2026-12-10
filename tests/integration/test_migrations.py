@@ -1,6 +1,6 @@
-"""Integration test for the GPS telemetry Alembic migration.
+"""Integration tests for Alembic migrations and fresh-database provisioning.
 
-The test uses a temporary PostgreSQL database so the configured development
+Every test uses a temporary PostgreSQL database so the configured development
 database is never upgraded or downgraded by the test suite.
 """
 
@@ -14,15 +14,23 @@ import asyncpg
 import pytest
 from alembic import command
 from alembic.config import Config
+from pydantic import SecretStr
+from sqlalchemy import func, select
 from sqlalchemy.engine import URL, make_url
 
 from app.core.config import get_settings
+from app.infrastructure.database import create_engine, create_session_factory
+from app.models.user import User
+from app.security.permissions import Role
+from app.services.bootstrap import bootstrap_administrator
 
 pytestmark = pytest.mark.integration
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REVISION = "05a337c43e7f"
 TELEMETRY_REVISION = "9f1e4b60af2e"
+ALERTS_REVISION = "f6d3a0b25c89"
+AUTH_REVISION = "a1b7c4d92e30"
 
 
 def admin_url(database_url: URL) -> URL:
@@ -96,6 +104,113 @@ def existing_table_columns(columns: Mapping[str, list[str]]) -> dict[str, list[s
     }
 
 
+AUTH_TABLES = {"users", "user_roles", "refresh_tokens", "audit_events"}
+
+
+def seed_legacy_alert(database_dsn: str) -> tuple[str, str]:
+    """Insert a pre-authentication alert with a free-text actor."""
+    vehicle_id = uuid4()
+    alert_id = uuid4()
+    transition_id = uuid4()
+
+    async def _seed() -> None:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            await connection.execute(
+                """
+                INSERT INTO vehicles
+                    (id, registration_number, vehicle_type, status)
+                VALUES ($1, $2, 'van', 'active')
+                """,
+                vehicle_id,
+                f"LEGACY-{vehicle_id.hex[:8]}",
+            )
+            await connection.execute(
+                """
+                INSERT INTO alerts
+                    (id, type, severity, status, vehicle_id, dedupe_key, title,
+                     message, details, occurred_at, acknowledged_at, acknowledged_by)
+                VALUES ($1, 'VEHICLE_INACTIVE', 'warning', 'acknowledged', $2, $3,
+                        'Legacy alert', 'Raised before authentication existed.',
+                        '{}'::jsonb, now(), now(), 'legacy-human')
+                """,
+                alert_id,
+                vehicle_id,
+                f"legacy-{alert_id.hex}",
+            )
+            await connection.execute(
+                """
+                INSERT INTO alert_transitions
+                    (id, alert_id, from_status, to_status, actor, note)
+                VALUES ($1, $2, 'open', 'acknowledged', 'legacy-human', 'legacy note')
+                """,
+                transition_id,
+                alert_id,
+            )
+        finally:
+            await connection.close()
+
+    asyncio.run(_seed())
+    return str(alert_id), str(transition_id)
+
+
+def legacy_alert_values(database_dsn: str, alert_id: str, transition_id: str) -> dict[str, object]:
+    async def _read() -> dict[str, object]:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            alert = await connection.fetchrow(
+                "SELECT acknowledged_by FROM alerts WHERE id = $1",
+                alert_id,
+            )
+            transition = await connection.fetchrow(
+                "SELECT actor FROM alert_transitions WHERE id = $1",
+                transition_id,
+            )
+        finally:
+            await connection.close()
+        assert alert is not None and transition is not None
+        return {
+            "acknowledged_by": alert["acknowledged_by"],
+            "actor": transition["actor"],
+        }
+
+    return asyncio.run(_read())
+
+
+def authenticated_alert_columns(
+    database_dsn: str, alert_id: str, transition_id: str
+) -> dict[str, object]:
+    async def _read() -> dict[str, object]:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            alert = await connection.fetchrow(
+                """
+                SELECT acknowledged_by_user_id, resolved_by_user_id
+                FROM alerts WHERE id = $1
+                """,
+                alert_id,
+            )
+            transition = await connection.fetchrow(
+                "SELECT actor_user_id FROM alert_transitions WHERE id = $1",
+                transition_id,
+            )
+        finally:
+            await connection.close()
+        assert alert is not None and transition is not None
+        return {
+            "acknowledged_by_user_id": alert["acknowledged_by_user_id"],
+            "resolved_by_user_id": alert["resolved_by_user_id"],
+            "actor_user_id": transition["actor_user_id"],
+        }
+
+    return asyncio.run(_read())
+
+
+def table_columns(database_dsn: str, table: str) -> set[str]:
+    columns = asyncio.run(column_map(database_dsn))
+    return set(columns.get(table, []))
+
+
 def test_gps_telemetry_migration_upgrade_downgrade_reupgrade() -> None:
     configured_url = make_url(get_settings().database_url.get_secret_value())
     maintenance_dsn = dsn(admin_url(configured_url))
@@ -136,6 +251,132 @@ def test_gps_telemetry_migration_upgrade_downgrade_reupgrade() -> None:
         reupgraded_columns = existing_table_columns(asyncio.run(column_map(temporary_dsn)))
         assert reupgraded_tables == baseline_tables | {"gps_telemetry"}
         assert reupgraded_columns == baseline_columns
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+def test_auth_rbac_audit_migration_preserves_alert_history() -> None:
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_auth_migration_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_dsn = dsn(temporary_url)
+    temporary_database_url = temporary_url.render_as_string(hide_password=False)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_database_url
+    get_settings.cache_clear()
+
+    try:
+        command.upgrade(alembic_config, ALERTS_REVISION)
+        pre_auth_tables = asyncio.run(table_names(temporary_dsn))
+        assert not (AUTH_TABLES & pre_auth_tables)
+        alert_id, transition_id = seed_legacy_alert(temporary_dsn)
+        before = legacy_alert_values(temporary_dsn, alert_id, transition_id)
+        assert before == {
+            "acknowledged_by": "legacy-human",
+            "actor": "legacy-human",
+        }
+
+        command.upgrade(alembic_config, AUTH_REVISION)
+        upgraded_tables = asyncio.run(table_names(temporary_dsn))
+        assert upgraded_tables >= AUTH_TABLES
+        assert upgraded_tables - pre_auth_tables == AUTH_TABLES
+        assert {
+            "acknowledged_by_user_id",
+            "resolved_by_user_id",
+        } <= table_columns(temporary_dsn, "alerts")
+        assert "actor_user_id" in table_columns(temporary_dsn, "alert_transitions")
+        after_upgrade = legacy_alert_values(temporary_dsn, alert_id, transition_id)
+        assert after_upgrade == before
+        assert authenticated_alert_columns(temporary_dsn, alert_id, transition_id) == {
+            "acknowledged_by_user_id": None,
+            "resolved_by_user_id": None,
+            "actor_user_id": None,
+        }
+
+        command.downgrade(alembic_config, ALERTS_REVISION)
+        downgraded_tables = asyncio.run(table_names(temporary_dsn))
+        assert not (AUTH_TABLES & downgraded_tables)
+        assert not (
+            {"acknowledged_by_user_id", "resolved_by_user_id"}
+            & table_columns(temporary_dsn, "alerts")
+        )
+        assert "actor_user_id" not in table_columns(temporary_dsn, "alert_transitions")
+        assert legacy_alert_values(temporary_dsn, alert_id, transition_id) == before
+
+        command.upgrade(alembic_config, AUTH_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) >= AUTH_TABLES
+        assert legacy_alert_values(temporary_dsn, alert_id, transition_id) == before
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+def test_bootstrap_provisions_one_admin_in_a_fresh_database() -> None:
+    """A fresh database gets one admin, and a second start is a no-op."""
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_bootstrap_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_database_url = temporary_url.render_as_string(hide_password=False)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_database_url
+    get_settings.cache_clear()
+
+    email = f"bootstrap-{uuid4().hex[:8]}@example.test"
+    try:
+        command.upgrade(alembic_config, "head")
+        settings = get_settings().model_copy(
+            update={
+                "auth_bootstrap_admin_email": email,
+                "auth_bootstrap_admin_password": SecretStr("bootstrap-password-123"),
+            }
+        )
+
+        async def _run() -> None:
+            engine = create_engine(settings)
+            factory = create_session_factory(engine)
+            try:
+                async with factory() as session:
+                    users = await session.scalar(select(func.count()).select_from(User))
+                    assert int(users or 0) == 0
+
+                await bootstrap_administrator(factory, settings)
+                async with factory() as session:
+                    created = list((await session.execute(select(User))).scalars())
+                    assert len(created) == 1
+                    assert created[0].email == email
+                    assert created[0].role_names == (Role.FLEET_ADMIN,)
+                    assert created[0].is_active is True
+
+                # Startup is idempotent: an existing account is never overwritten.
+                await bootstrap_administrator(factory, settings)
+                async with factory() as session:
+                    users = await session.scalar(select(func.count()).select_from(User))
+                    assert int(users or 0) == 1
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_run())
     finally:
         if previous_database_url is None:
             os.environ.pop("DATABASE_URL", None)

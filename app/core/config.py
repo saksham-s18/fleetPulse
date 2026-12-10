@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables."""
 
+import secrets
 from functools import lru_cache
 from typing import Literal
 from uuid import UUID
@@ -10,6 +11,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AppEnvironment = Literal["development", "staging", "production", "test"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 LogFormat = Literal["text", "json"]
+JwtAlgorithm = Literal["HS256", "HS384", "HS512"]
+
+#: Development-only signing key. It is generated once per process, so tokens do
+#: not survive a restart and are not shared between processes. Staging and
+#: production must configure AUTH_JWT_SECRET explicitly (validated below).
+_EPHEMERAL_JWT_SECRET = SecretStr(secrets.token_urlsafe(48))
+_INSECURE_SECRET_MARKERS = (
+    "change-me",
+    "changeme",
+    "replace-me",
+    "example-secret",
+    "development-secret",
+    "test-secret",
+    "secret-key",
+)
 
 
 class Settings(BaseSettings):
@@ -152,6 +168,44 @@ class Settings(BaseSettings):
     # rejected for staging/production, where Host-header attacks matter.
     allowed_hosts: str = Field(default="*", min_length=1)
 
+    # ------------------------------------------------------------------
+    # Authentication and authorization.
+    #
+    # Access tokens are short-lived HS256 JWTs. Refresh tokens are opaque
+    # random strings whose SHA-256 hash is stored server-side, so they can be
+    # rotated and revoked. ``auth_enabled`` defaults to true; staging and
+    # production must configure a real signing secret (see the model
+    # validator). The ephemeral development secret is never persisted and a
+    # restart invalidates every issued token.
+    # ------------------------------------------------------------------
+    auth_enabled: bool = True
+    auth_jwt_secret: SecretStr = Field(default_factory=lambda: _EPHEMERAL_JWT_SECRET)
+    auth_jwt_algorithm: JwtAlgorithm = "HS256"
+    auth_jwt_issuer: str = Field(default="fleetpulse", min_length=1, max_length=100)
+    auth_jwt_audience: str = Field(default="fleetpulse-api", min_length=1, max_length=100)
+    auth_access_token_ttl_seconds: int = Field(default=900, ge=60, le=86_400)
+    auth_refresh_token_ttl_seconds: int = Field(default=604_800, ge=300, le=31_536_000)
+    auth_password_min_length: int = Field(default=12, ge=8, le=128)
+    # Per-process sliding-window limiter on failed logins. It is intentionally
+    # in-memory (no extra infrastructure); see the README for the limitation.
+    auth_login_rate_limit_enabled: bool = True
+    auth_login_rate_limit_attempts: int = Field(default=5, ge=1, le=100)
+    auth_login_rate_limit_window_seconds: float = Field(default=60.0, gt=0, le=3600)
+    # Public self-registration only ever creates a viewer. Administrators
+    # provision users (and grant roles) through the user-management API.
+    auth_allow_public_registration: bool = False
+    # Optional automated bootstrap: when both values are set and the users
+    # table is empty, the application creates one fleet_admin at startup.
+    auth_bootstrap_admin_email: str | None = None
+    auth_bootstrap_admin_password: SecretStr | None = None
+    # Long-lived token used by trusted machine clients (for example a
+    # telematics gateway) through the X-Service-Token header. It grants only
+    # the service permission set, never user administration.
+    internal_service_token: SecretStr | None = None
+    # Optional bearer token for Prometheus. When unset the scrape endpoints
+    # remain unauthenticated (bind them to the monitoring network only).
+    metrics_auth_token: SecretStr | None = None
+
     @field_validator("alert_monitor_vehicle_ids", mode="before")
     @classmethod
     def _validate_monitor_vehicle_ids(cls, value: object) -> object:
@@ -209,7 +263,59 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ALLOWED_HOSTS must list explicit hosts (no '*') in staging/production"
             )
+        secret = self.auth_jwt_secret.get_secret_value()
+        if len(secret) < 32:
+            raise ValueError("AUTH_JWT_SECRET must be at least 32 characters")
+        lowered = secret.lower()
+        if any(marker in lowered for marker in _INSECURE_SECRET_MARKERS):
+            raise ValueError("AUTH_JWT_SECRET must not use a documented placeholder value")
+        if self.app_env in ("staging", "production"):
+            if not self.auth_enabled:
+                raise ValueError(
+                    "AUTH_ENABLED must be true in staging/production: "
+                    "authentication cannot be disabled outside development and test"
+                )
+            if self.auth_jwt_secret.get_secret_value() == _EPHEMERAL_JWT_SECRET.get_secret_value():
+                raise ValueError(
+                    "AUTH_JWT_SECRET must be configured in staging/production; "
+                    "the ephemeral development secret is not persisted"
+                )
+        if self.auth_access_token_ttl_seconds >= self.auth_refresh_token_ttl_seconds:
+            raise ValueError(
+                "AUTH_ACCESS_TOKEN_TTL_SECONDS must be shorter than AUTH_REFRESH_TOKEN_TTL_SECONDS"
+            )
+        if (self.auth_bootstrap_admin_email is None) != (
+            self.auth_bootstrap_admin_password is None
+        ):
+            raise ValueError(
+                "AUTH_BOOTSTRAP_ADMIN_EMAIL and AUTH_BOOTSTRAP_ADMIN_PASSWORD "
+                "must be configured together"
+            )
+        if self.auth_bootstrap_admin_password is not None:
+            bootstrap_password = self.auth_bootstrap_admin_password.get_secret_value()
+            if len(bootstrap_password) < self.auth_password_min_length:
+                raise ValueError(
+                    "AUTH_BOOTSTRAP_ADMIN_PASSWORD is shorter than AUTH_PASSWORD_MIN_LENGTH"
+                )
+        if (
+            self.internal_service_token is not None
+            and len(self.internal_service_token.get_secret_value()) < 32
+        ):
+            raise ValueError("INTERNAL_SERVICE_TOKEN must be at least 32 characters")
+        if (
+            self.metrics_auth_token is not None
+            and len(self.metrics_auth_token.get_secret_value()) < 16
+        ):
+            raise ValueError("METRICS_AUTH_TOKEN must be at least 16 characters")
         return self
+
+    @field_validator("auth_bootstrap_admin_email", mode="before")
+    @classmethod
+    def _normalise_bootstrap_email(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
 
     @field_validator("log_format", mode="before")
     @classmethod

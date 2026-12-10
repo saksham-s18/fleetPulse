@@ -1,7 +1,7 @@
 """Shipment business logic and status transitions."""
 
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.models.shipment import Shipment
 from app.repositories.shipment import ShipmentRepository
 from app.schemas.common import Location, Page
 from app.schemas.shipment import ShipmentCreate, ShipmentRead, ShipmentUpdate
+from app.services.audit import AuditAction, AuditService
 from app.services.pagination import build_page
 from app.services.shipment_transitions import validate_transition
 from app.services.transactions import commit_session
@@ -22,10 +23,12 @@ class ShipmentService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._shipments = ShipmentRepository(session)
+        self._audit = AuditService(session)
 
     async def create(self, data: ShipmentCreate) -> ShipmentRead:
         await self._ensure_reference_available(data.reference)
         shipment = Shipment(
+            id=uuid4(),
             reference=data.reference,
             origin=_location_dict(data.origin),
             destination=_location_dict(data.destination),
@@ -33,6 +36,12 @@ class ShipmentService:
             expected_delivery_at=data.expected_delivery_at,
         )
         self._shipments.add(shipment)
+        self._audit.record(
+            AuditAction.SHIPMENT_CREATE,
+            resource_type="shipment",
+            resource_id=shipment.id,
+            details={"reference": shipment.reference},
+        )
         await commit_session(self._session)
         await self._session.refresh(shipment)
         return ShipmentRead.model_validate(shipment)
@@ -77,6 +86,12 @@ class ShipmentService:
         for field, value in changes.items():
             setattr(shipment, field, value)
 
+        self._audit.record(
+            AuditAction.SHIPMENT_UPDATE,
+            resource_type="shipment",
+            resource_id=shipment.id,
+            details={"fields": sorted(changes)},
+        )
         await commit_session(self._session)
         await self._session.refresh(shipment)
         return ShipmentRead.model_validate(shipment)
@@ -92,6 +107,12 @@ class ShipmentService:
 
         validate_transition(shipment.status, status)
         shipment.status = status
+        self._audit.record(
+            AuditAction.SHIPMENT_STATUS,
+            resource_type="shipment",
+            resource_id=shipment.id,
+            details={"status": status.value},
+        )
         await commit_session(self._session)
         await self._session.refresh(shipment)
         return ShipmentRead.model_validate(shipment)

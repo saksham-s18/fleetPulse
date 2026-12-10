@@ -6,11 +6,14 @@ from fastapi import Depends, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.infrastructure.database import get_db_session
 from app.repositories.live_location import LiveLocationRepository
+from app.security.rate_limit import LoginRateLimiter
 from app.services.alert import AlertService
 from app.services.assignment import AssignmentService
+from app.services.audit import AuditService
+from app.services.auth import AuthService
 from app.services.driver import DriverService
 from app.services.geofence import GeofenceService
 from app.services.gps import GpsIngestService
@@ -19,9 +22,40 @@ from app.services.gps_publisher import GpsEventPublisher
 from app.services.live_location import LiveLocationService
 from app.services.replay_jobs import ReplayJobService
 from app.services.shipment import ShipmentService
+from app.services.users import UserService
 from app.services.vehicle import VehicleService
 
 SessionDep = Annotated[AsyncSession, Depends(get_db_session)]
+
+
+def get_app_settings(request: Request) -> Settings:
+    """Return the settings instance the application was created with."""
+    settings: Settings = request.app.state.settings
+    return settings
+
+
+def get_login_rate_limiter(request: Request) -> LoginRateLimiter:
+    limiter: LoginRateLimiter = request.app.state.login_rate_limiter
+    return limiter
+
+
+def get_auth_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    limiter: Annotated[LoginRateLimiter, Depends(get_login_rate_limiter)],
+) -> AuthService:
+    return AuthService(session, settings, limiter)
+
+
+def get_user_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> UserService:
+    return UserService(session, settings)
+
+
+def get_audit_service(session: SessionDep) -> AuditService:
+    return AuditService(session)
 
 
 def get_vehicle_service(session: SessionDep) -> VehicleService:
@@ -106,3 +140,6 @@ GpsEventPublisherDep = Annotated[GpsEventPublisher, Depends(get_gps_publisher)]
 GpsIngestServiceDep = Annotated[GpsIngestService, Depends(get_gps_ingest_service)]
 RedisClientDep = Annotated[Redis, Depends(get_redis_client)]
 LiveLocationServiceDep = Annotated[LiveLocationService, Depends(get_live_location_service)]
+AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]

@@ -10,12 +10,16 @@ def test_all_domain_tables_are_registered() -> None:
     assert set(Base.metadata.tables) == {
         "alert_transitions",
         "alerts",
+        "audit_events",
         "drivers",
         "geofence_vehicle_states",
         "geofences",
         "gps_telemetry",
+        "refresh_tokens",
         "replay_jobs",
         "shipments",
+        "user_roles",
+        "users",
         "vehicle_assignments",
         "vehicles",
     }

@@ -66,7 +66,14 @@ class HttpEventPublisher:
     touching event generation or the simulation loop.
     """
 
-    def __init__(self, endpoint: str, *, timeout_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        timeout_seconds: float = 10.0,
+        access_token: str | None = None,
+        service_token: str | None = None,
+    ) -> None:
         parsed = urlparse(endpoint)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("ingestion endpoint must be an absolute http(s) URL")
@@ -75,19 +82,28 @@ class HttpEventPublisher:
 
         self._endpoint = endpoint
         self._timeout_seconds = timeout_seconds
+        self._access_token = access_token
+        self._service_token = service_token
+        if access_token is not None and service_token is not None:
+            raise ValueError("configure either an access token or a service token, not both")
 
     async def publish(self, event: GpsEvent) -> None:
         body = json.dumps(event.model_dump(mode="json"), separators=(",", ":")).encode("utf-8")
         await asyncio.to_thread(self._post, body)
 
     def _post(self, body: bytes) -> None:
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if self._access_token is not None:
+            headers["Authorization"] = f"Bearer {self._access_token}"
+        if self._service_token is not None:
+            headers["X-Service-Token"] = self._service_token
         request = Request(
             self._endpoint,
             data=body,
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
 

@@ -3,9 +3,10 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import GpsHistoryServiceDep, ShipmentServiceDep
+from app.api.security import require_permission
 from app.models.enums import ShipmentStatus
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
@@ -16,6 +17,7 @@ from app.schemas.shipment import (
     ShipmentStatusUpdate,
     ShipmentUpdate,
 )
+from app.security.permissions import Permission
 
 router = APIRouter(prefix="/shipments", tags=["shipments"])
 
@@ -30,6 +32,7 @@ _HISTORY_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     response_model=ShipmentRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create a shipment",
+    dependencies=[Depends(require_permission(Permission.SHIPMENT_WRITE))],
 )
 async def create_shipment(
     payload: ShipmentCreate,
@@ -42,6 +45,7 @@ async def create_shipment(
     "",
     response_model=Page[ShipmentRead],
     summary="List shipments",
+    dependencies=[Depends(require_permission(Permission.SHIPMENT_READ))],
 )
 async def list_shipments(
     service: ShipmentServiceDep,
@@ -60,6 +64,7 @@ async def list_shipments(
     "/{shipment_id}",
     response_model=ShipmentRead,
     summary="Get a shipment",
+    dependencies=[Depends(require_permission(Permission.SHIPMENT_READ))],
 )
 async def get_shipment(
     shipment_id: UUID,
@@ -73,6 +78,7 @@ async def get_shipment(
     response_model=Page[GpsTelemetryRead],
     summary="Get a shipment's GPS history",
     responses=_HISTORY_ERROR_RESPONSES,
+    dependencies=[Depends(require_permission(Permission.HISTORY_READ))],
 )
 async def get_shipment_location_history(
     shipment_id: UUID,
@@ -86,6 +92,7 @@ async def get_shipment_location_history(
     "/{shipment_id}",
     response_model=ShipmentRead,
     summary="Update a shipment",
+    dependencies=[Depends(require_permission(Permission.SHIPMENT_WRITE))],
 )
 async def update_shipment(
     shipment_id: UUID,
@@ -99,6 +106,7 @@ async def update_shipment(
     "/{shipment_id}/status",
     response_model=ShipmentRead,
     summary="Change a shipment's status",
+    dependencies=[Depends(require_permission(Permission.SHIPMENT_WRITE))],
 )
 async def update_shipment_status(
     shipment_id: UUID,

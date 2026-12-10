@@ -3,9 +3,10 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import GpsIngestServiceDep, LiveLocationServiceDep
+from app.api.security import require_permission
 from app.core.exceptions import NotFoundError
 from app.schemas.errors import ErrorResponse
 from app.schemas.gps import GpsEvent, GpsIngestAck
@@ -15,9 +16,12 @@ from app.schemas.live_location import (
     LiveLocationRead,
     NearbySearchResponse,
 )
+from app.security.permissions import Permission
 from app.services.live_location import MAX_NEARBY_LIMIT, MAX_PAGE_SIZE
 
 router = APIRouter(prefix="/locations", tags=["locations"])
+
+_READ = [Depends(require_permission(Permission.LOCATION_READ))]
 
 _READ_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     404: {"model": ErrorResponse, "description": "No live location exists for the vehicle."},
@@ -34,6 +38,7 @@ _READ_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     response_model=GpsIngestAck,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Ingest a GPS event",
+    dependencies=[Depends(require_permission(Permission.GPS_INGEST))],
 )
 async def ingest_location(
     payload: GpsEvent,
@@ -59,6 +64,7 @@ async def ingest_location(
         "candidate window."
     ),
     responses=_READ_ERROR_RESPONSES,
+    dependencies=_READ,
 )
 async def find_nearby_locations(
     service: LiveLocationServiceDep,
@@ -123,6 +129,7 @@ async def find_nearby_locations(
         "batches; unfiltered paging reads only one page of hashes."
     ),
     responses=_READ_ERROR_RESPONSES,
+    dependencies=_READ,
 )
 async def list_locations(
     service: LiveLocationServiceDep,
@@ -164,6 +171,7 @@ async def list_locations(
         "reported as stale rather than removed."
     ),
     responses=_READ_ERROR_RESPONSES,
+    dependencies=_READ,
 )
 async def get_vehicle_location(
     vehicle_id: UUID,

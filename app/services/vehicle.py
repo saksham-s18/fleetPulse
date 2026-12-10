@@ -1,7 +1,7 @@
 """Vehicle business logic."""
 
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.models.vehicle import Vehicle
 from app.repositories.vehicle import VehicleRepository
 from app.schemas.common import Page
 from app.schemas.vehicle import VehicleCreate, VehicleRead, VehicleUpdate
+from app.services.audit import AuditAction, AuditService
 from app.services.pagination import build_page
 from app.services.transactions import commit_session
 
@@ -21,16 +22,24 @@ class VehicleService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._vehicles = VehicleRepository(session)
+        self._audit = AuditService(session)
 
     async def create(self, data: VehicleCreate) -> VehicleRead:
         await self._ensure_unique(data.registration_number, data.device_id)
         vehicle = Vehicle(
+            id=uuid4(),
             registration_number=data.registration_number,
             vehicle_type=data.vehicle_type,
             status=data.status,
             device_id=data.device_id,
         )
         self._vehicles.add(vehicle)
+        self._audit.record(
+            AuditAction.VEHICLE_CREATE,
+            resource_type="vehicle",
+            resource_id=vehicle.id,
+            details={"registration_number": vehicle.registration_number},
+        )
         await commit_session(self._session)
         await self._session.refresh(vehicle)
         return VehicleRead.model_validate(vehicle)
@@ -75,6 +84,12 @@ class VehicleService:
         for field, value in changes.items():
             setattr(vehicle, field, value)
 
+        self._audit.record(
+            AuditAction.VEHICLE_UPDATE,
+            resource_type="vehicle",
+            resource_id=vehicle.id,
+            details={"fields": sorted(changes)},
+        )
         await commit_session(self._session)
         await self._session.refresh(vehicle)
         return VehicleRead.model_validate(vehicle)
@@ -82,6 +97,12 @@ class VehicleService:
     async def update_status(self, vehicle_id: UUID, status: VehicleStatus) -> VehicleRead:
         vehicle = await self._get_entity(vehicle_id)
         vehicle.status = status
+        self._audit.record(
+            AuditAction.VEHICLE_STATUS,
+            resource_type="vehicle",
+            resource_id=vehicle.id,
+            details={"status": status.value},
+        )
         await commit_session(self._session)
         await self._session.refresh(vehicle)
         return VehicleRead.model_validate(vehicle)

@@ -3,9 +3,10 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import DriverServiceDep
+from app.api.security import require_permission
 from app.models.enums import DriverStatus
 from app.schemas.common import Page
 from app.schemas.driver import (
@@ -14,6 +15,7 @@ from app.schemas.driver import (
     DriverStatusUpdate,
     DriverUpdate,
 )
+from app.security.permissions import Permission
 
 router = APIRouter(prefix="/drivers", tags=["drivers"])
 
@@ -23,6 +25,7 @@ router = APIRouter(prefix="/drivers", tags=["drivers"])
     response_model=DriverRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create a driver",
+    dependencies=[Depends(require_permission(Permission.DRIVER_WRITE))],
 )
 async def create_driver(
     payload: DriverCreate,
@@ -35,6 +38,7 @@ async def create_driver(
     "",
     response_model=Page[DriverRead],
     summary="List drivers",
+    dependencies=[Depends(require_permission(Permission.DRIVER_READ))],
 )
 async def list_drivers(
     service: DriverServiceDep,
@@ -53,6 +57,7 @@ async def list_drivers(
     "/{driver_id}",
     response_model=DriverRead,
     summary="Get a driver",
+    dependencies=[Depends(require_permission(Permission.DRIVER_READ))],
 )
 async def get_driver(
     driver_id: UUID,
@@ -65,6 +70,7 @@ async def get_driver(
     "/{driver_id}",
     response_model=DriverRead,
     summary="Update a driver",
+    dependencies=[Depends(require_permission(Permission.DRIVER_WRITE))],
 )
 async def update_driver(
     driver_id: UUID,
@@ -78,6 +84,7 @@ async def update_driver(
     "/{driver_id}/status",
     response_model=DriverRead,
     summary="Change a driver's status",
+    dependencies=[Depends(require_permission(Permission.DRIVER_WRITE))],
 )
 async def update_driver_status(
     driver_id: UUID,

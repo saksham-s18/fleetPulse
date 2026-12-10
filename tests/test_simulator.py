@@ -553,6 +553,74 @@ async def test_vehicle_discovery_paginates_and_filters(
 
 
 @pytest.mark.asyncio
+async def test_http_publisher_sends_bearer_or_service_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, str | None] = {}
+
+    def fake_urlopen(request: Any, timeout: float) -> FakeResponse:
+        captured["authorization"] = request.get_header("Authorization")
+        captured["service_token"] = request.get_header("X-service-token")
+        return FakeResponse(202)
+
+    monkeypatch.setattr("simulator.transport.urlopen", fake_urlopen)
+    event = make_event()
+
+    await HttpEventPublisher("http://example.test/events", access_token="jwt-value").publish(event)
+    assert captured == {"authorization": "Bearer jwt-value", "service_token": None}
+
+    await HttpEventPublisher("http://example.test/events", service_token="service-value").publish(
+        event
+    )
+    assert captured == {
+        "authorization": None,
+        "service_token": "service-value",
+    }
+
+
+def test_http_publisher_rejects_two_credential_types() -> None:
+    with pytest.raises(ValueError):
+        HttpEventPublisher(
+            "http://example.test/events",
+            access_token="jwt-value",
+            service_token="service-value",
+        )
+
+
+@pytest.mark.asyncio
+async def test_vehicle_discovery_forwards_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, str | None] = {}
+
+    def fake_get_json(
+        url: str,
+        timeout_seconds: float,
+        *,
+        access_token: str | None = None,
+        service_token: str | None = None,
+    ) -> object:
+        captured["access_token"] = access_token
+        captured["service_token"] = service_token
+        return {"items": [], "pages": 0}
+
+    monkeypatch.setattr("simulator.vehicles._get_json", fake_get_json)
+
+    await fetch_active_vehicle_ids("http://fleetpulse.test", access_token="jwt-value")
+    assert captured == {"access_token": "jwt-value", "service_token": None}
+
+    await fetch_active_vehicle_ids("http://fleetpulse.test", service_token="service-value")
+    assert captured == {"access_token": None, "service_token": "service-value"}
+
+    with pytest.raises(ValueError):
+        await fetch_active_vehicle_ids(
+            "http://fleetpulse.test",
+            access_token="jwt-value",
+            service_token="service-value",
+        )
+
+
+@pytest.mark.asyncio
 async def test_vehicle_discovery_returns_empty_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -596,6 +664,8 @@ def test_cli_parser_defaults() -> None:
     assert args.timeout_seconds == 10.0
     assert args.seed is None
     assert args.dry_run is False
+    assert args.token is None
+    assert args.service_token is None
 
 
 def test_cli_default_ingestion_url_targets_locations_endpoint() -> None:
@@ -632,5 +702,23 @@ def test_cli_rejects_invalid_vehicle_count(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr("simulator.cli.configure_logging", _noop_configure_logging)
 
     exit_code = main(["--vehicles", "0", "--dry-run", "--vehicle-id", str(uuid4())])
+
+    assert exit_code == 1
+
+
+def test_cli_rejects_two_credential_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("simulator.cli.configure_logging", _noop_configure_logging)
+
+    exit_code = main(
+        [
+            "--dry-run",
+            "--vehicle-id",
+            str(uuid4()),
+            "--token",
+            "jwt-value",
+            "--service-token",
+            "service-value",
+        ]
+    )
 
     assert exit_code == 1

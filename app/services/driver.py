@@ -1,7 +1,7 @@
 """Driver business logic."""
 
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.models.enums import DriverStatus
 from app.repositories.driver import DriverRepository
 from app.schemas.common import Page
 from app.schemas.driver import DriverCreate, DriverRead, DriverUpdate
+from app.services.audit import AuditAction, AuditService
 from app.services.pagination import build_page
 from app.services.transactions import commit_session
 
@@ -21,16 +22,24 @@ class DriverService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._drivers = DriverRepository(session)
+        self._audit = AuditService(session)
 
     async def create(self, data: DriverCreate) -> DriverRead:
         await self._ensure_unique(data.license_number, data.phone)
         driver = Driver(
+            id=uuid4(),
             full_name=data.full_name,
             phone=data.phone,
             license_number=data.license_number,
             status=data.status,
         )
         self._drivers.add(driver)
+        self._audit.record(
+            AuditAction.DRIVER_CREATE,
+            resource_type="driver",
+            resource_id=driver.id,
+            details={"license_number": driver.license_number},
+        )
         await commit_session(self._session)
         await self._session.refresh(driver)
         return DriverRead.model_validate(driver)
@@ -73,6 +82,12 @@ class DriverService:
         for field, value in changes.items():
             setattr(driver, field, value)
 
+        self._audit.record(
+            AuditAction.DRIVER_UPDATE,
+            resource_type="driver",
+            resource_id=driver.id,
+            details={"fields": sorted(changes)},
+        )
         await commit_session(self._session)
         await self._session.refresh(driver)
         return DriverRead.model_validate(driver)
@@ -80,6 +95,12 @@ class DriverService:
     async def update_status(self, driver_id: UUID, status: DriverStatus) -> DriverRead:
         driver = await self._get_entity(driver_id)
         driver.status = status
+        self._audit.record(
+            AuditAction.DRIVER_STATUS,
+            resource_type="driver",
+            resource_id=driver.id,
+            details={"status": status.value},
+        )
         await commit_session(self._session)
         await self._session.refresh(driver)
         return DriverRead.model_validate(driver)

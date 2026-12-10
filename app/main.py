@@ -11,6 +11,8 @@ from app.api.errors import register_exception_handlers
 from app.api.routes import (
     alerts,
     assignments,
+    audit,
+    auth,
     drivers,
     geofences,
     health,
@@ -19,6 +21,7 @@ from app.api.routes import (
     replay_jobs,
     root,
     shipments,
+    users,
     vehicles,
 )
 from app.core.config import Settings, get_settings
@@ -27,6 +30,8 @@ from app.infrastructure.database import create_engine, create_session_factory
 from app.infrastructure.kafka import KafkaGpsEventPublisher
 from app.infrastructure.redis import RedisClient, RedisUnavailableError
 from app.observability.http import ObservabilityMiddleware
+from app.security.rate_limit import LoginRateLimiter
+from app.services.bootstrap import bootstrap_administrator
 from app.services.gps_publisher import (
     GpsEventPublisher,
     GpsPublishError,
@@ -52,8 +57,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine(resolved_settings)
         app.state.db_engine = engine
-        app.state.db_session_factory = create_session_factory(engine)
+        session_factory = create_session_factory(engine)
+        app.state.db_session_factory = session_factory
         logger.info("Database engine initialized")
+
+        if resolved_settings.auth_enabled:
+            try:
+                await bootstrap_administrator(session_factory, resolved_settings)
+            except Exception:
+                # Never log the configured credentials; a failed bootstrap must
+                # stop startup rather than run with a half-provisioned identity.
+                await engine.dispose()
+                logger.error("Administrator bootstrap failed")
+                raise
 
         publisher: GpsEventPublisher
         if resolved_settings.kafka_enabled:
@@ -126,6 +142,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     register_exception_handlers(app)
+    # Settings and the login limiter are created once per process and exposed
+    # through app.state so the reusable dependencies read this exact instance.
+    app.state.settings = resolved_settings
+    app.state.login_rate_limiter = LoginRateLimiter(
+        attempts=resolved_settings.auth_login_rate_limit_attempts,
+        window_seconds=resolved_settings.auth_login_rate_limit_window_seconds,
+        enabled=resolved_settings.auth_login_rate_limit_enabled,
+    )
     # Correlation ids are always on; request metrics and the scrape endpoint
     # follow METRICS_ENABLED.
     app.add_middleware(ObservabilityMiddleware)
@@ -136,6 +160,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(root.router)
     app.include_router(health.router)
+    app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(users.router, prefix="/api/v1")
+    app.include_router(audit.router, prefix="/api/v1")
     app.include_router(vehicles.router, prefix="/api/v1")
     app.include_router(drivers.router, prefix="/api/v1")
     app.include_router(shipments.router, prefix="/api/v1")

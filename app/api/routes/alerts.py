@@ -8,23 +8,34 @@ and moves them through ``open -> acknowledged -> resolved``.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, Depends, Query
 from pydantic import AwareDatetime
 
 from app.api.dependencies import AlertServiceDep
+from app.api.security import require_permission
 from app.models.enums import AlertSeverity, AlertStatus, AlertType
 from app.schemas.alert import AlertAction, AlertDetail, AlertRead
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
+from app.security.permissions import Permission
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
+
+_READ = [Depends(require_permission(Permission.ALERT_READ))]
+_ACKNOWLEDGE = [Depends(require_permission(Permission.ALERT_ACKNOWLEDGE))]
+_RESOLVE = [Depends(require_permission(Permission.ALERT_RESOLVE))]
 
 _NOT_FOUND: dict[int | str, dict[str, object]] = {
     404: {"model": ErrorResponse, "description": "The alert does not exist."},
 }
 
 
-@router.get("", response_model=Page[AlertRead], summary="List alerts, newest first")
+@router.get(
+    "",
+    response_model=Page[AlertRead],
+    summary="List alerts, newest first",
+    dependencies=_READ,
+)
 async def list_alerts(
     service: AlertServiceDep,
     page: Annotated[int, Query(ge=1)] = 1,
@@ -67,6 +78,7 @@ async def list_alerts(
     response_model=AlertDetail,
     summary="Get an alert with its status history",
     responses=_NOT_FOUND,
+    dependencies=_READ,
 )
 async def get_alert(alert_id: UUID, service: AlertServiceDep) -> AlertDetail:
     return await service.get(alert_id)
@@ -77,6 +89,7 @@ async def get_alert(alert_id: UUID, service: AlertServiceDep) -> AlertDetail:
     response_model=AlertDetail,
     summary="Acknowledge an open alert",
     description="Repeating the call on an acknowledged alert changes nothing.",
+    dependencies=_ACKNOWLEDGE,
     responses={
         **_NOT_FOUND,
         409: {"model": ErrorResponse, "description": "The alert is already resolved."},
@@ -98,6 +111,7 @@ async def acknowledge_alert(
         "Resolves an open or acknowledged alert. Repeating the call on a resolved alert "
         "changes nothing. A condition that persists after resolution can raise a new alert."
     ),
+    dependencies=_RESOLVE,
     responses=_NOT_FOUND,
 )
 async def resolve_alert(

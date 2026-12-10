@@ -1,7 +1,7 @@
 """API-facing replay job operations: create, inspect, list, cancel."""
 
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +13,7 @@ from app.models.vehicle import Vehicle
 from app.repositories.replay_job import ReplayJobRepository
 from app.schemas.common import Page
 from app.schemas.replay_job import ReplayJobCreate, ReplayJobRead
+from app.services.audit import AuditAction, AuditService
 from app.services.pagination import build_page
 from app.services.transactions import commit_session
 
@@ -38,6 +39,7 @@ class ReplayJobService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._jobs = ReplayJobRepository(session)
+        self._audit = AuditService(session)
 
     async def create(self, data: ReplayJobCreate) -> ReplayJobRead:
         if (
@@ -52,6 +54,7 @@ class ReplayJobService:
             raise NotFoundError("Shipment not found.")
 
         job = ReplayJob(
+            id=uuid4(),
             kind=data.kind,
             status=ReplayJobStatus.QUEUED,
             scope_key=scope_key_for(data),
@@ -63,6 +66,12 @@ class ReplayJobService:
             max_events=data.max_events,
         )
         self._jobs.add(job)
+        self._audit.record(
+            AuditAction.REPLAY_CREATE,
+            resource_type="replay_job",
+            resource_id=job.id,
+            details={"kind": job.kind.value, "scope_key": job.scope_key},
+        )
         # The partial unique index turns a duplicate active scope into a 409.
         await commit_session(self._session)
         await self._session.refresh(job)
@@ -105,6 +114,12 @@ class ReplayJobService:
             job.status = ReplayJobStatus.CANCELLED
             job.finished_at = datetime.now(UTC)
         job.cancel_requested = True
+        self._audit.record(
+            AuditAction.REPLAY_CANCEL,
+            resource_type="replay_job",
+            resource_id=job.id,
+            details={"status": job.status.value},
+        )
         await commit_session(self._session)
         await self._session.refresh(job)
         return ReplayJobRead.from_job(job)

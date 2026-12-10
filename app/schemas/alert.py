@@ -16,9 +16,9 @@ DEFAULT_ACTOR = "api"
 class AlertAction(RequestModel):
     """Body of the acknowledge and resolve actions.
 
-    ``actor`` is a free-text label recorded in the alert history. FleetPulse has
-    no user accounts yet, so it is *not* authenticated; do not treat it as proof
-    of identity.
+    ``actor`` is a legacy free-text label kept for clients that predate
+    authentication. When the request is authenticated, the verified identity is
+    recorded instead and takes precedence over this value.
     """
 
     actor: str = Field(default=DEFAULT_ACTOR, min_length=1, max_length=100)
@@ -29,6 +29,7 @@ class AlertTransitionRead(BaseModel):
     from_status: AlertStatus | None
     to_status: AlertStatus
     actor: str
+    actor_user_id: UUID | None
     note: str | None
     created_at: datetime
 
@@ -38,6 +39,7 @@ class AlertTransitionRead(BaseModel):
             from_status=transition.from_status,
             to_status=transition.to_status,
             actor=transition.actor,
+            actor_user_id=transition.actor_user_id,
             note=transition.note,
             created_at=transition.created_at,
         )

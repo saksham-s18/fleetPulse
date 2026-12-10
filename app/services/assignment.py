@@ -1,7 +1,7 @@
 """Vehicle assignment business logic."""
 
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,7 @@ from app.repositories.shipment import ShipmentRepository
 from app.repositories.vehicle import VehicleRepository
 from app.schemas.assignment import AssignmentCreate, AssignmentRead
 from app.schemas.common import Page
+from app.services.audit import AuditAction, AuditService
 from app.services.pagination import build_page
 from app.services.transactions import commit_session
 
@@ -32,6 +33,7 @@ class AssignmentService:
         self._vehicles = VehicleRepository(session)
         self._drivers = DriverRepository(session)
         self._shipments = ShipmentRepository(session)
+        self._audit = AuditService(session)
 
     async def create(self, data: AssignmentCreate) -> AssignmentRead:
         vehicle = await self._get_vehicle(data.vehicle_id)
@@ -56,6 +58,7 @@ class AssignmentService:
             raise ConflictError("The shipment already has an active assignment.")
 
         assignment = VehicleAssignment(
+            id=uuid4(),
             vehicle=vehicle,
             driver=driver,
             shipment=shipment,
@@ -64,6 +67,16 @@ class AssignmentService:
 
         # The status change and the new assignment are committed atomically.
         shipment.status = ShipmentStatus.ASSIGNED
+        self._audit.record(
+            AuditAction.ASSIGNMENT_CREATE,
+            resource_type="assignment",
+            resource_id=assignment.id,
+            details={
+                "vehicle_id": str(vehicle.id),
+                "driver_id": str(driver.id),
+                "shipment_id": str(shipment.id),
+            },
+        )
         await commit_session(self._session)
         await self._session.refresh(assignment, attribute_names=_RELATION_ATTRIBUTES)
         return AssignmentRead.model_validate(assignment)
@@ -116,6 +129,12 @@ class AssignmentService:
         if shipment is not None and shipment.status == ShipmentStatus.ASSIGNED:
             shipment.status = ShipmentStatus.CREATED
 
+        self._audit.record(
+            AuditAction.ASSIGNMENT_END,
+            resource_type="assignment",
+            resource_id=assignment.id,
+            details={"shipment_id": str(assignment.shipment_id)},
+        )
         await commit_session(self._session)
         await self._session.refresh(assignment, attribute_names=_RELATION_ATTRIBUTES)
         return AssignmentRead.model_validate(assignment)

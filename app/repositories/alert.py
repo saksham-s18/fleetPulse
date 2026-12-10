@@ -154,6 +154,7 @@ class AlertRepository:
         actor: str,
         note: str | None,
         now: datetime,
+        actor_user_id: UUID | None = None,
     ) -> None:
         """Move ``alert`` to ``to_status`` and record the history entry.
 
@@ -166,9 +167,11 @@ class AlertRepository:
         if to_status is AlertStatus.ACKNOWLEDGED:
             alert.acknowledged_at = now
             alert.acknowledged_by = actor
+            alert.acknowledged_by_user_id = actor_user_id
         elif to_status is AlertStatus.RESOLVED:
             alert.resolved_at = now
             alert.resolved_by = actor
+            alert.resolved_by_user_id = actor_user_id
             alert.resolution_note = note
         self._session.add(
             AlertTransition(
@@ -176,6 +179,7 @@ class AlertRepository:
                 from_status=previous,
                 to_status=to_status,
                 actor=actor,
+                actor_user_id=actor_user_id,
                 note=note,
             )
         )

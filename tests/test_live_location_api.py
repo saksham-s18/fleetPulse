@@ -19,7 +19,11 @@ from app.schemas.gps import GpsEvent
 from app.services.live_location import LiveLocationService
 
 PREFIX = "fleetpulse-api-test"
-NOW = datetime.now(UTC)
+
+
+def _now() -> datetime:
+    """Current time, evaluated per call so long test sessions stay fresh."""
+    return datetime.now(UTC)
 
 
 def make_event(
@@ -39,7 +43,7 @@ def make_event(
             "longitude": longitude,
             "speed_kmph": 31.5,
             "heading": 87.5,
-            "recorded_at": recorded_at or NOW,
+            "recorded_at": recorded_at or _now(),
         }
     )
 
@@ -60,7 +64,7 @@ async def seed(
         recorded_at=recorded_at,
         shipment_id=shipment_id,
     )
-    await service.update_from_event(event, received_at=NOW)
+    await service.update_from_event(event, received_at=_now())
     return event
 
 
@@ -133,7 +137,7 @@ async def test_get_single_location_includes_freshness(
         service,
         latitude=52.52,
         longitude=13.405,
-        recorded_at=NOW - timedelta(seconds=10),
+        recorded_at=_now() - timedelta(seconds=10),
         shipment_id=shipment_id,
     )
 
@@ -222,8 +226,8 @@ async def test_stale_filter_separates_fresh_and_stale(
     client: httpx.AsyncClient,
     service: LiveLocationService,
 ) -> None:
-    fresh = await seed(service, recorded_at=NOW - timedelta(seconds=5))
-    stale = await seed(service, recorded_at=NOW - timedelta(seconds=120))
+    fresh = await seed(service, recorded_at=_now() - timedelta(seconds=5))
+    stale = await seed(service, recorded_at=_now() - timedelta(seconds=120))
 
     stale_response = await client.get("/api/v1/locations", params={"is_stale": "true"})
     assert stale_response.status_code == 200
@@ -353,7 +357,7 @@ async def test_nearby_excludes_stale_when_requested(
         service,
         latitude=52.5201,
         longitude=13.4051,
-        recorded_at=NOW - timedelta(seconds=120),
+        recorded_at=_now() - timedelta(seconds=120),
     )
 
     included = await client.get(

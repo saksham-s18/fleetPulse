@@ -6,7 +6,7 @@ definitions the evaluator reads.
 """
 
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,7 @@ from app.schemas.geofence import (
     Vertex,
     polygon_points,
 )
+from app.services.audit import AuditAction, AuditService
 from app.services.geometry import (
     Point,
     circle_bounding_box,
@@ -69,6 +70,7 @@ class GeofenceService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._geofences = GeofenceRepository(session)
+        self._audit = AuditService(session)
 
     async def _require_vehicle(self, vehicle_id: UUID) -> None:
         if await self._session.get(Vehicle, vehicle_id) is None:
@@ -84,6 +86,7 @@ class GeofenceService:
         if data.vehicle_id is not None:
             await self._require_vehicle(data.vehicle_id)
         geofence = Geofence(
+            id=uuid4(),
             name=data.name,
             description=data.description,
             vehicle_id=data.vehicle_id,
@@ -99,6 +102,12 @@ class GeofenceService:
             vertices=data.vertices,
         )
         self._geofences.add(geofence)
+        self._audit.record(
+            AuditAction.GEOFENCE_CREATE,
+            resource_type="geofence",
+            resource_id=geofence.id,
+            details={"shape": geofence.shape.value, "name": geofence.name},
+        )
         await commit_session(self._session)
         await self._session.refresh(geofence)
         return GeofenceRead.from_geofence(geofence)
@@ -152,6 +161,12 @@ class GeofenceService:
             reset_states = True
         if reset_states:
             await self._geofences.reset_states(geofence.id)
+        self._audit.record(
+            AuditAction.GEOFENCE_UPDATE,
+            resource_type="geofence",
+            resource_id=geofence.id,
+            details={"fields": sorted(data.model_fields_set)},
+        )
         await commit_session(self._session)
         await self._session.refresh(geofence)
         return GeofenceRead.from_geofence(geofence)
@@ -162,6 +177,11 @@ class GeofenceService:
         if geofence.is_active:
             geofence.is_active = False
             geofence.deactivated_at = datetime.now(UTC)
+            self._audit.record(
+                AuditAction.GEOFENCE_DEACTIVATE,
+                resource_type="geofence",
+                resource_id=geofence.id,
+            )
             await commit_session(self._session)
             await self._session.refresh(geofence)
         else:
@@ -176,6 +196,11 @@ class GeofenceService:
             geofence.is_active = True
             geofence.deactivated_at = None
             await self._geofences.reset_states(geofence.id)
+            self._audit.record(
+                AuditAction.GEOFENCE_ACTIVATE,
+                resource_type="geofence",
+                resource_id=geofence.id,
+            )
             await commit_session(self._session)
             await self._session.refresh(geofence)
         else:
@@ -187,6 +212,12 @@ class GeofenceService:
         """Delete the geofence and its states; alerts keep their history."""
         geofence = await self._require(geofence_id, for_update=True)
         await self._geofences.delete(geofence)
+        self._audit.record(
+            AuditAction.GEOFENCE_DELETE,
+            resource_type="geofence",
+            resource_id=geofence.id,
+            details={"name": geofence.name},
+        )
         await commit_session(self._session)
 
     async def list_states(

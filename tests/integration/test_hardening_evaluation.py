@@ -54,8 +54,23 @@ async def test_shuffled_duplicated_events_across_many_workers_keep_state_and_ale
     random.Random(11).shuffle(deliveries)
     workers = [GeofenceEvaluator(db_session_factory, cache_ttl_seconds=0) for _ in range(5)]
 
+    # A concurrent batch may legitimately apply the newest observation first,
+    # skipping every older one as out of order. Establish a known INSIDE
+    # baseline with an event older than the burst so that the final (newest,
+    # OUTSIDE) state proves at least one transition must have occurred,
+    # whatever order the workers acquire the row lock in.
+    await workers[0].evaluate(make_event(vehicle_id, inside, seconds=-10))
+
+    # Bound the in-flight evaluations: 65 simultaneous connection attempts can
+    # exhaust Windows socket buffers (WSAENOBUFS) without adding any coverage.
+    in_flight = asyncio.Semaphore(8)
+
+    async def deliver(worker: GeofenceEvaluator, event: GpsEvent) -> object:
+        async with in_flight:
+            return await worker.evaluate(event)
+
     outcomes = await asyncio.gather(
-        *(workers[index % 5].evaluate(event) for index, event in enumerate(deliveries)),
+        *(deliver(workers[index % 5], event) for index, event in enumerate(deliveries)),
         return_exceptions=True,
     )
 

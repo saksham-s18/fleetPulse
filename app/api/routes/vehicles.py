@@ -3,9 +3,10 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import GpsHistoryServiceDep, VehicleServiceDep
+from app.api.security import require_permission
 from app.models.enums import VehicleStatus
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
@@ -16,6 +17,7 @@ from app.schemas.vehicle import (
     VehicleStatusUpdate,
     VehicleUpdate,
 )
+from app.security.permissions import Permission
 
 router = APIRouter(prefix="/vehicles", tags=["vehicles"])
 
@@ -30,6 +32,7 @@ _HISTORY_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     response_model=VehicleRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create a vehicle",
+    dependencies=[Depends(require_permission(Permission.VEHICLE_WRITE))],
 )
 async def create_vehicle(
     payload: VehicleCreate,
@@ -42,6 +45,7 @@ async def create_vehicle(
     "",
     response_model=Page[VehicleRead],
     summary="List vehicles",
+    dependencies=[Depends(require_permission(Permission.VEHICLE_READ))],
 )
 async def list_vehicles(
     service: VehicleServiceDep,
@@ -62,6 +66,7 @@ async def list_vehicles(
     "/{vehicle_id}",
     response_model=VehicleRead,
     summary="Get a vehicle",
+    dependencies=[Depends(require_permission(Permission.VEHICLE_READ))],
 )
 async def get_vehicle(
     vehicle_id: UUID,
@@ -75,6 +80,7 @@ async def get_vehicle(
     response_model=Page[GpsTelemetryRead],
     summary="Get a vehicle's GPS history",
     responses=_HISTORY_ERROR_RESPONSES,
+    dependencies=[Depends(require_permission(Permission.HISTORY_READ))],
 )
 async def get_vehicle_location_history(
     vehicle_id: UUID,
@@ -88,6 +94,7 @@ async def get_vehicle_location_history(
     "/{vehicle_id}",
     response_model=VehicleRead,
     summary="Update a vehicle",
+    dependencies=[Depends(require_permission(Permission.VEHICLE_WRITE))],
 )
 async def update_vehicle(
     vehicle_id: UUID,
@@ -101,6 +108,7 @@ async def update_vehicle(
     "/{vehicle_id}/status",
     response_model=VehicleRead,
     summary="Change a vehicle's status",
+    dependencies=[Depends(require_permission(Permission.VEHICLE_WRITE))],
 )
 async def update_vehicle_status(
     vehicle_id: UUID,

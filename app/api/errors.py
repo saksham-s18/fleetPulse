@@ -21,6 +21,7 @@ _HTTP_ERROR_CODES: dict[int, str] = {
     405: "method_not_allowed",
     409: "conflict",
     422: "validation_error",
+    429: "rate_limited",
     503: "service_unavailable",
 }
 
@@ -30,11 +31,12 @@ def _error_response(
     code: str,
     message: str,
     details: Any = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     body = ErrorResponse(
         error=ErrorDetail(code=code, message=message, details=details)
     ).model_dump()
-    return JSONResponse(status_code=status_code, content=body)
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -51,6 +53,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             exc.code,
             exc.message,
             exc.details,
+            exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)

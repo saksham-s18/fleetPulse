@@ -136,6 +136,24 @@ WORKER_UP = Gauge(
     ["worker"],
     registry=REGISTRY,
 )
+AUTHENTICATION_ATTEMPTS = Counter(
+    "fleetpulse_authentication_attempts_total",
+    "Login and refresh attempts, by result.",
+    ["operation", "result"],
+    registry=REGISTRY,
+)
+AUTHORIZATION_DECISIONS = Counter(
+    "fleetpulse_authorization_decisions_total",
+    "Permission checks, by permission and result.",
+    ["permission", "result"],
+    registry=REGISTRY,
+)
+AUTH_TOKEN_EVENTS = Counter(
+    "fleetpulse_auth_token_events_total",
+    "Access/refresh token lifecycle events.",
+    ["event"],
+    registry=REGISTRY,
+)
 
 
 def render_metrics() -> bytes:

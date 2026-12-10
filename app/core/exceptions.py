@@ -14,10 +14,44 @@ class FleetPulseError(Exception):
     status_code: int = 500
     code: str = "internal_error"
 
-    def __init__(self, message: str, *, details: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.details = details
+        self.headers = headers
+
+
+class AuthenticationError(FleetPulseError):
+    """Credentials are missing, invalid, expired or no longer usable."""
+
+    status_code = 401
+    code = "unauthorized"
+
+    def __init__(self, message: str = "Authentication required.") -> None:
+        super().__init__(message, headers={"WWW-Authenticate": "Bearer"})
+
+
+class AuthorizationError(FleetPulseError):
+    """The authenticated principal lacks the required permission."""
+
+    status_code = 403
+    code = "forbidden"
+
+
+class RateLimitedError(FleetPulseError):
+    """Too many failed authentication attempts; retry later."""
+
+    status_code = 429
+    code = "rate_limited"
+
+    def __init__(self, message: str, *, retry_after: int) -> None:
+        super().__init__(message, headers={"Retry-After": str(retry_after)})
 
 
 class BadRequestError(FleetPulseError):

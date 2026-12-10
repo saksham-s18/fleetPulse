@@ -96,9 +96,12 @@ fleetpulse/
 |   |-- api/
 |   |   |-- dependencies.py      # Session and service dependencies
 |   |   |-- errors.py            # Consistent error envelope and handlers
+|   |   |-- security.py          # Auth principal + permission dependencies
 |   |   `-- routes/
 |   |       |-- alerts.py        # List, inspect, acknowledge, resolve alerts
 |   |       |-- assignments.py   # Assignment endpoints and history
+|   |       |-- audit.py         # GET /audit-events (audit:read)
+|   |       |-- auth.py          # Register, login, refresh, logout, me
 |   |       |-- drivers.py       # Driver endpoints
 |   |       |-- geofences.py     # Geofence CRUD, (de)activation, vehicle states
 |   |       |-- health.py        # GET /health/live, GET /health/ready
@@ -107,6 +110,7 @@ fleetpulse/
 |   |       |-- replay_jobs.py   # Create, inspect, list, cancel replay jobs
 |   |       |-- root.py          # GET /
 |   |       |-- shipments.py     # Shipment endpoints and transitions
+|   |       |-- users.py         # Admin user provisioning and roles
 |   |       `-- vehicles.py      # Vehicle endpoints
 |   |-- core/
 |   |   |-- config.py            # Pydantic Settings (app + database)
@@ -129,6 +133,7 @@ fleetpulse/
 |   |   |-- alert.py             # alerts and alert_transitions
 |   |   |-- geofence.py          # geofences and geofence_vehicle_states
 |   |   |-- replay_job.py        # replay_jobs (durable job + lease + cursor)
+|   |   |-- user.py              # users, user_roles, refresh_tokens, audit_events
 |   |   |-- vehicle.py
 |   |   |-- driver.py
 |   |   |-- shipment.py
@@ -136,6 +141,7 @@ fleetpulse/
 |   |-- repositories/
 |   |   |-- alert.py             # Idempotent alert creation and lifecycle writes
 |   |   |-- assignment.py        # Assignment queries and active checks
+|   |   |-- audit.py             # Audit event persistence and paging
 |   |   |-- driver.py
 |   |   |-- errors.py            # Integrity-error translation
 |   |   |-- geofence.py          # Geofence persistence
@@ -144,9 +150,12 @@ fleetpulse/
 |   |   |-- projection.py        # Shadow/active namespace pointers and cleanup
 |   |   |-- replay_job.py        # Lease-based claim and fenced checkpoints
 |   |   |-- shipment.py
+|   |   |-- user.py              # User and refresh-token queries
 |   |   `-- vehicle.py
 |   |-- schemas/
 |   |   |-- assignment.py
+|   |   |-- audit.py             # Audit event response models
+|   |   |-- auth.py              # Login, refresh, logout and token models
 |   |   |-- common.py            # Location, request base and Page[T]
 |   |   |-- driver.py
 |   |   |-- errors.py
@@ -156,6 +165,7 @@ fleetpulse/
 |   |   |-- live_location.py     # Latest-location and GEO result models
 |   |   |-- shipment.py
 |   |   |-- system.py
+|   |   |-- user.py              # User provisioning and read models
 |   |   `-- vehicle.py
 |   |-- services/
 |   |   |-- alert.py             # Alert queries and acknowledge/resolve rules
@@ -185,7 +195,19 @@ fleetpulse/
 |   |   |-- shipment.py
 |   |   |-- shipment_transitions.py
 |   |   |-- transactions.py      # Commit/rollback and integrity translation
+|   |   |-- audit.py             # Sanitised audit recording
+|   |   |-- auth.py              # Login, refresh rotation, replay, logout
+|   |   |-- bootstrap.py         # Optional first-run administrator
+|   |   |-- users.py             # Admin provisioning and role changes
 |   |   `-- vehicle.py
+|   |-- security/
+|   |   |-- context.py           # Request-scoped actor for attribution
+|   |   |-- email.py             # Email normalisation and validation
+|   |   |-- passwords.py         # Argon2id hashing and dummy verification
+|   |   |-- permissions.py       # Roles, permissions and service grants
+|   |   |-- principal.py         # Authenticated caller identity
+|   |   |-- rate_limit.py        # In-process login failure limiter
+|   |   `-- tokens.py            # JWT access + opaque refresh tokens
 |   `-- workers/
 |       |-- __init__.py
 |       |-- alert_monitor.py     # python -m app.workers.alert_monitor
@@ -200,6 +222,7 @@ fleetpulse/
 |   `-- versions/                # Migration revisions (baseline included)
 |-- tests/
 |   |-- test_api_errors.py       # Error envelope and OpenAPI tests
+|   |-- test_auth_primitives.py  # Permissions, tokens, hashing, rate limits, config
 |   |-- test_database.py         # Unit tests (no PostgreSQL required)
 |   |-- test_gps_ingestion_api.py # GPS endpoint wiring (no PostgreSQL)
 |   |-- test_durable_gps_handler.py # PostgreSQL-then-Redis ordering and failures
@@ -225,6 +248,7 @@ fleetpulse/
 |   `-- integration/
 |       |-- test_api.py          # REST API tests against real PostgreSQL
 |       |-- test_assignment_concurrency.py
+|       |-- test_auth_rbac_audit.py # Login, RBAC, audit, service and metrics auth
 |       |-- test_database.py     # Real PostgreSQL integration tests
 |       |-- test_gps_history.py   # Repository + REST history against PostgreSQL
 |       |-- test_gps_ingestion.py # GPS ingestion rules against PostgreSQL
@@ -330,6 +354,22 @@ logs and representations.
 | `PROJECTION_CATCHUP_MARGIN_SECONDS` | `300`                                           | Rebuild catch-up overlap before the watermark |
 | `PROJECTION_CLEANUP_GRACE_SECONDS` | `30`                                             | Wait before the superseded namespace is deleted |
 | `PROMETHEUS_PORT`, `GRAFANA_PORT`, `GRAFANA_ADMIN_PASSWORD` | `9090`, `3000`, `fleetpulse-local` | Optional observability profile (Compose only) |
+| `AUTH_ENABLED` | `true` | Enforce authentication. Staging/production refuse to start when `false`; the legacy test suite sets it to `false` |
+| `AUTH_JWT_SECRET` | ephemeral per process | HS256 signing secret, minimum 32 characters. Required in staging/production; development generates a random secret at startup, so tokens do not survive a restart |
+| `AUTH_JWT_ALGORITHM` | `HS256` | Symmetric signing algorithm (must stay `HS256`/`HS384`/`HS512`) |
+| `AUTH_JWT_ISSUER` | `fleetpulse` | `iss` claim; tokens with another issuer are rejected |
+| `AUTH_JWT_AUDIENCE` | `fleetpulse-api` | `aud` claim; tokens for another audience are rejected |
+| `AUTH_ACCESS_TOKEN_TTL_SECONDS` | `900` | Access-token lifetime (60 s … 24 h) |
+| `AUTH_REFRESH_TOKEN_TTL_SECONDS` | `604800` | Refresh-token lifetime (5 min … 1 year); must exceed the access TTL |
+| `AUTH_PASSWORD_MIN_LENGTH` | `12` | Minimum password length for registration and provisioning |
+| `AUTH_LOGIN_RATE_LIMIT_ENABLED` | `true` | Enable the in-process login failure limiter |
+| `AUTH_LOGIN_RATE_LIMIT_ATTEMPTS` | `5` | Failed logins per `client_ip\|email` key before `429` |
+| `AUTH_LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding window for the login limiter |
+| `AUTH_ALLOW_PUBLIC_REGISTRATION` | `false` | When `true`, `POST /api/v1/auth/register` creates `viewer` accounts; kept off for admin-provisioned deployments |
+| `AUTH_BOOTSTRAP_ADMIN_EMAIL` | unset | Optional first-run administrator; only created when the `users` table is empty |
+| `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | unset | Password for the first-run administrator (must accompany the email) |
+| `INTERNAL_SERVICE_TOKEN` | unset | Enables machine authentication through `X-Service-Token`; minimum 32 characters |
+| `METRICS_AUTH_TOKEN` | unset | When set, `GET /metrics` requires `Authorization: Bearer <token>`; minimum 16 characters |
 
 OpenAPI documentation (`/docs`, `/redoc`, `/openapi.json`) is enabled only when
 `APP_ENV=development`.
@@ -342,6 +382,162 @@ Copy-Item .env.example .env
 
 The example contains local-development credentials only. Never commit `.env`
 or real secrets; it is already excluded by `.gitignore`.
+
+## Authentication, authorization and audit
+
+FleetPulse is a modular monolith, but every HTTP request still has an explicit
+caller identity. Authentication is enforced by two reusable FastAPI
+dependencies (`app/api/security.py`), not by per-route token parsing:
+
+- `get_current_principal` validates the bearer token, checks the user and its
+  `token_version` in PostgreSQL, and binds the actor for audit attribution.
+- `require_permission(...)` / `require_any_permission(...)` implement
+  default-deny authorization from an explicit permission set.
+
+When `AUTH_ENABLED=false` (unit tests and local development only) a synthetic
+principal with every permission is returned, which is why legacy tests keep
+working. Staging and production configuration validation refuses to start with
+authentication disabled. There is no "trusted network" bypass.
+
+### Roles and permission matrix
+
+Roles are bundles of permissions; a user may hold several roles and receives
+the union. Every route below also requires an authenticated caller before its
+permission is checked.
+
+| Permission | `viewer` | `alert_operator` | `fleet_admin` | `replay_operator` | service token |
+| ---------- | :------: | :--------------: | :-----------: | :---------------: | :-----------: |
+| `vehicle:read`, `driver:read`, `shipment:read`, `assignment:read` | ✓ | ✓ | ✓ | ✓ | `vehicle:read` only |
+| `location:read`, `history:read`, `geofence:read`, `alert:read` | ✓ | ✓ | ✓ | ✓ | – |
+| `alert:acknowledge`, `alert:resolve` | – | ✓ | – | – | – |
+| `vehicle:write`, `driver:write`, `shipment:write`, `assignment:write`, `geofence:write` | – | – | ✓ | – | – |
+| `user:read`, `user:manage`, `audit:read` | – | – | ✓ | – | – |
+| `replay:read`, `replay:write` | – | – | – | ✓ | – |
+| `gps:ingest` | – | – | ✓ | – | ✓ |
+
+Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
+
+| Route | Permission |
+| ----- | ---------- |
+| `POST /vehicles`, `PATCH /vehicles/{id}`, `PATCH /vehicles/{id}/status` | `vehicle:write` |
+| `GET /vehicles`, `GET /vehicles/{id}` | `vehicle:read` |
+| `GET /vehicles/{id}/locations/history`, `GET /shipments/{id}/locations/history` | `history:read` |
+| `POST /drivers`, `PATCH /drivers/{id}`, `PATCH /drivers/{id}/status` | `driver:write` |
+| `GET /drivers`, `GET /drivers/{id}` | `driver:read` |
+| `POST /shipments`, `PATCH /shipments/{id}`, `PATCH /shipments/{id}/status` | `shipment:write` |
+| `GET /shipments`, `GET /shipments/{id}` | `shipment:read` |
+| `POST /assignments`, `POST /assignments/{id}/end` | `assignment:write` |
+| `GET /assignments`, `GET /assignments/{id}`, `GET /{vehicles,drivers,shipments}/{id}/assignments` | `assignment:read` |
+| `POST /locations` | `gps:ingest` |
+| `GET /locations`, `GET /locations/{vehicle_id}`, `GET /locations/nearby` | `location:read` |
+| `POST /geofences`, `PATCH /geofences/{id}`, `POST /geofences/{id}/activate`, `POST /geofences/{id}/deactivate`, `DELETE /geofences/{id}` | `geofence:write` |
+| `GET /geofences`, `GET /geofences/{id}`, `GET /geofences/{id}/vehicles` | `geofence:read` |
+| `GET /alerts`, `GET /alerts/{id}` | `alert:read` |
+| `POST /alerts/{id}/acknowledge` | `alert:acknowledge` |
+| `POST /alerts/{id}/resolve` | `alert:resolve` |
+| `POST /replay-jobs`, `POST /replay-jobs/{id}/cancel` | `replay:write` |
+| `GET /replay-jobs`, `GET /replay-jobs/{id}` | `replay:read` |
+| `POST /users`, `PATCH /users/{id}` | `user:manage` |
+| `GET /users`, `GET /users/{id}` | `user:read` |
+| `GET /audit-events` | `audit:read` |
+| `GET /metrics` | optional `METRICS_AUTH_TOKEN` (see below) |
+
+Public routes are limited to `/`, `/health/live`, `/health/ready`,
+`/api/v1/auth/register` (only when explicitly enabled), `/api/v1/auth/login`,
+`/api/v1/auth/refresh`, and the OpenAPI/docs routes when `APP_ENV=development`.
+`/api/v1/auth/logout` and `/api/v1/auth/me` require a valid bearer token.
+`/metrics` stays compatible with an unauthenticated Prometheus scrape by
+default; setting `METRICS_AUTH_TOKEN` switches it to bearer authentication
+without affecting the workers' own `/metrics` listeners.
+
+### Token lifecycle
+
+Access tokens are short-lived HS256 JWTs containing `sub`, `iss`, `aud`, `exp`,
+`iat`, `jti`, `typ="access"` and `tv` (the user's `token_version`). Refresh
+tokens are opaque 256-bit values; only their SHA-256 digest is stored, so a
+database leak does not expose usable sessions.
+
+- `POST /auth/login` verifies the Argon2id hash. Unknown email, wrong password
+  and inactive users all return the same `401 Invalid email or password.`
+- `POST /auth/refresh` rotates the refresh token. Reusing an already rotated
+  token is treated as replay: every session of that user is revoked and
+  `token_version` is incremented, invalidating outstanding access tokens too.
+  Clients must serialize refresh calls: two concurrent uses of one token are
+  indistinguishable from replay and revoke every session.
+- `POST /auth/logout` revokes the current refresh token and bumps
+  `token_version`, so the presented access token stops working immediately.
+- Deactivating a user bumps `token_version` and revokes all their refresh
+  tokens; inactive users are rejected on every request, not just at login.
+- Changing a user's roles takes effect on the next request because roles are
+  re-read from PostgreSQL for every call. Existing sessions stay valid; the
+  new permissions apply immediately, including dropping removed ones.
+- Access tokens are checked against PostgreSQL on each request, which is the
+  price of immediate revocation in a single-service deployment.
+
+The login limiter is an in-process sliding window keyed by `client_ip|email`.
+It returns `429` with `Retry-After`; metrics never use the email or IP as a
+label. With multiple API processes the limit is per process, which is an
+accepted limitation until a shared limiter is introduced.
+
+### Provisioning and administration
+
+Public self-registration is disabled by default. A `fleet_admin` provisions
+accounts with `POST /api/v1/users` (one or more roles, initial password), lists
+them with `GET /api/v1/users`, and changes roles, active status or password with
+`PATCH /api/v1/users/{id}`. Passwords and hashes are never returned or logged.
+
+On an empty `users` table, startup optionally creates the configured bootstrap
+administrator (`AUTH_BOOTSTRAP_ADMIN_EMAIL` +
+`AUTH_BOOTSTRAP_ADMIN_PASSWORD`). Existing users are never overwritten. Without
+either bootstrap settings or an existing administrator there is no way to log
+in, so provision one deliberately.
+
+### Machine and worker access
+
+Background workers (Kafka GPS consumer, evaluation worker, replay executor, alert
+monitor) do not call the HTTP API and need no token. Clients that must call the
+API without a human session (for example the GPS simulator or an external
+ingestion gateway) use `X-Service-Token: $INTERNAL_SERVICE_TOKEN`. That token
+grants only `vehicle:read` and `gps:ingest`; it cannot read alerts, users or
+audit events. The simulator accepts either `--token <jwt>` or
+`--service-token <token>` (mutually exclusive) for discovery and ingestion.
+
+### Audit logging
+
+`audit_events` records actor, action, resource type/id, timestamp, correlation
+id, outcome and sanitized metadata. The following actions are covered: login
+success/failure, refresh success/failure/replay, logout, user creation, role or
+status changes, deactivation, vehicle/driver/shipment/assignment mutations,
+geofence create/update/activate/deactivate/delete, alert acknowledge/resolve,
+replay create/cancel, and authorization denials.
+
+Audit rows are written in the same transaction as the business mutation where
+possible. Sanitization removes credentials, tokens, hashes and sensitive
+nested keys; metadata is bounded. Alert acknowledgement and resolution now
+store `acknowledged_by_user_id` / `resolved_by_user_id` and transition
+`actor_user_id` alongside the historical free-text actor, using the
+authenticated `user:<uuid>` label when available. Existing rows are preserved;
+the migration adds nullable columns and never rewrites old data.
+
+### Security configuration rules
+
+Staging and production refuse to start when: authentication is disabled, the
+JWT secret is missing or the development placeholder, the access TTL is longer
+than the refresh TTL, the bootstrap email has no password, or the optional
+service/metrics tokens are too short. Secrets are held as `SecretStr` and are
+masked in logs.
+
+Known limitations: the access-token revocation check adds one database
+round-trip per authenticated request; the login limiter is per process rather
+than shared across replicas; there is no MFA or password reset-by-email flow;
+audit retention is not automated; and the ephemeral development JWT secret
+means tokens are invalid after a restart. First-run bootstrap is not coordinated
+across replicas: if several instances start against an empty `users` table at
+once, one may lose the unique-email race and fail startup, then succeed on
+restart once the administrator exists. Pre-provision the admin or start one
+instance first. See `tests/test_auth_primitives.py`
+and `tests/integration/test_auth_rbac_audit.py` for the executable security
+contract.
 
 ## Local PostgreSQL, Kafka and Redis with Docker Compose
 
@@ -550,7 +746,20 @@ python -m simulator --dry-run --vehicle-id 0b6f2c9a-1d2e-4f3a-8b7c-9d0e1f2a3b4c 
 | `--vehicle-id`    | none                                     | Repeatable explicit UUID; bypasses API discovery     |
 | `--timeout`       | `10`                                     | HTTP timeout for discovery and publishing            |
 | `--dry-run`       | off                                      | Log events instead of sending HTTP requests          |
+| `--token`         | none                                     | Bearer access token for a FleetPulse user            |
+| `--service-token` | none                                     | `X-Service-Token` for a machine client; mutually exclusive with `--token` |
 | `--log-level`     | `INFO`                                   | `DEBUG` through `CRITICAL`                           |
+
+When `AUTH_ENABLED=true`, discovery and ingestion require credentials. Log in
+through `POST /api/v1/auth/login` and pass the access token, or use the internal
+service token when no human session exists:
+
+```powershell
+python -m simulator --vehicles 5 --duration 120 --token $env:FLEETPULSE_TOKEN
+python -m simulator --vehicles 5 --duration 120 --service-token $env:INTERNAL_SERVICE_TOKEN
+```
+
+`--vehicle-id` bypasses discovery but still needs credentials for ingestion.
 
 How the simulation works:
 
@@ -1362,8 +1571,10 @@ curl -X POST http://127.0.0.1:8000/api/v1/alerts/<alert-id>/resolve
 | `POST /api/v1/alerts/{id}/acknowledge` | Optional body `{actor, note}`. Repeating it changes nothing; a resolved alert is `409`. |
 | `POST /api/v1/alerts/{id}/resolve` | Optional body. Repeating it changes nothing. |
 
-`actor` is a free-text label: FleetPulse has no user accounts yet, so it is
-**not authenticated** and must not be treated as proof of identity.
+`actor` is an optional free-text label kept for backwards compatibility.
+Authenticated calls record the verified `user:<uuid>` label and the
+`acknowledged_by_user_id` / `resolved_by_user_id` / `actor_user_id` columns;
+system transitions use `system`. Free-text values are never proof of identity.
 
 Idempotent creation and re-trigger rules:
 
@@ -1488,11 +1699,11 @@ machine only.
 
 ### Production hardening and deployment restrictions
 
-**There is no authentication or authorisation anywhere in FleetPulse.** Anyone who
-can reach the API can create geofences, acknowledge or resolve alerts, start replay
-and rebuild jobs and read every location. Until authentication exists, run it only
-on a private network behind an authenticating reverse proxy or VPN, and treat
-these restrictions as part of the deployment, not as suggestions:
+**Authentication and authorization are application-level, not transport-level.**
+Every API route enforces a bearer token plus an explicit permission (or the
+narrow `X-Service-Token`), and staging/production refuse to start with
+authentication disabled. TLS, a trusted reverse proxy or VPN, and network
+isolation are still part of the deployment:
 
 - **Do not expose the API, `/metrics`, the worker metrics ports, PostgreSQL,
   Redis or Kafka to the internet.** Redis and Kafka have no authentication or TLS
@@ -1502,8 +1713,9 @@ these restrictions as part of the deployment, not as suggestions:
   containers pick this up with `docker compose up -d`.
 - **Workers bind their metrics endpoint to `127.0.0.1`.** `WORKER_METRICS_HOST=0.0.0.0`
   is only for a Prometheus container on the same host or a private scrape network.
-- **`/metrics` of the API is unauthenticated** (`METRICS_ENABLED=false` removes it
-  and the request metrics). Block it at the proxy for external clients. Metric labels are
+- **`/metrics` of the API is unauthenticated by default.** Set `METRICS_AUTH_TOKEN`
+  to require `Authorization: Bearer <token>`, or `METRICS_ENABLED=false` to remove
+  it and the request metrics. Block it at the proxy for external clients. Metric labels are
   low-cardinality and never contain ids, URLs or configuration; the exposition is
   covered by a test that searches it for connection strings and secrets.
 - **Host header allow-list.** `ALLOWED_HOSTS` (comma separated, default `*`) enables
@@ -1560,9 +1772,12 @@ these restrictions as part of the deployment, not as suggestions:
 - **A fleet-wide monitor scans every active vehicle each cycle.** Cost is bounded by
   keyset batches and the `(vehicle_id, received_at DESC)` index but grows with fleet
   size; shard very large fleets with `--vehicle-id` lists (one monitor per shard).
-- **No authentication or authorisation.** Alert `actor` values and every API are
-  unauthenticated. See "Production hardening and deployment restrictions": run on a
-  private network only.
+- **Authentication is application-level, not transport-level.** Every API route
+  requires a bearer token (or the narrow service token) and is authorized by
+  permission, but the development Compose stack still serves plain HTTP. Put TLS
+  and a trusted reverse proxy in front of it, and keep `/metrics` on the
+  monitoring network. Alert actors retain historical free-text values alongside
+  the new verified user ids.
 - **Reader/writer switch.** Live writers resolve the active and shadow namespaces
   inside one Lua script, so activation is atomic for writers. Readers resolve the
   pointer and then read in a second round trip; a request that straddles activation
@@ -1911,9 +2126,9 @@ pytest -m kafka_postgres_redis
 
 ### Test inventory (operational intelligence phase)
 
-Last full run: 661 unit tests (default selection) plus, against the Compose
-services, 223 `integration`, 82 `postgres_redis`, 12 `redis`, 17 `kafka`,
-3 `kafka_redis` and 8 `kafka_postgres_redis` tests (1006 in total). Every marker
+Last full run: 686 unit tests (default selection) plus, against the Compose
+services, 245 `integration`, 82 `postgres_redis`, 12 `redis`, 17 `kafka`,
+3 `kafka_redis` and 8 `kafka_postgres_redis` tests (1053 in total). Every marker
 suite is run with its own command above. Integration tests for the evaluation
 worker, consumer-group isolation and correlation headers use unique topics and
 groups and delete them afterwards; geofence and alert tests clean up their rows.

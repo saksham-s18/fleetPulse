@@ -15,7 +15,11 @@ from app.infrastructure.database import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # ``disable_existing_loggers`` defaults to True, which silences every
+    # logger the application created before Alembic runs. Migrations can be
+    # invoked in-process (for example by the bootstrap integration test), so
+    # keep the application's loggers enabled.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

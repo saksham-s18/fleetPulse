@@ -27,6 +27,8 @@ from app.schemas.alert import (
     AlertTransitionRead,
 )
 from app.schemas.common import Page
+from app.security.context import current_actor_label, current_actor_user_id
+from app.services.audit import AuditAction, AuditService
 from app.services.pagination import build_page
 from app.services.transactions import commit_session
 
@@ -35,6 +37,7 @@ class AlertService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._alerts = AlertRepository(session)
+        self._audit = AuditService(session)
 
     async def _require(self, alert_id: UUID, *, for_update: bool = False) -> Alert:
         alert = await self._alerts.get(alert_id, for_update=for_update)
@@ -91,12 +94,20 @@ class AlertService:
             await self._session.rollback()
             raise ConflictError("A resolved alert cannot be acknowledged.")
         if alert.status is AlertStatus.OPEN:
+            actor_label = current_actor_label() or action.actor
             self._alerts.apply_transition(
                 alert,
                 AlertStatus.ACKNOWLEDGED,
-                actor=action.actor,
+                actor=actor_label,
+                actor_user_id=current_actor_user_id(),
                 note=action.note,
                 now=datetime.now(UTC),
+            )
+            self._audit.record(
+                AuditAction.ALERT_ACKNOWLEDGE,
+                resource_type="alert",
+                resource_id=alert.id,
+                details={"note": action.note},
             )
             await commit_session(self._session)
         else:
@@ -106,12 +117,20 @@ class AlertService:
     async def resolve(self, alert_id: UUID, action: AlertAction) -> AlertDetail:
         alert = await self._require(alert_id, for_update=True)
         if alert.status is not AlertStatus.RESOLVED:
+            actor_label = current_actor_label() or action.actor
             self._alerts.apply_transition(
                 alert,
                 AlertStatus.RESOLVED,
-                actor=action.actor,
+                actor=actor_label,
+                actor_user_id=current_actor_user_id(),
                 note=action.note,
                 now=datetime.now(UTC),
+            )
+            self._audit.record(
+                AuditAction.ALERT_RESOLVE,
+                resource_type="alert",
+                resource_id=alert.id,
+                details={"note": action.note},
             )
             await commit_session(self._session)
         else:

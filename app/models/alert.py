@@ -112,9 +112,16 @@ class Alert(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Legacy free-text label, kept for historical rows and API compatibility.
     acknowledged_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    acknowledged_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    resolved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     resolution_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
@@ -134,7 +141,11 @@ class AlertTransition(Base):
     to_status: Mapped[AlertStatus] = mapped_column(
         enum_column(AlertStatus, "alert_transition_to", length=16), nullable=False
     )
+    #: Safe display label. New authenticated transitions also set actor_user_id.
     actor: Mapped[str] = mapped_column(String(100), nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

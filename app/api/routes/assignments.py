@@ -3,13 +3,18 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import AssignmentServiceDep
+from app.api.security import require_permission
 from app.schemas.assignment import AssignmentCreate, AssignmentRead
 from app.schemas.common import Page
+from app.security.permissions import Permission
 
 router = APIRouter(tags=["assignments"])
+
+_READ = [Depends(require_permission(Permission.ASSIGNMENT_READ))]
+_WRITE = [Depends(require_permission(Permission.ASSIGNMENT_WRITE))]
 
 
 @router.post(
@@ -17,6 +22,7 @@ router = APIRouter(tags=["assignments"])
     response_model=AssignmentRead,
     status_code=status.HTTP_201_CREATED,
     summary="Assign a vehicle and driver to a shipment",
+    dependencies=_WRITE,
 )
 async def create_assignment(
     payload: AssignmentCreate,
@@ -29,6 +35,7 @@ async def create_assignment(
     "/assignments",
     response_model=Page[AssignmentRead],
     summary="List assignments",
+    dependencies=_READ,
 )
 async def list_assignments(
     service: AssignmentServiceDep,
@@ -53,6 +60,7 @@ async def list_assignments(
     "/assignments/{assignment_id}",
     response_model=AssignmentRead,
     summary="Get an assignment",
+    dependencies=_READ,
 )
 async def get_assignment(
     assignment_id: UUID,
@@ -65,6 +73,7 @@ async def get_assignment(
     "/assignments/{assignment_id}/end",
     response_model=AssignmentRead,
     summary="End an assignment",
+    dependencies=_WRITE,
 )
 async def end_assignment(
     assignment_id: UUID,
@@ -77,6 +86,7 @@ async def end_assignment(
     "/vehicles/{vehicle_id}/assignments",
     response_model=Page[AssignmentRead],
     summary="List a vehicle's assignment history",
+    dependencies=_READ,
 )
 async def list_vehicle_assignments(
     vehicle_id: UUID,
@@ -97,6 +107,7 @@ async def list_vehicle_assignments(
     "/drivers/{driver_id}/assignments",
     response_model=Page[AssignmentRead],
     summary="List a driver's assignment history",
+    dependencies=_READ,
 )
 async def list_driver_assignments(
     driver_id: UUID,
@@ -117,6 +128,7 @@ async def list_driver_assignments(
     "/shipments/{shipment_id}/assignments",
     response_model=Page[AssignmentRead],
     summary="List a shipment's assignment history",
+    dependencies=_READ,
 )
 async def list_shipment_assignments(
     shipment_id: UUID,

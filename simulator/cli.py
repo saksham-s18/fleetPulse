@@ -91,6 +91,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="log generated events instead of sending HTTP requests",
     )
     parser.add_argument(
+        "--token",
+        default=None,
+        metavar="JWT",
+        help=(
+            "access token for an authenticated FleetPulse user; required for "
+            "vehicle discovery and GPS ingestion when authentication is enabled"
+        ),
+    )
+    parser.add_argument(
+        "--service-token",
+        default=None,
+        metavar="TOKEN",
+        help=(
+            "internal service token (X-Service-Token) for machine clients that "
+            "cannot hold a user session; mutually exclusive with --token"
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=LOG_LEVELS,
@@ -143,6 +161,8 @@ async def _run(args: argparse.Namespace) -> int:
         raise ValueError("--duration must not be negative")
     if args.timeout_seconds <= 0:
         raise ValueError("--timeout must be positive")
+    if args.token is not None and args.service_token is not None:
+        raise ValueError("--token and --service-token are mutually exclusive")
 
     if args.vehicle_ids:
         vehicle_ids = list(dict.fromkeys(args.vehicle_ids))
@@ -151,6 +171,8 @@ async def _run(args: argparse.Namespace) -> int:
         vehicle_ids = await fetch_active_vehicle_ids(
             args.api_url,
             timeout_seconds=args.timeout_seconds,
+            access_token=args.token,
+            service_token=args.service_token,
         )
         logger.info(
             "Discovered %d active vehicle(s) through %s",
@@ -181,6 +203,8 @@ async def _run(args: argparse.Namespace) -> int:
         publisher = HttpEventPublisher(
             args.ingestion_url,
             timeout_seconds=args.timeout_seconds,
+            access_token=args.token,
+            service_token=args.service_token,
         )
         logger.info("Publishing GPS events to %s", args.ingestion_url)
 
