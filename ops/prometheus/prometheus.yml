@@ -37,3 +37,13 @@ scrape_configs:
     static_configs:
       - targets: ["host.docker.internal:9104"]
         labels: { service: replay-worker }
+
+  - job_name: fleetpulse-dlq-replay-worker
+    static_configs:
+      - targets: ["host.docker.internal:9105"]
+        labels: { service: dlq-replay-worker }
+
+  - job_name: fleetpulse-retention-worker
+    static_configs:
+      - targets: ["host.docker.internal:9106"]
+        labels: { service: retention-worker }

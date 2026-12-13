@@ -1,0 +1,79 @@
+{{- /*
+KEDA ScaledObjects for the two Kafka consumer groups ONLY.
+
+  gps-worker        -> group kafka.gpsConsumerGroupId
+  evaluation-worker -> group kafka.evaluationConsumerGroupId
+
+Each group independently receives every event of the topic; inside a group
+the topic's partitions are divided among replicas, so a group can never have
+more active consumers than partitions. maxReplicaCount > kafka.gpsPartitions
+would only add idle pods (and rebalances), so it is rejected at render time.
+
+alert-monitor, replay-worker, dlq-replay-worker and retention-worker are never
+scaled by KEDA: they are singletons or lease-based job runners whose work is
+not measured by consumer lag (see deploy/README.md).
+*/ -}}
+{{- if .Values.keda.enabled }}
+{{- $k := .Values.keda }}
+{{- $partitions := int .Values.kafka.gpsPartitions }}
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
+{{- $c := dict }}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
+{{- if include "fleetpulse.kedaManaged" (dict "root" $ "def" $def "c" $c) }}
+{{- $min := int $c.keda.minReplicaCount }}
+{{- $max := int $c.keda.maxReplicaCount }}
+{{- if lt $min 1 }}
+{{- fail (printf "%s.keda.minReplicaCount must be >= 1 (scale-to-zero would stop consuming and hide lag from the consumer group)" $def.key) }}
+{{- end }}
+{{- if gt $max $partitions }}
+{{- fail (printf "%s.keda.maxReplicaCount (%d) exceeds kafka.gpsPartitions (%d): consumers beyond the partition count would sit idle" $def.key $max $partitions) }}
+{{- end }}
+{{- if gt $min $max }}
+{{- fail (printf "%s.keda.minReplicaCount (%d) must not exceed maxReplicaCount (%d)" $def.key $min $max) }}
+{{- end }}
+{{- $group := ternary $.Values.kafka.gpsConsumerGroupId $.Values.kafka.evaluationConsumerGroupId (eq $def.consumer "gps") }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" $def.name) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" $def.name) }}
+  pollingInterval: {{ $k.pollingInterval }}
+  cooldownPeriod: {{ $k.cooldownPeriod }}
+  minReplicaCount: {{ $min }}
+  maxReplicaCount: {{ $max }}
+  advanced:
+    restoreToOriginalReplicaCount: false
+    horizontalPodAutoscalerConfig:
+      behavior:
+        {{- toYaml $k.behavior | nindent 8 }}
+  triggers:
+    - type: kafka
+      {{- if $k.useCachedMetrics }}
+      useCachedMetrics: true
+      {{- end }}
+      metadata:
+        bootstrapServers: {{ $k.bootstrapServers | default $.Values.kafka.bootstrapServers | quote }}
+        consumerGroup: {{ $group | quote }}
+        topic: {{ $.Values.kafka.gpsTopic | quote }}
+        lagThreshold: {{ $c.keda.lagThreshold | toString | quote }}
+        activationLagThreshold: {{ $c.keda.activationLagThreshold | toString | quote }}
+        offsetResetPolicy: {{ $k.offsetResetPolicy | quote }}
+        allowIdleConsumers: "false"
+        scaleToZeroOnInvalidOffset: "false"
+        excludePersistentLag: "false"
+        limitToPartitionsWithLag: {{ $k.limitToPartitionsWithLag | toString | quote }}
+      {{- with $k.authenticationRef }}
+      authenticationRef:
+        name: {{ . }}
+      {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

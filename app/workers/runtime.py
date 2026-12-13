@@ -23,6 +23,7 @@ from typing import Any
 from app.core.config import Settings
 from app.observability.metrics import WORKER_UP
 from app.observability.server import WorkerObservabilityServer
+from app.observability.tracing import configure_tracing, shutdown_tracing
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,10 @@ class WorkerObservability:
     :meth:`set_ready`. With ``ready_ttl_seconds`` readiness is also *fresh-ness*
     based: a worker whose loop wedged (no ``set_ready(True)`` for that long) stops
     reporting ready even though its process and event loop are alive.
+
+    It also owns the worker's tracing lifecycle: with ``TRACING_ENABLED`` an
+    OTLP exporter is installed for service ``fleetpulse-<role>`` and flushed on
+    :meth:`close`, so every worker is traced the same way.
     """
 
     def __init__(
@@ -121,6 +126,7 @@ class WorkerObservability:
             self._server = WorkerObservabilityServer(
                 host=settings.worker_metrics_host, port=self._port, readiness=self.is_ready
             )
+        self._tracer_provider = configure_tracing(settings, service_name=f"fleetpulse-{role}")
 
     @property
     def server(self) -> WorkerObservabilityServer | None:
@@ -146,6 +152,8 @@ class WorkerObservability:
         if self._server is not None:
             with contextlib.suppress(OSError):
                 await self._server.close()
+        shutdown_tracing(self._tracer_provider)
+        self._tracer_provider = None
 
 
 async def sleep_or_stop(stop_event: asyncio.Event, seconds: float) -> None:

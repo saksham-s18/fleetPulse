@@ -14,6 +14,13 @@ from contextvars import ContextVar
 
 CORRELATION_HEADER = "X-Correlation-ID"
 KAFKA_CORRELATION_HEADER = "x-correlation-id"
+#: Set on a record re-published by the DLQ replay worker: the registry id of
+#: the quarantined message being replayed, and the replay attempt's id. A
+#: consumer that quarantines the replayed record again stores both, so the new
+#: DLQ row links back to the original one (lineage) and the replay worker can
+#: tell that its replay failed downstream.
+KAFKA_DLQ_MESSAGE_ID_HEADER = "x-fleetpulse-dlq-message-id"
+KAFKA_DLQ_REPLAY_ID_HEADER = "x-fleetpulse-dlq-replay-id"
 
 _MAX_LENGTH = 64
 _SAFE = re.compile(r"^[A-Za-z0-9._:\-]+$")

@@ -31,6 +31,59 @@ groups:
           summary: "Consumer {{ $labels.consumer }} could not process or quarantine a message"
           description: "The consumer stops on this error; its offset has not advanced."
 
+      - alert: FleetPulseDlqRegistryBacklog
+        expr: sum by (consumer) (fleetpulse_dlq_registry_messages{status="registered"}) > 100
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.consumer }} has a growing dead-letter backlog"
+          description: "More than 100 registered dead-letter messages are waiting for inspection or replay."
+
+      - alert: FleetPulseDlqRegistryDegraded
+        expr: sum by (consumer, stage) (increase(fleetpulse_dlq_registry_degraded_total[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "DLQ registry writes are failing for {{ $labels.consumer }} ({{ $labels.stage }})"
+          description: "Quarantine envelopes are still published, but registry metadata is missing or incomplete. Restore PostgreSQL and reconcile the DLQ topic."
+
+      - alert: FleetPulseDlqReplayFailures
+        expr: sum by (status) (increase(fleetpulse_dlq_replays_total{status="failed"}[15m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Controlled DLQ replays are failing permanently"
+          description: "At least one replay failed in the last 15 minutes. Check GET /api/v1/dlq/replays?status=failed."
+
+      - alert: FleetPulseDlqReplayStalled
+        expr: sum by (consumer) (fleetpulse_dlq_registry_messages{status="replay_requested"}) > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Replay requests for {{ $labels.consumer }} are not being processed"
+          description: "Requested replays have been queued for 30 minutes. Verify the dlq_replay_worker is running and can reach Kafka."
+
+      - alert: FleetPulseDlqOldestMessageStale
+        expr: max by (consumer) (fleetpulse_dlq_oldest_message_age_seconds) > 86400
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "Oldest dead letter for {{ $labels.consumer }} is older than 24h"
+          description: "Unresolved dead-letter messages have waited more than a day. Review the registry backlog or adjust the documented retention policy."
+
+      - alert: FleetPulseDlqReplayLeaseExpired
+        expr: sum by (phase) (increase(fleetpulse_dlq_replay_lease_expirations_total[15m])) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "DLQ replay workers are losing leases ({{ $labels.phase }})"
+          description: "A replay lease expired and another worker took the replay over. Check worker logs for crashes, long pauses or database timeouts."
+
+      - alert: FleetPulseDlqReplayPublicationFailures
+        expr: sum by (reason) (increase(fleetpulse_dlq_replay_publication_failures_total{reason!="transient"}[15m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Controlled DLQ replays failed ({{ $labels.reason }})"
+          description: "A replay could not be published or validated. Inspect GET /api/v1/dlq/replays?status=failed."
+
       - alert: FleetPulseApiServerErrors
         expr: sum(rate(fleetpulse_http_requests_total{status=~"5.."}[5m])) / sum(rate(fleetpulse_http_requests_total[5m])) > 0.05
         for: 5m
@@ -43,3 +96,31 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "The inactivity monitor keeps failing"
+
+  - name: fleetpulse-data-lifecycle
+    rules:
+      - alert: FleetPulseRetentionRunFailed
+        expr: sum by (mode) (increase(fleetpulse_retention_runs_total{status="failed"}[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A {{ $labels.mode }} retention run failed"
+          description: "Inspect GET /api/v1/retention/runs?status=failed; per-policy error codes are stored with the run. Nothing outside a committed batch was deleted."
+
+      - alert: FleetPulseRetentionPolicyFailures
+        expr: sum by (policy, reason) (increase(fleetpulse_retention_failures_total[1h])) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: "Retention batches for {{ $labels.policy }} keep failing ({{ $labels.reason }})"
+          description: "Lock or statement timeouts usually mean retention competes with heavy ingestion; the batch was rolled back and retried."
+
+      - alert: FleetPulseRetentionStalled
+        # Only for policies that are enabled (period > 0 and RETENTION_ENABLED=true).
+        expr: |
+          (fleetpulse_retention_enabled == 1)
+          and on (policy)
+          (time() - fleetpulse_retention_last_success_timestamp_seconds > 3 * 86400)
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "Retention policy {{ $labels.policy }} has not completed for 3 days"
+          description: "Check that the retention worker runs and that no replay job keeps deferring telemetry retention (status 'deferred')."

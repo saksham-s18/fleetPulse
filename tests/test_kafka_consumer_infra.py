@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 from aiokafka import OffsetAndMetadata, TopicPartition
-from aiokafka.errors import CommitFailedError, KafkaError
+from aiokafka.errors import CommitFailedError, IllegalStateError, KafkaError
 
 from app.infrastructure.kafka_consumer import (
     KafkaDeadLetterPublisher,
@@ -482,6 +482,39 @@ async def test_rebalance_commit_rejection_is_not_fatal() -> None:
     await consumer.run(stop_event)
 
     assert fake.commit_calls == []
+
+
+@pytest.mark.asyncio
+async def test_commit_on_a_revoked_partition_is_not_fatal() -> None:
+    """A rebalance revoked the partition mid-record: redelivery, not a crash."""
+    consumer = make_consumer()
+    await consumer.start()
+    stop_event = asyncio.Event()
+    fake = FakeConsumer.instances[0]
+    fake.batches.append({TopicPartition("gps.events", 1): [make_record()]})
+    fake.on_getmany = stop_event.set
+    fake.assignment_result = [TopicPartition("gps.events", 0)]
+    fake.commit_error = IllegalStateError("partition not assigned")
+
+    await consumer.run(stop_event)
+
+    assert fake.commit_calls == []
+
+
+@pytest.mark.asyncio
+async def test_illegal_state_on_an_assigned_partition_stops_the_worker() -> None:
+    consumer = make_consumer()
+    await consumer.start()
+    stop_event = asyncio.Event()
+    fake = FakeConsumer.instances[0]
+    partition = TopicPartition("gps.events", 1)
+    fake.batches.append({partition: [make_record()]})
+    fake.on_getmany = stop_event.set
+    fake.assignment_result = [partition]
+    fake.commit_error = IllegalStateError("unexpected")
+
+    with pytest.raises(GpsConsumerError, match="commit failed"):
+        await consumer.run(stop_event)
 
 
 @pytest.mark.asyncio

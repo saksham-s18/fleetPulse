@@ -14,6 +14,10 @@ _CONSTRAINT_MESSAGES: dict[str, str] = {
     "uq_vehicle_assignments_active_driver": "The driver already has an active assignment.",
     "uq_vehicle_assignments_active_shipment": "The shipment already has an active assignment.",
     "uq_replay_jobs_active_scope": "An identical replay job is already queued or running.",
+    "uq_dlq_messages_origin": "This dead-letter record is already registered.",
+    "uq_dlq_replays_active_message": "An active replay already exists for this message.",
+    "uq_dlq_replays_idempotency": "This idempotency key was already used for this message.",
+    "uq_retention_runs_active": "A retention run is already queued or running.",
 }
 
 

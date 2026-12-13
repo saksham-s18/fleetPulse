@@ -124,6 +124,8 @@ def test_every_scrape_target_is_distinct_and_matches_the_documented_ports() -> N
         "fleetpulse-evaluation-worker": "host.docker.internal:9102",
         "fleetpulse-alert-monitor": "host.docker.internal:9103",
         "fleetpulse-replay-worker": "host.docker.internal:9104",
+        "fleetpulse-dlq-replay-worker": "host.docker.internal:9105",
+        "fleetpulse-retention-worker": "host.docker.internal:9106",
     }
     assert len(set(targets.values())) == len(targets)
 

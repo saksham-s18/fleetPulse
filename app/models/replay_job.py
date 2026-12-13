@@ -121,6 +121,10 @@ class ReplayJob(Base):
     )
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    #: W3C ``traceparent`` of the API request that created the job, so the
+    #: worker's execution spans join the request's trace.
+    trace_parent: Mapped[str | None] = mapped_column(String(55), nullable=True)
+
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
 

@@ -1,0 +1,78 @@
+{{- /*
+`alembic upgrade head` before every install and upgrade. Helm waits for the
+Job (bounded by `helm --timeout`); a failed migration aborts the release before
+any Deployment is changed, so new code never runs against an old schema.
+
+The release ConfigMap and ServiceAccount do not exist yet during pre-install,
+so settings are passed inline and the namespace's default ServiceAccount is
+used (no token mounted). The Secret must exist beforehand (existingSecret).
+*/ -}}
+{{- if .Values.migrations.enabled }}
+{{- $m := .Values.migrations }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" . "name" "migrations") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" . "name" "migrations") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: {{ $m.hookWeight | quote }}
+    helm.sh/hook-delete-policy: {{ $m.deletePolicy }}
+spec:
+  backoffLimit: {{ $m.backoffLimit }}
+  activeDeadlineSeconds: {{ $m.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "fleetpulse.componentLabels" (dict "root" . "name" "migrations") | nindent 8 }}
+      {{- with $m.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      restartPolicy: Never
+      {{- if $m.serviceAccountName }}
+      serviceAccountName: {{ $m.serviceAccountName }}
+      {{- end }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrations
+          image: {{ include "fleetpulse.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            {{- toYaml $m.command | nindent 12 }}
+          {{- include "fleetpulse.envFrom" (dict "root" . "configMap" false) | nindent 10 }}
+          env:
+            {{- range $k, $v := (include "fleetpulse.configData" . | fromYaml) }}
+            - name: {{ $k }}
+              value: {{ $v | toString | quote }}
+            {{- end }}
+            {{- include "fleetpulse.secretEnv" (dict "root" .) | trim | nindent 12 }}
+            - name: FLEETPULSE_COMPONENT
+              value: migrations
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "fleetpulse.tmpVolumeMount" . | nindent 12 }}
+      volumes:
+        {{- include "fleetpulse.tmpVolume" . | nindent 8 }}
+      {{- with $m.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

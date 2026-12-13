@@ -1,0 +1,56 @@
+{{- /*
+One Deployment per enabled component (API + workers), all built from the
+shared pod template in _helpers.tpl.
+*/ -}}
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
+{{- $c := dict }}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
+{{- if $c.enabled }}
+{{- $kedaManaged := include "fleetpulse.kedaManaged" (dict "root" $ "def" $def "c" $c) }}
+{{- if and $def.singleton (gt (int $c.replicaCount) 1) }}
+{{- fail (printf "%s.replicaCount must be 0 or 1: %s is a singleton" $def.key $def.name) }}
+{{- end }}
+{{- if eq $def.name "alert-monitor" }}
+{{- $fleet := dig "scope" "fleet" false $c }}
+{{- $ids := dig "scope" "vehicleIds" "" $c }}
+{{- if and (not $fleet) (not $ids) }}
+{{- fail "alertMonitor.enabled requires a scope: set alertMonitor.scope.fleet=true or alertMonitor.scope.vehicleIds (the monitor refuses to start without one)" }}
+{{- end }}
+{{- if and $fleet $ids }}
+{{- fail "alertMonitor.scope.fleet and alertMonitor.scope.vehicleIds are mutually exclusive" }}
+{{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" $def.name) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
+  {{- if $kedaManaged }}
+  annotations:
+    fleetpulse.io/replicas-managed-by: keda
+  {{- end }}
+spec:
+  {{- if not $kedaManaged }}
+  replicas: {{ $c.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  {{- if $def.singleton }}
+  # Singleton: the old pod is fully terminated before the new one starts.
+  strategy:
+    type: Recreate
+  {{- else }}
+  {{- with $c.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" $ "name" $def.name) | nindent 6 }}
+  template:
+    {{- include "fleetpulse.podTemplate" (dict "root" $ "def" $def "c" $c) | nindent 4 }}
+{{- end }}
+{{- end }}

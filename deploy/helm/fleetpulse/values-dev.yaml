@@ -1,0 +1,48 @@
+# Shared development cluster. Small footprint, single replicas, readable logs.
+# The Secret is still referenced (secret.existingSecret); create it with
+# random values out of band. secret.create stays false here on purpose.
+
+image:
+  pullPolicy: IfNotPresent
+
+config:
+  APP_ENV: development
+  LOG_LEVEL: DEBUG
+  LOG_FORMAT: text
+  ALLOWED_HOSTS: "*"
+
+api:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+workerDefaults:
+  resources:
+    requests:
+      cpu: 25m
+      memory: 160Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+
+# A development database contains only test vehicles: watch the whole fleet.
+alertMonitor:
+  enabled: true
+  scope:
+    fleet: true
+    vehicleIds: ""
+
+networkPolicy:
+  ingress:
+    api:
+      from:
+        # Any pod in the release namespace (debug clients, port-forward is unaffected).
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx

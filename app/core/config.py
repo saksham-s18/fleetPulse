@@ -17,6 +17,17 @@ JwtAlgorithm = Literal["HS256", "HS384", "HS512"]
 #: not survive a restart and are not shared between processes. Staging and
 #: production must configure AUTH_JWT_SECRET explicitly (validated below).
 _EPHEMERAL_JWT_SECRET = SecretStr(secrets.token_urlsafe(48))
+#: Lower bounds for non-zero retention periods (days). They stop a typo such as
+#: ``RETENTION_GPS_TELEMETRY_DAYS=1`` from deleting recent history. Telemetry is
+#: kept at least a week so Kafka redelivery (default broker retention 7 days)
+#: cannot routinely re-insert rows that retention already removed.
+RETENTION_MINIMUM_DAYS: dict[str, int] = {
+    "retention_gps_telemetry_days": 7,
+    "retention_alerts_days": 7,
+    "retention_audit_events_days": 30,
+    "retention_dlq_messages_days": 1,
+    "retention_job_history_days": 1,
+}
 _INSECURE_SECRET_MARKERS = (
     "change-me",
     "changeme",
@@ -105,7 +116,11 @@ class Settings(BaseSettings):
     # reprs or logs. The API and the standalone GPS worker each own one client
     # lifecycle; the worker requires Redis and fails startup without it.
     redis_enabled: bool = True
-    redis_url: SecretStr = SecretStr("redis://localhost:6379/0")
+    # Compose publishes the Redis container's 6379 on host port 6380 so it does
+    # not collide with a Redis already running on the developer machine. The
+    # default therefore points at the *host* mapping; a deployment that maps a
+    # different port only has to set REDIS_URL.
+    redis_url: SecretStr = SecretStr("redis://localhost:6380/0")
     redis_connect_timeout_seconds: float = Field(default=2.0, gt=0)
     redis_socket_timeout_seconds: float = Field(default=2.0, gt=0)
     redis_max_connections: int = Field(default=20, ge=1, le=1000)
@@ -134,6 +149,53 @@ class Settings(BaseSettings):
     # deleted.
     projection_catchup_margin_seconds: int = Field(default=300, ge=0)
     projection_cleanup_grace_seconds: float = Field(default=30.0, ge=0)
+
+    # Durable dead-letter registry (``python -m app.workers.dlq_replay_worker``).
+    # The registry keeps metadata and a bounded payload copy; larger payloads
+    # stay only in Kafka and are read back by their DLQ coordinates. Payload
+    # bytes are purged after the retention period while metadata is kept.
+    dlq_registry_enabled: bool = True
+    dlq_payload_max_bytes: int = Field(default=262_144, ge=1_024, le=16_777_216)
+    dlq_payload_retention_days: int = Field(default=30, ge=1, le=3650)
+    dlq_replay_lease_seconds: int = Field(default=60, ge=5, le=3600)
+    dlq_replay_poll_interval_seconds: float = Field(default=2.0, gt=0)
+    dlq_replay_max_attempts: int = Field(default=5, ge=1, le=50)
+    dlq_replay_backoff_seconds: float = Field(default=2.0, ge=0)
+    dlq_replay_backoff_max_seconds: float = Field(default=60.0, ge=0)
+    dlq_replay_confirmation_interval_seconds: float = Field(default=5.0, gt=0)
+    dlq_replay_confirmation_timeout_seconds: int = Field(default=300, ge=1)
+
+    # ------------------------------------------------------------------
+    # Distributed tracing (OpenTelemetry, OTLP/HTTP). Off by default; when
+    # enabled, every process exports spans to the collector endpoint.
+    # OTEL_SERVICE_NAME overrides the per-process default service name.
+    # ------------------------------------------------------------------
+    tracing_enabled: bool = False
+    otel_service_name: str | None = Field(default=None, min_length=1, max_length=100)
+    otel_exporter_otlp_endpoint: str = Field(default="http://localhost:4318", min_length=1)
+    otel_traces_sampler_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    otel_exporter_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+
+    # ------------------------------------------------------------------
+    # Data lifecycle / retention (``python -m app.workers.retention_worker``).
+    # Disabled by default: deleting history is an explicit operator decision.
+    # Every period is in days; 0 keeps that data forever (policy disabled).
+    # Dry runs and previews work regardless of RETENTION_ENABLED.
+    # ------------------------------------------------------------------
+    retention_enabled: bool = False
+    retention_interval_seconds: int = Field(default=86_400, ge=300, le=2_592_000)
+    retention_batch_size: int = Field(default=1_000, ge=1, le=10_000)
+    retention_batch_pause_seconds: float = Field(default=0.05, ge=0, le=60)
+    retention_max_batches_per_policy: int = Field(default=10_000, ge=1, le=1_000_000)
+    retention_lease_seconds: int = Field(default=120, ge=10, le=3_600)
+    retention_poll_interval_seconds: float = Field(default=5.0, gt=0)
+    retention_gps_telemetry_days: int = Field(default=90, ge=0, le=36_500)
+    retention_gps_telemetry_keep_latest_per_vehicle: bool = True
+    retention_gps_telemetry_action: Literal["delete", "archive"] = "delete"
+    retention_alerts_days: int = Field(default=180, ge=0, le=36_500)
+    retention_audit_events_days: int = Field(default=365, ge=0, le=36_500)
+    retention_dlq_messages_days: int = Field(default=90, ge=0, le=36_500)
+    retention_job_history_days: int = Field(default=30, ge=0, le=36_500)
 
     # Operational alerts. A vehicle is inactive when its newest telemetry is at
     # least this old. Route deviation compares a position with the straight
@@ -246,6 +308,46 @@ class Settings(BaseSettings):
             raise ValueError(
                 "REPLAY_JOB_POLL_INTERVAL_SECONDS must be shorter than REPLAY_JOB_LEASE_SECONDS"
             )
+        if self.dlq_replay_poll_interval_seconds >= self.dlq_replay_lease_seconds:
+            raise ValueError(
+                "DLQ_REPLAY_POLL_INTERVAL_SECONDS must be shorter than DLQ_REPLAY_LEASE_SECONDS"
+            )
+        if self.dlq_replay_backoff_max_seconds < self.dlq_replay_backoff_seconds:
+            raise ValueError(
+                "DLQ_REPLAY_BACKOFF_MAX_SECONDS must not be shorter than DLQ_REPLAY_BACKOFF_SECONDS"
+            )
+        if (
+            self.dlq_replay_confirmation_interval_seconds
+            >= self.dlq_replay_confirmation_timeout_seconds
+        ):
+            raise ValueError(
+                "DLQ_REPLAY_CONFIRMATION_INTERVAL_SECONDS must be shorter than "
+                "DLQ_REPLAY_CONFIRMATION_TIMEOUT_SECONDS"
+            )
+        if self.dlq_payload_max_bytes > 16_777_216:  # pragma: no cover - Field bound
+            raise ValueError("DLQ_PAYLOAD_MAX_BYTES is too large")
+        if self.retention_poll_interval_seconds >= self.retention_lease_seconds:
+            raise ValueError(
+                "RETENTION_POLL_INTERVAL_SECONDS must be shorter than RETENTION_LEASE_SECONDS"
+            )
+        for name, minimum in RETENTION_MINIMUM_DAYS.items():
+            days = int(getattr(self, name))
+            if 0 < days < minimum:
+                raise ValueError(
+                    f"{name.upper()} must be 0 (keep forever) or at least {minimum} days"
+                )
+        if (
+            self.retention_dlq_messages_days
+            and self.retention_dlq_messages_days < self.dlq_payload_retention_days
+        ):
+            raise ValueError(
+                "RETENTION_DLQ_MESSAGES_DAYS must not be shorter than DLQ_PAYLOAD_RETENTION_DAYS: "
+                "metadata must outlive the replayable payload copy"
+            )
+        if self.otel_exporter_otlp_endpoint and not self.otel_exporter_otlp_endpoint.startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("OTEL_EXPORTER_OTLP_ENDPOINT must be an http(s) URL")
         if self.alert_inactivity_max_age_seconds <= self.alert_inactivity_threshold_seconds:
             raise ValueError(
                 "ALERT_INACTIVITY_MAX_AGE_SECONDS must exceed ALERT_INACTIVITY_THRESHOLD_SECONDS"

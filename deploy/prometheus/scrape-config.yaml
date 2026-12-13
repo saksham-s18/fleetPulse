@@ -1,0 +1,70 @@
+# Prometheus scrape jobs for FleetPulse on Kubernetes (Prometheus >= 2.21).
+#
+# Why pod DNS names: Prometheus discovers each replica by IP, and the API's
+# TrustedHost middleware refuses IP literals with 400 "Invalid host header".
+# Every pod also has the cluster DNS name <a-b-c-d>.<namespace>.pod.<domain>;
+# the Helm chart adds "*.<release namespace>.pod.<clusterDomain>" to an explicit
+# ALLOWED_HOSTS list (metrics.allowPodDnsHosts), so scraping each replica under
+# that name passes TrustedHost without allowing "*" or IP addresses.
+# Scraping the Service name instead would hit a random replica per scrape and
+# break per-pod counters.
+#
+# Replace "fleetpulse" (namespace) and "cluster.local" (clusterDomain) if yours
+# differ. Prometheus needs get/list/watch on services, pods and
+# discovery.k8s.io/endpointslices in that namespace, and network access is
+# limited by the chart's NetworkPolicy (networkPolicy.ingress.metrics.from).
+# The METRICS_AUTH_TOKEN bearer token is sent to the API job only.
+scrape_configs:
+  - job_name: fleetpulse-api
+    scrape_interval: 15s
+    kubernetes_sd_configs:
+      - role: endpointslice
+        namespaces:
+          names: [fleetpulse]
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/fleetpulse/token
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_scrape, __meta_kubernetes_endpointslice_port_name]
+        regex: "true;http"
+        action: keep
+      - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      # 10.244.0.29:8000 -> 10-244-0-29.fleetpulse.pod.cluster.local:8000 (IPv4 pods).
+      - source_labels: [__address__, __meta_kubernetes_namespace]
+        regex: '(\d+)\.(\d+)\.(\d+)\.(\d+):(\d+);(.+)'
+        replacement: '$1-$2-$3-$4.$6.pod.cluster.local:$5'
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+        target_label: service
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # Workers serve metrics without a Host check or token; pod DNS names are used
+  # for consistency.
+  - job_name: fleetpulse-workers
+    scrape_interval: 15s
+    kubernetes_sd_configs:
+      - role: endpointslice
+        namespaces:
+          names: [fleetpulse]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_scrape, __meta_kubernetes_endpointslice_port_name]
+        regex: "true;metrics"
+        action: keep
+      - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__address__, __meta_kubernetes_namespace]
+        regex: '(\d+)\.(\d+)\.(\d+)\.(\d+):(\d+);(.+)'
+        replacement: '$1-$2-$3-$4.$6.pod.cluster.local:$5'
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+        target_label: service
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod

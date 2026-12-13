@@ -109,6 +109,34 @@ def test_requests_for_unexpected_hosts_are_refused() -> None:
         assert bad.get("/health/live").status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("host", "status"),
+    [
+        # A Prometheus scrape of one replica under its pod DNS name (Helm adds
+        # "*.<namespace>.pod.<clusterDomain>" to an explicit host list).
+        ("10-244-0-29.fleetpulse.pod.cluster.local", 200),
+        ("fleet.example.com", 200),
+        # The wildcard does not open IP literals, other namespaces or look-alikes.
+        ("10.244.0.29", 400),
+        ("10-244-0-29.other.pod.cluster.local", 400),
+        ("fleetpulse.pod.cluster.local.evil.example.net", 400),
+        ("evil.example.net", 400),
+    ],
+)
+def test_pod_dns_scrape_hosts_are_scoped_to_one_namespace(host: str, status: int) -> None:
+    settings = Settings(
+        _env_file=None,
+        app_env="production",
+        allowed_hosts="fleet.example.com,*.fleetpulse.pod.cluster.local",
+        auth_enabled=True,
+        auth_jwt_secret="a-production-signing-secret-with-enough-entropy",
+        kafka_enabled=False,
+        redis_enabled=False,
+    )
+    with TestClient(create_app(settings), base_url=f"http://{host}:8000") as client:
+        assert client.get("/health/live").status_code == status
+
+
 @pytest.mark.parametrize("value", ["worker-1", "replay-HOST-4242-1a2b3c", "a.b_c:d-e", "x" * 128])
 def test_safe_worker_ids_are_accepted(value: str) -> None:
     assert validate_worker_id(value) == value

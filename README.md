@@ -224,6 +224,7 @@ fleetpulse/
 |   |-- test_api_errors.py       # Error envelope and OpenAPI tests
 |   |-- test_auth_primitives.py  # Permissions, tokens, hashing, rate limits, config
 |   |-- test_database.py         # Unit tests (no PostgreSQL required)
+|   |-- test_dlq_unit.py         # Envelope, payload bounds, cursors, RBAC, replay plan
 |   |-- test_gps_ingestion_api.py # GPS endpoint wiring (no PostgreSQL)
 |   |-- test_durable_gps_handler.py # PostgreSQL-then-Redis ordering and failures
 |   |-- test_gps_consumer_service.py # Dedup, retries and quarantine logic
@@ -250,6 +251,7 @@ fleetpulse/
 |       |-- test_assignment_concurrency.py
 |       |-- test_auth_rbac_audit.py # Login, RBAC, audit, service and metrics auth
 |       |-- test_database.py     # Real PostgreSQL integration tests
+|       |-- test_dlq_registry_replay.py # Registry, replay worker, RBAC against PostgreSQL
 |       |-- test_gps_history.py   # Repository + REST history against PostgreSQL
 |       |-- test_gps_ingestion.py # GPS ingestion rules against PostgreSQL
 |       |-- test_gps_consumer_kafka.py # Consumer, offsets and DLQ (marked kafka)
@@ -318,8 +320,8 @@ logs and representations.
 | `KAFKA_RETRY_DELAY_SECONDS` | `1.0`                                                   | Delay between handler attempts             |
 | `KAFKA_CONSUMER_POLL_TIMEOUT_SECONDS` | `1.0`                                          | Blocking time per poll when no records arrive |
 | `REDIS_ENABLED`            | `true`                                                   | API pings Redis at startup; the GPS worker always requires Redis and rejects `false` |
-| `REDIS_PORT`               | `6379`                                                   | Host port mapped to the Redis container (Compose only) |
-| `REDIS_URL`                | `redis://localhost:6379/0`                               | Async Redis URL; stored as `SecretStr`      |
+| `REDIS_PORT`               | `6380`                                                   | Host port mapped to the Redis container (Compose only; container stays on 6379) |
+| `REDIS_URL`                | `redis://localhost:6380/0`                               | Async Redis URL; stored as `SecretStr`      |
 | `REDIS_CONNECT_TIMEOUT_SECONDS` | `2`                                                  | TCP connect timeout                         |
 | `REDIS_SOCKET_TIMEOUT_SECONDS` | `2`                                                   | Command socket timeout                      |
 | `REDIS_MAX_CONNECTIONS`    | `20`                                                     | Maximum size of the shared connection pool  |
@@ -562,7 +564,8 @@ is disabled (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`): the application creates
 its GPS topic explicitly at startup.
 
 **Redis** runs from the pinned `redis:7.4.2-alpine` image on
-`localhost:${REDIS_PORT:-6379}`, with a persistent named volume
+`localhost:${REDIS_PORT:-6380}` (the container still listens on 6379, so a
+local Redis on 6379 does not clash), with a persistent named volume
 `fleetpulse_fleetpulse_redis_data`. AOF (`appendfsync everysec`) and RDB
 snapshots (`save 60 1`) are enabled. Memory is capped at 256 MB with
 `maxmemory-policy noeviction`: live vehicle positions are never silently
@@ -1162,6 +1165,373 @@ consumer runs inside the API process, and the worker is not a Compose service
 because the repository has no application image (Compose provides PostgreSQL,
 Kafka and Redis; API, simulator and worker run on the host).
 
+## Dead-letter inspection and controlled replay
+
+The DLQ topics remain the transport-level quarantine. A second, durable
+PostgreSQL registry (`dlq_messages`, `dlq_replays`) records what is in them so
+operators can list, inspect and replay a message without consuming the DLQ
+topics. Inspection never joins the DLQ consumer group, assigns partitions
+manually and never commits an offset, so it cannot move the quarantine
+position or re-deliver a message.
+
+Every GPS/evaluation DLQ publication normally follows one order:
+
+1. the pending registry row is committed (identity, original coordinates,
+   bounded payload copy, failure category);
+2. the envelope is published to the DLQ topic and the broker acknowledges it;
+3. the acknowledged DLQ coordinates are stored on the same row;
+4. only then does the consumer commit the original offset.
+
+The registry is an inspection aid, not the durability boundary. If PostgreSQL
+is unavailable while a record is quarantined - often the very failure that
+produced the record - the publisher still writes the envelope to Kafka and
+commits the offset, increments
+`fleetpulse_dlq_registry_degraded_total{consumer,stage}` and logs the gap.
+Blocking instead would wedge the consumer and turn a database outage into a
+total ingestion outage. The Kafka envelope remains the durable copy; an
+operator can inspect the DLQ topic directly, and the record appears in the API
+only after it has been reconciled into the registry. A broker failure after
+the pending row is committed leaves that row in place and Kafka redelivers the
+record, so the row is updated rather than duplicated. The registry row identity
+is the original
+`(consumer_group, original_topic, original_partition, original_offset)`, so a
+retry after an ambiguous acknowledgement updates one row instead of creating
+duplicates. Distinct messages that reuse the same `event_id` are still
+distinct rows.
+
+### Registry contents and retention
+
+Stored metadata: consumer/group, original and DLQ topic/partition/offset,
+event and vehicle ids, failure category and truncated error, quarantine and
+registration timestamps, payload size/SHA-256, status, replay count and
+discard attribution. Inline payload copies are limited to
+`DLQ_PAYLOAD_MAX_BYTES` (default 256 KiB); larger payloads stay only in the
+Kafka envelope and are referenced by their DLQ coordinates. Inline bytes are
+purged after `DLQ_PAYLOAD_RETENTION_DAYS` (default 30) while the metadata row
+is kept. **Expiry impact:** once both the inline copy and the Kafka record are
+gone, the message can still be inspected but cannot be replayed. Size the
+registry retention against Kafka's retention for the DLQ topics; the registry
+is not a replacement for broker retention. The API never returns the original
+key or payload in list responses, and payload content is only available
+through the dedicated, audited endpoint.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DLQ_REGISTRY_ENABLED` | `true` | Write registry rows from the GPS/evaluation DLQ publishers |
+| `DLQ_PAYLOAD_MAX_BYTES` | `262144` | Inline payload cap; larger payloads stay only in Kafka |
+| `DLQ_PAYLOAD_RETENTION_DAYS` | `30` | Age after which inline payload bytes are purged |
+| `DLQ_REPLAY_LEASE_SECONDS` | `60` | Replay claim lease; a dead worker's replay is taken over after expiry |
+| `DLQ_REPLAY_POLL_INTERVAL_SECONDS` | `2` | Idle poll interval of the replay worker |
+| `DLQ_REPLAY_MAX_ATTEMPTS` | `5` | Publication attempts before a transient replay fails |
+| `DLQ_REPLAY_BACKOFF_SECONDS` | `2` | Initial exponential retry delay |
+| `DLQ_REPLAY_BACKOFF_MAX_SECONDS` | `60` | Retry delay cap |
+| `DLQ_REPLAY_CONFIRMATION_INTERVAL_SECONDS` | `5` | Downstream verification poll interval |
+| `DLQ_REPLAY_CONFIRMATION_TIMEOUT_SECONDS` | `300` | Time to wait for a downstream verifier |
+
+### Endpoints
+
+| Method | Path | Permission | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/v1/dlq/topics` | `dlq:read` | DLQ topics with counts and time bounds |
+| GET | `/api/v1/dlq/messages` | `dlq:read` | Filter by consumer, topic, group, event id, category, status and quarantine time; opaque cursor pagination |
+| GET | `/api/v1/dlq/messages/{id}` | `dlq:read` | Safe metadata plus replay history |
+| GET | `/api/v1/dlq/messages/{id}/payload` | `dlq:inspect_payload` | Original bytes (UTF-8 or base64), audited |
+| POST | `/api/v1/dlq/messages/{id}/replay` | `dlq:replay` | Dry-run plan, or request with `confirm=true` and an idempotency key |
+| POST | `/api/v1/dlq/messages/{id}/discard` | `dlq:manage` | Keep the record, drop the payload, prevent replay |
+| GET | `/api/v1/dlq/stats` | `dlq:read` | Backlog and replay counters |
+| GET | `/api/v1/dlq/replays` | `dlq:read` | Replay history (filter by message/status) |
+| GET | `/api/v1/dlq/replays/{id}` | `dlq:read` | One replay with its message summary |
+| POST | `/api/v1/dlq/replays/{id}/cancel` | `dlq:replay` | Cancel a queued replay or flag an in-flight one |
+
+A dry run (`dry_run=true`) validates the message, target topic and payload
+availability and returns a plan with HTTP 200 without publishing. A real
+replay requires `confirm=true`, returns HTTP 202 and is executed by the
+worker. An `Idempotency-Key` header (or `idempotency_key` in the body) is
+mandatory and must be 8-128 characters; repeating the same key returns the
+existing replay instead of creating a second one.
+
+### Replay worker and guarantees
+
+Run the worker with:
+
+```powershell
+python -m app.workers.dlq_replay_worker
+```
+
+It uses PostgreSQL `FOR UPDATE SKIP LOCKED` plus a time-limited lease
+(`DLQ_REPLAY_LEASE_SECONDS`). The `attempts` counter doubles as a fencing
+token: progress writes only apply while the worker and attempt still match,
+so a worker that lost its lease cannot overwrite its successor. A crashed
+worker's expired publication is retried by another worker from the persisted
+state. Retries use bounded exponential backoff with jitter for transient
+broker failures; validation, missing payloads, discarded messages and
+exhausted attempts fail permanently. `SIGINT`/`SIGTERM` stop before the next
+claim; a message already handed to the broker cannot be recalled.
+
+The replayed bytes are the original payload, unmodified, published to the
+original topic with `vehicle_id` as the key and a correlation-id header. The
+normal pipeline therefore applies its usual validation and PostgreSQL/Redis
+idempotency. Replay is **at-least-once**: an ambiguous Kafka acknowledgement
+may result in a duplicate publication, which is safe because the handler is
+idempotent by `event_id`, but it is not exactly-once. Only per-vehicle order
+is preserved by the key; there is no global ordering guarantee. The lifecycle
+is `requested` → `publishing` → `published`, then `processing`/`completed`
+where a downstream verifier exists (currently GPS telemetry); `published`
+honestly means "broker acknowledged" when no verifier is available.
+`failed`, `cancelled` and `discarded` are terminal. Clients poll
+`GET /api/v1/dlq/replays/{id}` for the durable outcome.
+
+Only one replay may be active per message (partial unique index); terminal
+replays remain as history. The worker also purges expired inline payloads
+without touching metadata.
+
+### Lifecycle, retention and operational safety
+
+- **Message lifecycle:** `registered` → `replay_requested` → `replayed` or
+  `replay_failed`, or `discarded`. A replay has its own lifecycle:
+  `requested` → `publishing` → `published` → `processing` → `completed`, with
+  `failed`/`cancelled` terminal. A `published` replay means the broker
+  acknowledged the record; it does not prove the consumer processed it.
+- **Metadata vs payload retention:** metadata rows are kept after the inline
+  payload is purged so an incident can still be reviewed. Nothing in the DLQ
+  API deletes message or replay history; resolved history is pruned only by
+  the audited retention worker (see "Data lifecycle and retention").
+- **Replayability window:** a message can be replayed only while the inline
+  copy or the original Kafka DLQ envelope still exists. Kafka topic retention
+  (broker `retention.ms`, Kafka's default unless the broker overrides it) is
+  the outer bound; the registry never extends it. Size
+  `DLQ_PAYLOAD_RETENTION_DAYS` and the DLQ topic retention together, and see
+  the expiry impact in "Registry contents and retention".
+- **Offset safety:** inspection uses a group-less reader, never joins a
+  consumer group, never commits a DLQ offset and never re-delivers a quarantined
+  record. Replay publishes to the original topic through the normal consumer
+  pipeline; it does not mutate PostgreSQL telemetry or Redis directly.
+- **Duplicate publication:** replay is at-least-once. An ambiguous broker
+  acknowledgement can publish the same bytes twice; the downstream handler is
+  idempotent by `event_id`, so the durable effect stays single. This is not an
+  exactly-once claim.
+- **Batch replay is deliberately not offered.** The API accepts one message
+  per request, requires `confirm=true` and an idempotency key, and records one
+  audit trail and one outcome row per publication. A batch endpoint would
+  multiply the blast radius of an ambiguous publication and make per-message
+  confirmation, authorization and idempotency ambiguous. Repeat single requests
+  with distinct idempotency keys instead.
+
+### Authorization and audit
+
+`dlq:read` is granted to `fleet_admin` and `replay_operator`; `fleet_admin`
+also has `dlq:manage`. `replay_operator` has `dlq:inspect_payload` and
+`dlq:replay`. `viewer` and `alert_operator` have no DLQ permission. All
+payload inspections, replay requests, dry runs, cancellations, discards and
+worker outcomes are audited with the actor, correlation id, target, action,
+outcome and sanitized metadata; payload bytes, keys and error bodies are not
+copied into audit details.
+
+### Metrics
+
+Low-cardinality only: `fleetpulse_dlq_messages_registered_total{consumer,category}`,
+`fleetpulse_dlq_registry_messages{consumer,status}`,
+`fleetpulse_dlq_oldest_message_age_seconds{consumer}`,
+`fleetpulse_dlq_replay_jobs{status}`,
+`fleetpulse_dlq_replay_lease_expirations_total{phase}`,
+`fleetpulse_dlq_replay_publication_failures_total{reason}`,
+`fleetpulse_dlq_registry_degraded_total{consumer,stage}`,
+`fleetpulse_dlq_replays_total{status}`,
+`fleetpulse_dlq_replay_duration_seconds`,
+`fleetpulse_dlq_payload_inspections_total{result}` and
+`fleetpulse_dlq_payloads_purged_total`. Event ids, message ids, user ids,
+consumer-group names and resource ids are never labels. The replay worker
+refreshes the backlog, oldest-age and replay-state gauges from durable rows
+every maintenance interval, so alerts do not depend on somebody calling the
+stats endpoint. Grafana has a "Dead letters" row and Prometheus alerts cover
+backlog, oldest-message age, registry degradation, permanent replay failures,
+publication failures, lost replay leases and stalled replay requests.
+
+### Replay lineage and re-quarantine detection
+
+A replayed record carries two metadata headers next to the correlation id and
+the W3C trace context: `x-fleetpulse-dlq-message-id` (the registry row being
+replayed) and `x-fleetpulse-dlq-replay-id` (this replay attempt). The payload
+bytes and key are never changed. If a consumer fails on the replayed record
+again, it quarantines it as a **new** DLQ row (new offset, so a new registry
+identity) and stores both ids as `replay_of_message_id`/`replay_id`, plus the
+`trace_parent` of the consumer span that gave up. While a replay is in
+`processing`, the worker checks for such a row **in the original consumer
+group**; if one exists the replay ends `failed` with `error_code=requarantined`
+and the original message returns to `replay_failed` (unresolved, never removed
+by retention). A failure in a *different* group does not fail the replay: a
+replay re-enters the topic, so every consumer group (GPS processors and the
+evaluation worker) sees it again; both are idempotent by `event_id`. Lineage to
+a row that retention already removed is stored as `NULL` instead of failing the
+registration.
+
+Payload reads from the DLQ topic distinguish a **missing** record (offset
+outside the partition's retained range: permanent, `payload_unavailable`) from
+an **unreachable** broker (transient: the replay is retried with backoff and
+the inspection API answers 503).
+
+## Data lifecycle and retention
+
+PostgreSQL stays the source of truth, so its growth is managed explicitly by
+`python -m app.workers.retention_worker` (one container/Deployment, a
+singleton by design; extra replicas are safe but idle).
+
+| Policy | Rows | Age column | Protected (never removed) | Default |
+| --- | --- | --- | --- | --- |
+| `gps_telemetry` | GPS history | `recorded_at` **and** `received_at` | newest row per vehicle; events with an active DLQ replay; whole policy **defers** while a queued/running replay job may read older data | 90 d |
+| `alerts` | resolved alerts + their transitions | `resolved_at` | open/acknowledged alerts | 180 d |
+| `audit_events` | audit trail | `occurred_at` | – | 365 d |
+| `dlq_messages` | `replayed`/`discarded` messages + replay history | last activity | unresolved (`registered`, `replay_failed`, in-flight) | 90 d |
+| `replay_jobs` | terminal replay jobs | finish time | queued/running jobs | 30 d |
+| `retention_runs` | terminal retention runs | finish time | the running run | 30 d |
+
+`0` keeps a data set forever; minimum periods are enforced at startup. Inline
+DLQ payload copies are purged earlier and separately (`DLQ_PAYLOAD_RETENTION_DAYS`).
+`RETENTION_GPS_TELEMETRY_ACTION=archive` copies rows into
+`gps_telemetry_archive` (same transaction, idempotent) before deleting them.
+
+**How a run executes.** A run (scheduled every `RETENTION_INTERVAL_SECONDS`, or
+requested by an administrator) is claimed with `FOR UPDATE SKIP LOCKED` under a
+lease whose `attempts` counter is a fencing token; a partial unique index allows
+one queued/running run fleet-wide and a transaction-level advisory lock keeps
+schedulers from double-queuing. Each policy freezes its **cutoff once from the
+database clock** (`now() - interval`), so worker clocks and time zones never
+move the boundary and a resumed run keeps it. Rows are walked in indexed
+`(timestamp, id)` keyset order; every batch is one short transaction
+(`SET LOCAL lock_timeout=5s, statement_timeout=120s`) that renews the lease,
+deletes at most `RETENTION_BATCH_SIZE` re-checked, row-locked rows and commits
+the new cursor and counters **atomically** with the deletion. There is never an
+unbounded `DELETE`.
+
+- **Crash:** the lease expires, another worker claims the run (`attempts+1`)
+  and resumes after the last committed batch; totals stay exact. A worker that
+  lost its lease is fenced out before it deletes anything.
+- **SIGTERM:** the in-flight batch finishes, the run is handed back as `queued`.
+- **Cancel:** a queued run is cancelled immediately; a running one stops after
+  its current batch.
+- **Errors:** a batch that fails (lock timeout, deadlock, ...) is rolled back
+  and retried 3 times, then that policy is marked `failed` (driver error type
+  and SQLSTATE only) and the run continues with the next policy.
+- **Bounded work:** after `RETENTION_MAX_BATCHES_PER_POLICY` a policy is
+  `truncated`; the next run continues.
+- **Replay safety:** creating a replay job or DLQ replay takes a shared
+  advisory lock that each telemetry deletion batch takes exclusively, so a
+  replay is either visible to retention (which then defers) or created after
+  the batch committed.
+
+**Administration** (all audited; `retention:read` / `retention:execute`, both
+granted to `fleet_admin` only):
+
+| Endpoint | Permission | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/retention/status` | read | policies, active/last/last-successful run, last success per policy |
+| `GET /api/v1/retention/preview?policy=...` | execute | bounded dry-run counts (capped at 50 000) |
+| `POST /api/v1/retention/runs` | execute | queue a run; `dry_run` defaults to `true`; a real run needs `dry_run=false`, `confirm=true` and `RETENTION_ENABLED=true` (202; 409 if one is active) |
+| `GET /api/v1/retention/runs` | read | history (keyset cursor) |
+| `GET /api/v1/retention/runs/{id}` | read | per-policy cutoff, cursor, counters, status and failure detail |
+| `POST /api/v1/retention/runs/{id}/cancel` | execute | cancel |
+
+CLI equivalents (actor `cli:retention`): `--preview`, `--request dry-run`,
+`--request execute --confirm`, `--once`, `--policy NAME` (repeatable).
+Metrics: `fleetpulse_retention_records_total{policy,outcome}`,
+`fleetpulse_retention_runs_total{status,mode}`,
+`fleetpulse_retention_policy_results_total{policy,status}`,
+`fleetpulse_retention_failures_total{policy,reason}`,
+`fleetpulse_retention_batch_duration_seconds{policy}`,
+`fleetpulse_retention_last_success_timestamp_seconds{policy}`,
+`fleetpulse_retention_enabled{policy}`; alerts for failed runs, repeated batch
+failures and policies that have not completed for three days.
+
+### Why `gps_telemetry` is not partitioned
+
+Declarative partitioning by `recorded_at` would make retention a cheap
+`DETACH/DROP PARTITION`, but PostgreSQL requires every unique constraint on a
+partitioned table to include the partition key. The table's primary key is
+`event_id` alone, and global deduplication depends on it
+(`INSERT ... ON CONFLICT (event_id) DO NOTHING` in the consumer, the replay
+verifier and the history API). A key of `(event_id, recorded_at)` would let the
+same event with a different (or corrected) device timestamp be stored twice,
+silently breaking at-least-once idempotency. The safe choice is therefore
+bounded, index-driven batch deletion as above. Revisit partitioning only
+together with a separate global dedup table (`event_id` primary key) or once
+`recorded_at` is guaranteed immutable per event; the batched design is
+sufficient for the volumes this service targets and costs a vacuum cycle, not
+a schema migration.
+
+## Distributed tracing (OpenTelemetry)
+
+Tracing is opt-in (`TRACING_ENABLED=false` by default: no exporter, no headers,
+no measurable cost). When enabled, every process exports OTLP/HTTP to
+`OTEL_EXPORTER_OTLP_ENDPOINT` with `ParentBased(TraceIdRatioBased)` sampling
+(`OTEL_TRACES_SAMPLER_RATIO`), so a trace is either complete or absent.
+
+What is traced:
+
+- **API**: a `SERVER` span per request named after the route template
+  (`POST /api/v1/gps/events`), continuing an incoming W3C `traceparent`.
+  Health probes and `/metrics` are not traced.
+- **Kafka**: a `PRODUCER` span per publication; `traceparent`/`tracestate`
+  travel in **Kafka headers** (never in the event payload). Each consumer
+  opens a `CONSUMER` span (`process gps.events`) as the child of the producer
+  span, with topic, partition, offset and consumer group attributes; handler
+  retries are span events; child spans cover the PostgreSQL insert and the
+  Redis projection.
+- **DLQ**: the quarantine publication is a producer span; the registry row
+  stores the `trace_parent` of the failing consumer span.
+- **Asynchronous hand-offs**: replay jobs and DLQ replays store the request's
+  `traceparent` in PostgreSQL; the worker span continues that trace. A DLQ
+  replay span also **links** to the trace in which the message originally
+  failed, and its republication carries a fresh trace context to the consumers.
+- **Workers**: `replay_job ...`, `dlq.replay publish`, `retention.run` and
+  `retention.batch ...` spans.
+
+Hygiene: route templates only (no query strings, headers or bodies), no
+coordinates, payloads, keys, tokens or SQL text; exceptions are recorded by
+**type** only. The `X-Correlation-ID` mechanism is unchanged; spans carry it as
+`fleetpulse.correlation_id`, and JSON log lines carry `trace_id`/`span_id`
+whenever a span is active. Trace, event and correlation ids are never metric
+labels.
+
+### Local backend
+
+```powershell
+docker compose --profile observability up -d   # Prometheus, Grafana, OTel Collector, Jaeger
+# in the shell running FleetPulse processes:
+$env:TRACING_ENABLED = "true"
+```
+
+The collector listens on `127.0.0.1:4317` (gRPC) and `127.0.0.1:4318` (HTTP),
+scrubs sensitive attribute keys defensively (`ops/otel/collector.yaml`) and
+forwards to Jaeger (in-memory; UI at <http://127.0.0.1:16686>). Prometheus and
+Grafana are unchanged. Nothing requires a cloud account.
+
+### How to
+
+- **Find the trace of a GPS event:** in Jaeger search service `fleetpulse-gps`,
+  tag `fleetpulse.event_id=<uuid>`; or take `trace_id` from any JSON log line
+  of the request (or search tag `fleetpulse.correlation_id=<X-Correlation-ID>`).
+- **Follow API → Kafka → workers:** open the trace of the `POST
+  /api/v1/gps/events` span: `send gps.events` (producer) has two consumer
+  children, `process gps.events` in `fleetpulse-gps` (with
+  `INSERT gps_telemetry` and `live_location apply`) and in
+  `fleetpulse-evaluation`.
+- **Investigate a failed DLQ replay:** `GET /api/v1/dlq/replays/{id}` shows the
+  status and `error_code` (`requarantined`, `payload_unavailable`, ...). In
+  Jaeger, the `dlq.replay publish` span (service `fleetpulse-dlq-replay`) sits in
+  the trace of the API request that asked for the replay, links to the original
+  failure trace, and its producer span leads to the consumer spans of the
+  replayed record, including the failing one and its `handler.attempt_failed`
+  events. The re-quarantined row's `trace_parent` points at that same span.
+
+## Kubernetes, Helm, KEDA and Kind
+
+A Dockerfile (non-root, read-only root filesystem compatible) and a Helm chart
+for the API, GPS worker, evaluation worker, alert monitor, replay worker, DLQ
+replay worker and retention worker live under [`deploy/`](deploy/README.md),
+together with KEDA lag-based autoscaling (GPS and evaluation consumer groups
+only, capped at the partition count) and Kind scripts for a local cluster
+with smoke tests. See [deploy/README.md](deploy/README.md).
+
 ## Redis live-location projection (Milestones 6.1–6.3)
 
 Redis stores the current position of every reporting vehicle so later
@@ -1689,11 +2059,15 @@ python -m app.workers.gps_worker --metrics-port 9101
 python -m app.workers.evaluation_worker --metrics-port 9102
 python -m app.workers.alert_monitor --metrics-port 9103
 python -m app.workers.replay_worker --metrics-port 9104
+python -m app.workers.dlq_replay_worker --metrics-port 9105
+python -m app.workers.retention_worker --metrics-port 9106
 ```
 
-Prometheus scrape targets, six alert rules (target down, consumer lag, messages
-dead-lettered, consumer errors, API 5xx ratio, failing monitor) and the provisioned
-**FleetPulse - Operations** dashboard live in [ops/](ops/). `0.0.0.0` exposes the
+Prometheus scrape targets, ten alert rules (target down, consumer lag, messages
+dead-lettered, consumer errors, DLQ backlog, registry degradation, replay
+failures, stalled replay requests, API 5xx ratio, failing monitor) and the
+provisioned **FleetPulse - Operations** dashboard live in [ops/](ops/).
+`0.0.0.0` exposes the
 worker endpoints on every network interface of the host: use it on a development
 machine only.
 
@@ -2015,11 +2389,11 @@ pytest
 
 The GPS contract, GPS endpoint wiring, GPS publisher, producer lifecycle,
 consumer processing, consumer transport, Redis live-location, live-location
-read APIs, consumer→Redis handler, worker lifecycle and simulator tests are
-unit tests and need no infrastructure:
+read APIs, consumer→Redis handler, DLQ inspection/replay contracts, worker
+lifecycle and simulator tests are unit tests and need no infrastructure:
 
 ```powershell
-pytest tests/test_gps_schema.py tests/test_gps_ingestion_api.py tests/test_kafka_publisher.py tests/test_gps_consumer_service.py tests/test_durable_gps_handler.py tests/test_gps_live_location_handler.py tests/test_gps_worker_redis.py tests/test_kafka_consumer_infra.py tests/test_live_location.py tests/test_live_location_api.py tests/test_redis_infrastructure.py tests/test_lifespan_redis.py tests/test_simulator.py tests/test_gps_replay.py
+pytest tests/test_gps_schema.py tests/test_gps_ingestion_api.py tests/test_kafka_publisher.py tests/test_gps_consumer_service.py tests/test_durable_gps_handler.py tests/test_gps_live_location_handler.py tests/test_gps_worker_redis.py tests/test_kafka_consumer_infra.py tests/test_live_location.py tests/test_live_location_api.py tests/test_redis_infrastructure.py tests/test_lifespan_redis.py tests/test_simulator.py tests/test_gps_replay.py tests/test_dlq_unit.py
 ```
 
 They cover valid and invalid events, coordinate and heading boundaries, naive
@@ -2034,10 +2408,12 @@ timeout and OOM failures becoming retryable errors, Redis failure leaving the
 offset uncommitted, worker database/Redis initialization and disposal, Redis
 key namespacing, hash serialisation, atomic updates, duplicate and out-of-order
 handling, GEO lookups, staleness, Redis error translation, the Redis lifespan,
-deterministic event generation, seed reproducibility, route interpolation,
-unique event IDs, HTTP payloads, HTTP publisher success/failure reporting and
-simulator shutdown. The live-location unit tests use `fakeredis` (including Lua)
-and never need a server.
+DLQ envelope backward compatibility, bounded payload storage, list-response
+redaction, cursor validation, replay dry-run/confirmation/idempotency rules
+and default-deny DLQ permissions, deterministic event generation, seed
+reproducibility, route interpolation, unique event IDs, HTTP payloads, HTTP
+publisher success/failure reporting and simulator shutdown. The live-location
+unit tests use `fakeredis` (including Lua) and never need a server.
 
 Integration tests require the Docker PostgreSQL service with migrations
 applied, and are marked `integration`; they fail (not skip) if PostgreSQL is
@@ -2046,12 +2422,28 @@ shipment transitions, valid and invalid assignments, inactive resources,
 concurrent assignment attempts, assignment history, double-ending, GPS
 ingestion business rules, transaction rollback, durable telemetry mapping
 (including `speed_kmph` → `speed_kmh` and `schema_version`), PostgreSQL-native
-duplicate suppression, commit-before-return and retryable persistence failures:
+duplicate suppression, commit-before-return and retryable persistence failures.
+The migration suite also upgrades, downgrades and re-upgrades each recent
+revision (including the DLQ registry) on a temporary database, verifies that
+pre-existing rows survive, and provisions a fresh database to `head`:
 
 ```powershell
 docker compose up -d postgres
 alembic upgrade head
 pytest -m integration
+```
+
+The durable DLQ registry, inspection service and replay worker are also marked
+`integration`. They use real PostgreSQL rows, leases and `FOR UPDATE SKIP
+LOCKED`, with Kafka faked, and cover pending-before-publish ordering, registry
+outage degradation, duplicate event ids from distinct messages, payload
+bounding and purge, cursor filtering, dry-run and confirmation, idempotency,
+replay publication and verification, transient/permanent failures, lease
+fencing and crash takeover, cancellation races, graceful shutdown, audit rows
+and the default-deny API role matrix:
+
+```powershell
+pytest -m integration tests/integration/test_dlq_registry_replay.py
 ```
 
 Kafka broker tests are marked `kafka` (excluded from the default suite). They
@@ -2126,10 +2518,12 @@ pytest -m kafka_postgres_redis
 
 ### Test inventory (operational intelligence phase)
 
-Last full run: 686 unit tests (default selection) plus, against the Compose
-services, 245 `integration`, 82 `postgres_redis`, 12 `redis`, 17 `kafka`,
-3 `kafka_redis` and 8 `kafka_postgres_redis` tests (1053 in total). Every marker
-suite is run with its own command above. Integration tests for the evaluation
+Last full run (DLQ lineage, retention and tracing phase): 738 unit tests
+(default selection) plus, against the Compose services, 300 `integration`,
+82 `postgres_redis`, 12 `redis`, 19 `kafka`, 3 `kafka_redis` and 8
+`kafka_postgres_redis` tests (1162 in total, about 45 minutes with
+`pytest -m ""`, which selects every marker). Every marker suite can also be run
+with its own command above; CI (`.github/workflows/ci.yml`) runs the whole set. Integration tests for the evaluation
 worker, consumer-group isolation and correlation headers use unique topics and
 groups and delete them afterwards; geofence and alert tests clean up their rows.
 
@@ -2172,8 +2566,13 @@ ruff check --fix .
 The container reaches your host through `host.docker.internal`, so the worker
 must listen on a non-loopback address and on the port in `ops/prometheus/prometheus.yml`:
 set `WORKER_METRICS_HOST=0.0.0.0` and start it with `--metrics-port` (9101 gps,
-9102 evaluation, 9103 alert monitor, 9104 replay; the API is scraped on 8000).
+9102 evaluation, 9103 alert monitor, 9104 replay, 9105 DLQ replay, 9106
+retention; the API is scraped on 8000).
 A busy port makes the worker exit with code 1 and a log line naming the cause.
+If `ALLOWED_HOSTS` is not `*`, add `host.docker.internal` to it, otherwise the
+API refuses the local Prometheus scrape with `400 Invalid host header`. (On
+Kubernetes the Helm chart handles this; see `deploy/README.md`, "Prometheus
+scraping".)
 
 **The alert monitor created hundreds of alerts**
 
@@ -2270,7 +2669,11 @@ with "PostgreSQL is unavailable" or "Redis is unavailable", the worker exits
 with code `1` before fetching.
 If the worker reports that a message could not be dead-lettered, check
 `KAFKA_GPS_DLQ_TOPIC`; the original offset is intentionally left uncommitted
-until the DLQ acknowledges it.
+until the DLQ acknowledges it. If
+`fleetpulse_dlq_registry_degraded_total{stage="pending"}` increases, the
+envelope was still published but PostgreSQL was unavailable for the registry:
+inspect the DLQ topic directly and reconcile the record once the database is
+back.
 
 **The API fails at startup with "Redis is required"**
 

@@ -1,0 +1,29 @@
+{{- /*
+PodDisruptionBudgets for components that can run more than one replica (API,
+Kafka consumers). maxUnavailable (not minAvailable) so a 1-replica deployment
+never blocks node drains. Singletons get none: a PDB would either block
+drains forever or protect nothing.
+*/ -}}
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
+{{- $c := dict }}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
+{{- if and $c.enabled (not $def.singleton) $c.pdb $c.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" $def.name) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
+spec:
+  {{- if hasKey $c.pdb "minAvailable" }}
+  minAvailable: {{ $c.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ $c.pdb.maxUnavailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" $ "name" $def.name) | nindent 6 }}
+{{- end }}
+{{- end }}

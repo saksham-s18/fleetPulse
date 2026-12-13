@@ -10,7 +10,9 @@ from app.models.enums import ReplayJobKind, ReplayJobStatus
 from app.models.replay_job import ReplayJob
 from app.models.shipment import Shipment
 from app.models.vehicle import Vehicle
+from app.observability.tracing import current_traceparent
 from app.repositories.replay_job import ReplayJobRepository
+from app.repositories.retention import hold_telemetry_retention_guard
 from app.schemas.common import Page
 from app.schemas.replay_job import ReplayJobCreate, ReplayJobRead
 from app.services.audit import AuditAction, AuditService
@@ -42,6 +44,9 @@ class ReplayJobService:
         self._audit = AuditService(session)
 
     async def create(self, data: ReplayJobCreate) -> ReplayJobRead:
+        # Serialise with telemetry retention: either the in-flight deletion
+        # batch commits first, or retention sees this job and defers.
+        await hold_telemetry_retention_guard(self._session)
         if (
             data.vehicle_id is not None
             and await self._session.get(Vehicle, data.vehicle_id) is None
@@ -64,6 +69,7 @@ class ReplayJobService:
             window_end=data.window_end,
             batch_size=data.batch_size,
             max_events=data.max_events,
+            trace_parent=current_traceparent(),
         )
         self._jobs.add(job)
         self._audit.record(

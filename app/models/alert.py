@@ -53,6 +53,13 @@ class Alert(Base):
         Index("ix_alerts_type_status", "type", "status"),
         Index("ix_alerts_shipment_id", "shipment_id"),
         Index("ix_alerts_geofence_id", "geofence_id"),
+        # Retention walks resolved alerts in (resolved_at, id) keyset order.
+        Index(
+            "ix_alerts_resolved_retention",
+            "resolved_at",
+            "id",
+            postgresql_where=text("status = 'resolved'"),
+        ),
         # One unresolved inactivity alert per vehicle.
         Index(
             "uq_alerts_unresolved_inactive_vehicle",

@@ -1,0 +1,419 @@
+{{/* ======================================================================
+Naming and labels
+====================================================================== */}}
+
+{{- define "fleetpulse.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "fleetpulse.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := default .Chart.Name .Values.nameOverride -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "fleetpulse.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/* Labels shared by every resource of the release. */}}
+{{- define "fleetpulse.labels" -}}
+helm.sh/chart: {{ include "fleetpulse.chart" . }}
+{{ include "fleetpulse.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: fleetpulse
+{{- with .Values.commonLabels }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{- define "fleetpulse.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "fleetpulse.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/* Labels of one component. Args: dict "root" $ "name" "<component>" */}}
+{{- define "fleetpulse.componentLabels" -}}
+{{ include "fleetpulse.labels" .root }}
+app.kubernetes.io/component: {{ .name }}
+{{- end -}}
+
+{{- define "fleetpulse.componentSelectorLabels" -}}
+{{ include "fleetpulse.selectorLabels" .root }}
+app.kubernetes.io/component: {{ .name }}
+{{- end -}}
+
+{{/* Resource name of one component, e.g. "fleetpulse-gps-worker". */}}
+{{- define "fleetpulse.componentFullname" -}}
+{{- printf "%s-%s" (include "fleetpulse.fullname" .root) .name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "fleetpulse.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "fleetpulse.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "fleetpulse.configMapName" -}}
+{{- printf "%s-config" (include "fleetpulse.fullname" .) -}}
+{{- end -}}
+
+{{- define "fleetpulse.secretName" -}}
+{{- required "secret.existingSecret is required: create a Secret with DATABASE_URL, REDIS_URL and AUTH_JWT_SECRET (see deploy/README.md)" .Values.secret.existingSecret -}}
+{{- end -}}
+
+{{- define "fleetpulse.image" -}}
+{{- if .Values.image.digest -}}
+{{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* ======================================================================
+Component registry. One entry per process; every per-component template
+(Deployments, Services, PDBs, NetworkPolicies, KEDA) ranges over this list,
+so adding a worker means one entry here plus one values block.
+
+  type        api | worker
+  singleton   at most one replica (and Recreate strategy)
+  consumer    Kafka consumer group key ("gps" / "evaluation"); KEDA-eligible
+  deps        backends for the egress NetworkPolicy
+====================================================================== */}}
+{{- define "fleetpulse.componentDefs" -}}
+- name: api
+  key: api
+  type: api
+  deps: [postgresql, kafka, redis]
+- name: gps-worker
+  key: gpsWorker
+  type: worker
+  consumer: gps
+  deps: [postgresql, kafka, redis]
+- name: evaluation-worker
+  key: evaluationWorker
+  type: worker
+  consumer: evaluation
+  deps: [postgresql, kafka]
+- name: alert-monitor
+  key: alertMonitor
+  type: worker
+  singleton: true
+  deps: [postgresql]
+- name: replay-worker
+  key: replayWorker
+  type: worker
+  deps: [postgresql, redis]
+- name: dlq-replay-worker
+  key: dlqReplayWorker
+  type: worker
+  deps: [postgresql, kafka]
+- name: retention-worker
+  key: retentionWorker
+  type: worker
+  singleton: true
+  deps: [postgresql]
+{{- end -}}
+
+{{/*
+Resolve a component's effective values into .out (a dict, mutated in place).
+Workers inherit every top-level key of workerDefaults they do not set. Key
+presence (hasKey) is used instead of merge/mergeOverwrite so `false` and 0
+in a component block are honoured.
+Args: dict "root" $ "def" <def> "out" (dict)
+*/}}
+{{- define "fleetpulse.componentValues" -}}
+{{- $src := index .root.Values .def.key | default dict -}}
+{{- range $k, $v := $src }}{{- $_ := set $.out $k $v -}}{{- end -}}
+{{- if eq .def.type "worker" -}}
+{{- range $k, $v := .root.Values.workerDefaults }}
+{{- if not (hasKey $.out $k) }}{{- $_ := set $.out $k $v -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* "true" when KEDA manages this component's replica count. Args: dict "root" $ "def" <def> "c" <values> */}}
+{{- define "fleetpulse.kedaManaged" -}}
+{{- if and .root.Values.keda.enabled .def.consumer .c.enabled (dig "keda" "enabled" false .c) -}}true{{- end -}}
+{{- end -}}
+
+{{/* Container port of a component. */}}
+{{- define "fleetpulse.componentPort" -}}
+{{- if eq .def.type "api" -}}{{ .c.port }}{{- else -}}{{ .c.metricsPort }}{{- end -}}
+{{- end -}}
+
+{{- define "fleetpulse.componentPortName" -}}
+{{- if eq .def.type "api" -}}http{{- else -}}metrics{{- end -}}
+{{- end -}}
+
+{{/* ======================================================================
+Configuration
+====================================================================== */}}
+
+{{/* Keys that must only ever come from the Secret. */}}
+{{- define "fleetpulse.secretOnlyKeys" -}}
+DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN,AUTH_BOOTSTRAP_ADMIN_EMAIL,AUTH_BOOTSTRAP_ADMIN_PASSWORD
+{{- end -}}
+
+{{/*
+Non-secret settings as a flat YAML map (ConfigMap data, and inline env of the
+migration hook). Also validates combinations the application would reject at
+startup, so the mistake surfaces at `helm template` time.
+*/}}
+{{- define "fleetpulse.configData" -}}
+{{- $cfg := dict -}}
+{{- $secretOnly := splitList "," (include "fleetpulse.secretOnlyKeys" .) -}}
+{{- range $k, $v := .Values.config -}}
+{{- if has (upper $k) $secretOnly -}}
+{{- fail (printf "config.%s is a secret: put it in the Secret referenced by secret.existingSecret, not in values" $k) -}}
+{{- end -}}
+{{- $_ := set $cfg (upper $k) (toString $v) -}}
+{{- end -}}
+{{- range $k, $v := .Values.retention.config -}}
+{{- $_ := set $cfg (upper $k) (toString $v) -}}
+{{- end -}}
+{{- $_ := set $cfg "KAFKA_BOOTSTRAP_SERVERS" (toString .Values.kafka.bootstrapServers) -}}
+{{- $_ := set $cfg "KAFKA_GPS_TOPIC" (toString .Values.kafka.gpsTopic) -}}
+{{- $_ := set $cfg "KAFKA_GPS_PARTITIONS" (toString .Values.kafka.gpsPartitions) -}}
+{{- $_ := set $cfg "KAFKA_GPS_REPLICATION_FACTOR" (toString .Values.kafka.gpsReplicationFactor) -}}
+{{- $_ := set $cfg "KAFKA_CONSUMER_GROUP_ID" (toString .Values.kafka.gpsConsumerGroupId) -}}
+{{- $_ := set $cfg "KAFKA_EVALUATION_CONSUMER_GROUP_ID" (toString .Values.kafka.evaluationConsumerGroupId) -}}
+{{- $_ := set $cfg "WORKER_METRICS_HOST" "0.0.0.0" -}}
+{{- $_ := set $cfg "TRACING_ENABLED" (toString .Values.tracing.enabled) -}}
+{{- $_ := set $cfg "OTEL_TRACES_SAMPLER_RATIO" (toString .Values.tracing.samplerRatio) -}}
+{{- if .Values.tracing.otlpEndpoint -}}
+{{- $_ := set $cfg "OTEL_EXPORTER_OTLP_ENDPOINT" (toString .Values.tracing.otlpEndpoint) -}}
+{{- end -}}
+{{- $_ := set $cfg "RETENTION_ENABLED" (toString .Values.retention.enabled) -}}
+{{- if eq .Values.kafka.gpsConsumerGroupId .Values.kafka.evaluationConsumerGroupId -}}
+{{- fail "kafka.gpsConsumerGroupId and kafka.evaluationConsumerGroupId must differ: a shared group would split events between the two workers" -}}
+{{- end -}}
+{{- $env := lower (get $cfg "APP_ENV" | default "development") -}}
+{{- if and (has $env (list "staging" "production")) (has "*" (splitList "," (get $cfg "ALLOWED_HOSTS" | default "*" | nospace))) -}}
+{{- fail "config.ALLOWED_HOSTS must list explicit hosts (no '*') when APP_ENV is staging or production" -}}
+{{- end -}}
+{{- /*
+Prometheus discovers API pods by IP, and the API's TrustedHost middleware
+rejects IP literals. Each pod also has a stable cluster DNS name,
+<a-b-c-d>.<namespace>.pod.<clusterDomain>; the chart adds the wildcard for the
+release namespace only, so Prometheus can scrape every replica under that name
+(see deploy/prometheus/). Nothing outside the cluster resolves these names;
+"*" lists are left untouched.
+*/ -}}
+{{- $hosts := splitList "," (get $cfg "ALLOWED_HOSTS" | default "*" | nospace) -}}
+{{- if and .Values.metrics.allowPodDnsHosts (not (has "*" $hosts)) -}}
+{{- $podHosts := printf "*.%s.pod.%s" .Release.Namespace (.Values.clusterDomain | default "cluster.local") -}}
+{{- if not (has $podHosts $hosts) -}}
+{{- $_ := set $cfg "ALLOWED_HOSTS" (join "," (append $hosts $podHosts)) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.tracing.enabled (not .Values.tracing.otlpEndpoint) -}}
+{{- fail "tracing.enabled requires tracing.otlpEndpoint" -}}
+{{- end -}}
+{{- toYaml $cfg -}}
+{{- end -}}
+
+{{/* Host header for API probes ("" = none). */}}
+{{- define "fleetpulse.apiProbeHost" -}}
+{{- if .Values.api.probeHostHeader -}}
+{{- .Values.api.probeHostHeader -}}
+{{- else -}}
+{{- $hosts := splitList "," (.Values.config.ALLOWED_HOSTS | default "*" | toString | nospace) -}}
+{{- $first := first $hosts -}}
+{{- if and (not (has "*" $hosts)) (not (hasPrefix "*" $first)) -}}{{ $first }}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* ======================================================================
+Pod building blocks (shared by Deployments and the migration Job)
+====================================================================== */}}
+
+{{/* envFrom + explicit required Secret keys. Args: dict "root" $ "configMap" bool */}}
+{{- define "fleetpulse.envFrom" -}}
+envFrom:
+  {{- if .configMap }}
+  - configMapRef:
+      name: {{ include "fleetpulse.configMapName" .root }}
+  {{- end }}
+  - secretRef:
+      name: {{ include "fleetpulse.secretName" .root }}
+{{- end -}}
+
+{{- define "fleetpulse.secretEnv" -}}
+{{- $secret := include "fleetpulse.secretName" .root -}}
+{{- range .root.Values.secret.requiredKeys }}
+- name: {{ . }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: {{ . }}
+{{- end }}
+{{- end -}}
+
+{{- define "fleetpulse.tmpVolumeMount" -}}
+- name: tmp
+  mountPath: /tmp
+{{- end -}}
+
+{{- define "fleetpulse.tmpVolume" -}}
+- name: tmp
+  emptyDir:
+    sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+{{- end -}}
+
+{{/* One probe. Args: dict "probe" <values> "port" <name> "host" <host or ""> */}}
+{{- define "fleetpulse.probe" -}}
+httpGet:
+  path: {{ .probe.path }}
+  port: {{ .port }}
+  {{- if .host }}
+  httpHeaders:
+    - name: Host
+      value: {{ .host | quote }}
+  {{- end }}
+{{- with omit .probe "path" "enabled" }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Complete pod template of one long-running component.
+Args: dict "root" $ "def" <def> "c" <effective values>
+*/}}
+{{- define "fleetpulse.podTemplate" -}}
+{{- $root := .root -}}
+{{- $def := .def -}}
+{{- $c := .c -}}
+{{- $portName := include "fleetpulse.componentPortName" . -}}
+{{- $port := include "fleetpulse.componentPort" . | int -}}
+{{- $host := "" -}}
+{{- if eq $def.type "api" }}{{ $host = include "fleetpulse.apiProbeHost" $root }}{{ end -}}
+metadata:
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $root "name" $def.name) | nindent 4 }}
+    {{- with $c.podLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    checksum/config: {{ include "fleetpulse.configData" $root | sha256sum }}
+    {{- if $root.Values.secret.create }}
+    checksum/secret: {{ toYaml $root.Values.secret.stringData | sha256sum }}
+    {{- end }}
+    {{- with $c.podAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  serviceAccountName: {{ include "fleetpulse.serviceAccountName" $root }}
+  automountServiceAccountToken: false
+  # No *_SERVICE_HOST/*_PORT variables: settings come only from ConfigMap/Secret.
+  enableServiceLinks: false
+  {{- with $root.Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- toYaml $root.Values.podSecurityContext | nindent 4 }}
+  terminationGracePeriodSeconds: {{ $c.terminationGracePeriodSeconds }}
+  containers:
+    - name: {{ $def.name }}
+      image: {{ include "fleetpulse.image" $root }}
+      imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+      command:
+        {{- toYaml $c.command | nindent 8 }}
+      args:
+        {{- with $c.args }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if eq $def.type "api" }}
+        - --port
+        - {{ $port | quote }}
+        {{- else }}
+        - --metrics-port
+        - {{ $port | quote }}
+        {{- end }}
+      ports:
+        - name: {{ $portName }}
+          containerPort: {{ $port }}
+          protocol: TCP
+      {{- include "fleetpulse.envFrom" (dict "root" $root "configMap" true) | nindent 6 }}
+      env:
+        {{- include "fleetpulse.secretEnv" (dict "root" $root) | trim | nindent 8 }}
+        - name: FLEETPULSE_COMPONENT
+          value: {{ $def.name | quote }}
+        {{- if $root.Values.tracing.enabled }}
+        - name: OTEL_SERVICE_NAME
+          value: {{ printf "%s-%s" $root.Values.tracing.serviceName $def.name | quote }}
+        {{- end }}
+        {{- if eq $def.type "worker" }}
+        - name: WORKER_METRICS_PORT
+          value: {{ $port | quote }}
+        {{- end }}
+        {{- if eq $def.name "alert-monitor" }}
+        - name: ALERT_MONITOR_FLEET_SCOPE
+          value: {{ dig "scope" "fleet" false $c | toString | quote }}
+        - name: ALERT_MONITOR_VEHICLE_IDS
+          value: {{ dig "scope" "vehicleIds" "" $c | toString | quote }}
+        {{- end }}
+        {{- with $c.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $c.probes }}
+      {{- if and .startup (ne (toString (dig "enabled" true .startup)) "false") }}
+      startupProbe:
+        {{- include "fleetpulse.probe" (dict "probe" .startup "port" $portName "host" $host) | nindent 8 }}
+      {{- end }}
+      {{- if and .liveness (ne (toString (dig "enabled" true .liveness)) "false") }}
+      livenessProbe:
+        {{- include "fleetpulse.probe" (dict "probe" .liveness "port" $portName "host" $host) | nindent 8 }}
+      {{- end }}
+      {{- if and .readiness (ne (toString (dig "enabled" true .readiness)) "false") }}
+      readinessProbe:
+        {{- include "fleetpulse.probe" (dict "probe" .readiness "port" $portName "host" $host) | nindent 8 }}
+      {{- end }}
+      {{- end }}
+      {{- if and (eq $def.type "api") $c.preStopSleepSeconds }}
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sleep", {{ $c.preStopSleepSeconds | toString | quote }}]
+      {{- end }}
+      resources:
+        {{- toYaml $c.resources | nindent 8 }}
+      securityContext:
+        {{- toYaml $root.Values.containerSecurityContext | nindent 8 }}
+      volumeMounts:
+        {{- include "fleetpulse.tmpVolumeMount" $root | nindent 8 }}
+  volumes:
+    {{- include "fleetpulse.tmpVolume" $root | nindent 4 }}
+  {{- with $c.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $c.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $c.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if and $c.topologySpread $c.topologySpread.enabled }}
+  topologySpreadConstraints:
+    - maxSkew: {{ $c.topologySpread.maxSkew | default 1 }}
+      topologyKey: {{ $c.topologySpread.topologyKey | default "kubernetes.io/hostname" }}
+      whenUnsatisfiable: {{ $c.topologySpread.whenUnsatisfiable | default "ScheduleAnyway" }}
+      labelSelector:
+        matchLabels:
+          {{- include "fleetpulse.componentSelectorLabels" (dict "root" $root "name" $def.name) | nindent 10 }}
+  {{- end }}
+{{- end -}}

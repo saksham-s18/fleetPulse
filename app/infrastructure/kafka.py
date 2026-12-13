@@ -27,6 +27,12 @@ from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from aiokafka.errors import KafkaError, TopicAlreadyExistsError
 
 from app.core.context import KAFKA_CORRELATION_HEADER, get_correlation_id
+from app.observability.tracing import (
+    SpanKind,
+    inject_trace_headers,
+    kafka_attributes,
+    start_span,
+)
 from app.schemas.gps import GpsEvent
 from app.services.gps_publisher import GpsPublishError
 
@@ -158,22 +164,43 @@ class KafkaGpsEventPublisher:
         # consumers' log lines can be tied back to it. It is a header, never part
         # of the payload, so the event contract is unchanged.
         correlation_id = get_correlation_id()
-        extra: dict[str, list[tuple[str, bytes]]] = (
-            {"headers": [(KAFKA_CORRELATION_HEADER, correlation_id.encode("ascii"))]}
-            if correlation_id is not None
-            else {}
-        )
-        try:
-            # aiokafka retries retriable errors forever, so cap the total
-            # acknowledgement wait: a downed broker must yield 503, not hang.
-            await asyncio.wait_for(
-                self._producer.send_and_wait(self._topic, value=payload, key=key, **extra),
-                timeout=self._delivery_timeout_seconds,
+        with start_span(
+            f"send {self._topic}",
+            kind=SpanKind.PRODUCER,
+            attributes={
+                **kafka_attributes(operation="send", topic=self._topic),
+                "fleetpulse.event_id": str(event.event_id),
+                "fleetpulse.vehicle_id": str(event.vehicle_id),
+            },
+        ) as span:
+            headers = (
+                [(KAFKA_CORRELATION_HEADER, correlation_id.encode("ascii"))]
+                if correlation_id is not None
+                else []
             )
-        except (TimeoutError, KafkaError, OSError) as exc:
-            # Server-side only: the exception chain keeps broker details for
-            # logs while the API returns a generic 503 envelope.
-            raise GpsPublishError(f"Kafka delivery failed for GPS event {event.event_id}") from exc
+            # W3C trace context of this producer span: the consumers continue
+            # the same trace (nothing is added while tracing is disabled).
+            headers = inject_trace_headers(headers)
+            extra: dict[str, list[tuple[str, bytes]]] = {"headers": headers} if headers else {}
+            try:
+                # aiokafka retries retriable errors forever, so cap the total
+                # acknowledgement wait: a downed broker must yield 503, not hang.
+                metadata = await asyncio.wait_for(
+                    self._producer.send_and_wait(self._topic, value=payload, key=key, **extra),
+                    timeout=self._delivery_timeout_seconds,
+                )
+            except (TimeoutError, KafkaError, OSError) as exc:
+                # Server-side only: the exception chain keeps broker details for
+                # logs while the API returns a generic 503 envelope.
+                raise GpsPublishError(
+                    f"Kafka delivery failed for GPS event {event.event_id}"
+                ) from exc
+            partition = getattr(metadata, "partition", None)
+            offset = getattr(metadata, "offset", None)
+            if isinstance(partition, int):
+                span.set_attribute("messaging.destination.partition.id", str(partition))
+            if isinstance(offset, int):
+                span.set_attribute("messaging.kafka.offset", offset)
 
     async def close(self) -> None:
         """Stop the producer; safe to call more than once."""

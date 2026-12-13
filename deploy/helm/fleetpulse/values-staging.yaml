@@ -1,0 +1,72 @@
+# Staging: production-like configuration at reduced scale.
+# Requires: Secret `fleetpulse-secrets` (see deploy/README.md) and real
+# PostgreSQL / Kafka / Redis endpoints below.
+
+image:
+  # Pin an immutable tag (or image.digest) per deployment.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+secret:
+  existingSecret: fleetpulse-secrets
+
+kafka:
+  bootstrapServers: "kafka-bootstrap.kafka.svc.cluster.local:9092"
+  gpsPartitions: 3
+  gpsReplicationFactor: 3
+
+config:
+  APP_ENV: staging
+  LOG_LEVEL: INFO
+  LOG_FORMAT: json
+  # Explicit hosts only. The first entry is also the Host header of the API
+  # probes. Include the in-cluster Service name for internal callers.
+  ALLOWED_HOSTS: "fleetpulse-api.staging.example.internal,fleetpulse-api,fleetpulse-api.fleetpulse.svc,fleetpulse-api.fleetpulse.svc.cluster.local"
+
+api:
+  replicaCount: 2
+  topologySpread:
+    enabled: true
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+gpsWorker:
+  replicaCount: 2
+evaluationWorker:
+  replicaCount: 1
+
+alertMonitor:
+  enabled: true
+  scope:
+    # Staging data is synthetic but continuous; restrict to known test
+    # vehicles instead (vehicleIds) if the database holds stale fixtures.
+    fleet: true
+    vehicleIds: ""
+
+networkPolicy:
+  egress:
+    enabled: true
+    destinations:
+      postgresql:
+        cidrs: ["10.0.0.0/8"]
+        ports:
+          - port: 5432
+            protocol: TCP
+      kafka:
+        to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kafka
+        ports:
+          - port: 9092
+            protocol: TCP
+      redis:
+        cidrs: ["10.0.0.0/8"]
+        ports:
+          - port: 6379
+            protocol: TCP

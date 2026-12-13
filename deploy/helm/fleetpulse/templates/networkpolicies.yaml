@@ -1,0 +1,111 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+# Default deny: every pod of this release (API, workers, migration Job) accepts
+# no ingress unless a policy below allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fleetpulse.fullname" . }}-default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fleetpulse.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
+{{- $c := dict }}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
+{{- if and $c.enabled (or (and (eq $def.type "api") $np.ingress.api.from) $np.ingress.metrics.from) }}
+{{- $portName := include "fleetpulse.componentPortName" (dict "def" $def) }}
+---
+# {{ $def.name }}: ingress on its {{ $portName }} port only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" (printf "%s-ingress" $def.name)) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" $ "name" $def.name) | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if and (eq $def.type "api") $np.ingress.api.from }}
+    # API clients (ingress controller, gateways, ...).
+    - from:
+        {{- toYaml $np.ingress.api.from | nindent 8 }}
+      ports:
+        - port: {{ $portName }}
+          protocol: TCP
+    {{- end }}
+    {{- if $np.ingress.metrics.from }}
+    # Prometheus scraping (/metrics).
+    - from:
+        {{- toYaml $np.ingress.metrics.from | nindent 8 }}
+      ports:
+        - port: {{ $portName }}
+          protocol: TCP
+    {{- end }}
+{{- end }}
+{{- end }}
+
+{{- if $np.egress.enabled }}
+{{- $dests := $np.egress.destinations }}
+{{- $egressTargets := list }}
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
+{{- $c := dict }}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
+{{- if $c.enabled }}
+{{- $egressTargets = append $egressTargets (dict "name" $def.name "deps" $def.deps) }}
+{{- end }}
+{{- end }}
+{{- if .Values.migrations.enabled }}
+{{- $egressTargets = append $egressTargets (dict "name" "migrations" "deps" (list "postgresql")) }}
+{{- end }}
+{{- range $t := $egressTargets }}
+{{- $deps := $t.deps }}
+{{- if $.Values.tracing.enabled }}{{ $deps = append $deps "otlp" }}{{ end }}
+---
+# {{ $t.name }}: egress to DNS and {{ join ", " $deps }} only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" (printf "%s-egress" $t.name)) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $t.name) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" $ "name" $t.name) | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - {{- with $np.egress.dns.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        {{- toYaml $np.egress.dns.ports | nindent 8 }}
+    {{- range $dep := $deps }}
+    {{- $d := index $dests $dep | default dict }}
+    {{- $peers := list }}
+    {{- range $cidr := ($d.cidrs | default list) }}{{ $peers = append $peers (dict "ipBlock" (dict "cidr" $cidr)) }}{{ end }}
+    {{- range $peer := ($d.to | default list) }}{{ $peers = append $peers $peer }}{{ end }}
+    # {{ $dep }}
+    - {{- with $peers }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        {{- toYaml (required (printf "networkPolicy.egress.destinations.%s.ports is required" $dep) $d.ports) | nindent 8 }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

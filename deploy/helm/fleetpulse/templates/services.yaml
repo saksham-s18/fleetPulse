@@ -1,0 +1,51 @@
+{{- /*
+API: ClusterIP Service on port 8000 (also serves /metrics).
+Workers: one headless metrics Service each (no client traffic, only scraping).
+*/ -}}
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
+{{- $c := dict }}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
+{{- if $c.enabled }}
+{{- $port := include "fleetpulse.componentPort" (dict "def" $def "c" $c) }}
+{{- $portName := include "fleetpulse.componentPortName" (dict "def" $def) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  {{- if eq $def.type "api" }}
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" $def.name) }}
+  {{- else }}
+  name: {{ include "fleetpulse.componentFullname" (dict "root" $ "name" (printf "%s-metrics" $def.name)) }}
+  {{- end }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
+  {{- $annotations := dict }}
+  {{- if $.Values.metrics.serviceAnnotations }}
+  {{- $_ := set $annotations "prometheus.io/scrape" "true" }}
+  {{- $_ := set $annotations "prometheus.io/port" (toString $port) }}
+  {{- $_ := set $annotations "prometheus.io/path" "/metrics" }}
+  {{- end }}
+  {{- if eq $def.type "api" }}
+  {{- range $k, $v := $c.service.annotations }}{{ $_ := set $annotations $k $v }}{{ end }}
+  {{- end }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if eq $def.type "api" }}
+  type: {{ $c.service.type }}
+  {{- else }}
+  type: ClusterIP
+  clusterIP: None
+  {{- end }}
+  selector:
+    {{- include "fleetpulse.componentSelectorLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
+  ports:
+    - name: {{ $portName }}
+      port: {{ if eq $def.type "api" }}{{ $c.service.port }}{{ else }}{{ $port }}{{ end }}
+      targetPort: {{ $portName }}
+      protocol: TCP
+{{- end }}
+{{- end }}
