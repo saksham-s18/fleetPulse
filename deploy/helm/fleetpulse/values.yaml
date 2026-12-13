@@ -1,0 +1,474 @@
+# Default values for the FleetPulse chart.
+#
+# Environment overrides: values-dev.yaml, values-staging.yaml,
+# values-production.yaml (and deploy/kind/values-kind.yaml for local Kind).
+# See deploy/README.md for the full operations guide.
+
+nameOverride: ""
+fullnameOverride: ""
+# Extra labels added to every resource.
+commonLabels: {}
+
+image:
+  repository: fleetpulse
+  # Defaults to the chart appVersion when empty.
+  tag: ""
+  # When set (sha256:...), the image is pulled by digest and `tag` is ignored.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  # Defaults to the release fullname.
+  name: ""
+  annotations: {}
+  # FleetPulse never calls the Kubernetes API: no token is mounted into pods.
+  automountServiceAccountToken: false
+
+# ---------------------------------------------------------------------------
+# Secrets. The chart NEVER contains real credentials. Every pod loads the keys
+# of `secret.existingSecret` as environment variables (envFrom) and, in
+# addition, references `secret.requiredKeys` explicitly so a missing key stops
+# the pod with a clear CreateContainerConfigError instead of a late crash.
+#
+# Expected keys:
+#   DATABASE_URL                   (required) postgresql+asyncpg://user:pass@host:5432/db
+#   REDIS_URL                      (required) redis://[:password@]host:6379/0
+#   AUTH_JWT_SECRET                (required) >= 32 random characters
+#   INTERNAL_SERVICE_TOKEN         (optional) >= 32 characters
+#   METRICS_AUTH_TOKEN             (optional) >= 16 characters
+#   AUTH_BOOTSTRAP_ADMIN_EMAIL     (optional, together with the password)
+#   AUTH_BOOTSTRAP_ADMIN_PASSWORD  (optional)
+# Create it out of band (External Secrets, Sealed Secrets, Vault, or
+# `kubectl create secret generic`); see deploy/README.md.
+# ---------------------------------------------------------------------------
+secret:
+  existingSecret: fleetpulse-secrets
+  requiredKeys:
+    - DATABASE_URL
+    - REDIS_URL
+    - AUTH_JWT_SECRET
+  # DEV ONLY. When true the chart renders a Secret named `existingSecret` from
+  # `stringData` below. Values then live in a values file or --set flags and in
+  # the Helm release record: never enable this for staging or production. The
+  # Secret is rendered as a pre-install/pre-upgrade hook so the migration hook
+  # can use it; Helm therefore does not delete it on uninstall.
+  create: false
+  stringData: {}
+
+# ---------------------------------------------------------------------------
+# Kafka. Feeds the ConfigMap and the KEDA ScaledObjects so both always agree.
+# ---------------------------------------------------------------------------
+kafka:
+  bootstrapServers: "kafka:9092"
+  gpsTopic: gps.events
+  # Partition count of gps.events. A consumer group can never use more active
+  # consumers than partitions, so KEDA maxReplicaCount is capped by this value
+  # (the chart fails to render otherwise).
+  gpsPartitions: 3
+  gpsReplicationFactor: 1
+  gpsConsumerGroupId: fleetpulse-gps-processors
+  evaluationConsumerGroupId: fleetpulse-evaluation
+
+# OpenTelemetry tracing (off by default). OTEL_SERVICE_NAME is set per
+# component as "<serviceName>-<component>", e.g. fleetpulse-gps-worker.
+tracing:
+  enabled: false
+  serviceName: fleetpulse
+  # OTLP/HTTP collector endpoint, e.g. http://otel-collector.observability:4318
+  otlpEndpoint: ""
+  # Parent-based ratio sampler, 0..1.
+  samplerRatio: "0.1"
+
+# Data retention (application setting RETENTION_ENABLED). The worker that
+# applies it is `retentionWorker` below and is deployed separately.
+retention:
+  enabled: false
+  # Additional RETENTION_* settings, e.g. RETENTION_TELEMETRY_DAYS: "90".
+  config: {}
+
+# Any other non-secret setting, as ENVIRONMENT_NAME: "value" (strings).
+# Rendered into the ConfigMap. Secret keys (DATABASE_URL, REDIS_URL,
+# AUTH_JWT_SECRET, ...) are rejected here at render time.
+config:
+  APP_ENV: development
+  LOG_LEVEL: INFO
+  LOG_FORMAT: text
+  # Comma separated. "*" is refused by the app in staging/production.
+  ALLOWED_HOSTS: "*"
+  METRICS_ENABLED: "true"
+  KAFKA_ENABLED: "true"
+  REDIS_ENABLED: "true"
+  AUTH_ENABLED: "true"
+
+# ---------------------------------------------------------------------------
+# Pod / container security (applied to every workload, including migrations).
+# ---------------------------------------------------------------------------
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: ["ALL"]
+# The root filesystem is read-only; /tmp is a small in-memory-backed emptyDir.
+tmpVolume:
+  sizeLimit: 64Mi
+
+# Prometheus annotations (prometheus.io/scrape, port, path) on the API
+# Service and the per-worker metrics Services.
+metrics:
+  serviceAnnotations: true
+  # Append "*.<release namespace>.pod.<clusterDomain>" to an explicit
+  # ALLOWED_HOSTS list so Prometheus can scrape each API pod by its pod DNS
+  # name (pod IPs are rejected by TrustedHost). Requires cluster DNS pod
+  # records ("pods insecure"/"pods verified", the CoreDNS default) and the
+  # relabelling in deploy/prometheus/scrape-config.yaml.
+  allowPodDnsHosts: true
+
+# Cluster DNS domain (pod DNS names above).
+clusterDomain: cluster.local
+
+# ---------------------------------------------------------------------------
+# API (uvicorn). Probes use port 8000: /health/live never touches the
+# database; /health/ready checks PostgreSQL and answers 503 when not ready.
+# ---------------------------------------------------------------------------
+api:
+  enabled: true
+  replicaCount: 2
+  command: ["uvicorn", "app.main:app", "--host", "0.0.0.0"]
+  # Extra arguments; the chart appends `--port <api.port>`.
+  args: ["--timeout-graceful-shutdown", "20"]
+  port: 8000
+  # Host header sent by kubelet probes. When ALLOWED_HOSTS is not "*", the
+  # app rejects other hosts with 400, so probes must send an allowed host.
+  # Empty = first ALLOWED_HOSTS entry (when it is not a wildcard).
+  probeHostHeader: ""
+  service:
+    type: ClusterIP
+    port: 8000
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  probes:
+    startup:
+      path: /health/live
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 24
+    liveness:
+      path: /health/live
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      path: /health/ready
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+  # Delay before SIGTERM so endpoints/load balancers stop routing first.
+  preStopSleepSeconds: 5
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpread:
+    enabled: false
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+# ---------------------------------------------------------------------------
+# Defaults shared by every worker. A worker block below inherits each
+# top-level key it does not define (shallow: a worker that defines `probes`
+# replaces the whole probes block). Workers serve /metrics, /health/live and
+# /health/ready on metricsPort; the chart appends `--metrics-port <port>` and
+# sets WORKER_METRICS_HOST=0.0.0.0.
+# ---------------------------------------------------------------------------
+workerDefaults:
+  metricsPort: 9100
+  args: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  probes:
+    # The endpoint opens only after the worker connected to its backends
+    # (PostgreSQL, Kafka group join, Redis): allow up to 3 minutes.
+    startup:
+      path: /health/live
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 36
+    liveness:
+      path: /health/live
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 4
+    readiness:
+      path: /health/ready
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+  terminationGracePeriodSeconds: 60
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  pdb:
+    enabled: false
+    maxUnavailable: 1
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpread:
+    enabled: false
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+# Kafka consumer (group kafka.gpsConsumerGroupId): persistence + Redis
+# projection. Replicas split the partitions of gps.events; replicas beyond the
+# partition count sit idle.
+gpsWorker:
+  enabled: true
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.gps_worker"]
+  terminationGracePeriodSeconds: 60
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  keda:
+    enabled: true
+    minReplicaCount: 1
+    maxReplicaCount: 3
+    lagThreshold: "100"
+    activationLagThreshold: "10"
+
+# Kafka consumer (group kafka.evaluationConsumerGroupId): geofences and route
+# deviation. Its own group, so it receives every event independently.
+evaluationWorker:
+  enabled: true
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.evaluation_worker"]
+  terminationGracePeriodSeconds: 60
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  keda:
+    enabled: true
+    minReplicaCount: 1
+    maxReplicaCount: 3
+    lagThreshold: "100"
+    activationLagThreshold: "10"
+
+# Inactivity monitor: periodic PostgreSQL scan. Exactly one replica (two would
+# race on the same alerts); Recreate strategy so old and new never overlap.
+# The app refuses to start without a scope, so the chart requires one too:
+# scope.fleet=true (whole fleet) or scope.vehicleIds (comma separated UUIDs).
+alertMonitor:
+  enabled: false
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.alert_monitor"]
+  scope:
+    fleet: false
+    vehicleIds: ""
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: Recreate
+
+# Telemetry replay / projection rebuild jobs (PostgreSQL + Redis). Lease-based
+# job claiming: N replicas are safe, but they are not Kafka-driven.
+replayWorker:
+  enabled: true
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.replay_worker"]
+  terminationGracePeriodSeconds: 60
+
+# Dead-letter replay (PostgreSQL + Kafka producer). Lease-based.
+dlqReplayWorker:
+  enabled: true
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.dlq_replay_worker"]
+  terminationGracePeriodSeconds: 60
+
+# Data retention (PostgreSQL only). A database constraint allows one active
+# run, so it is a singleton (replicaCount 0 or 1, Recreate strategy).
+retentionWorker:
+  enabled: false
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.retention_worker"]
+  terminationGracePeriodSeconds: 120
+  strategy:
+    type: Recreate
+
+# ---------------------------------------------------------------------------
+# Alembic migrations: pre-install/pre-upgrade hook Job (`alembic upgrade head`)
+# with the same image and Secret. Settings are passed inline because the
+# release ConfigMap does not exist yet when a pre-install hook runs.
+# ---------------------------------------------------------------------------
+migrations:
+  enabled: true
+  command: ["alembic", "upgrade", "head"]
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  hookWeight: "-5"
+  deletePolicy: before-hook-creation,hook-succeeded
+  # Empty = the namespace `default` ServiceAccount (the release
+  # ServiceAccount is not created yet during pre-install). No token is mounted.
+  serviceAccountName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+
+# ---------------------------------------------------------------------------
+# KEDA (https://keda.sh). Off by default so the chart installs on clusters
+# without the KEDA CRDs. When on, ScaledObjects are created ONLY for the two
+# Kafka consumers whose `<component>.keda.enabled` is true, and their
+# Deployments omit `replicas` so Helm never fights the KEDA-managed HPA.
+# ---------------------------------------------------------------------------
+keda:
+  enabled: false
+  # With minReplicaCount >= 1 (enforced) the HPA drives scaling: it queries the
+  # lag metric every sync period (~15 s) and applies `behavior` below.
+  # pollingInterval only matters for activation / useCachedMetrics, and
+  # cooldownPeriod only for scale-to-zero (KEDA warns that both are "not
+  # relevant" here). They are kept for completeness.
+  pollingInterval: 15
+  cooldownPeriod: 300
+  # true: KEDA serves the HPA the lag cached at each pollingInterval instead of
+  # querying Kafka on every HPA request (less broker admin load).
+  useCachedMetrics: false
+  # Must match the consumers' auto_offset_reset ("earliest").
+  offsetResetPolicy: earliest
+  # Never scale above the number of partitions that actually have lag.
+  limitToPartitionsWithLag: "true"
+  # Optional TriggerAuthentication name (SASL/TLS brokers).
+  authenticationRef: ""
+  # Optional override of the bootstrap servers KEDA's operator uses (it runs in
+  # its own namespace and may need a fully-qualified name). Defaults to
+  # kafka.bootstrapServers.
+  bootstrapServers: ""
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      # Conservative: every scale event triggers a consumer-group rebalance.
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 300
+
+# ---------------------------------------------------------------------------
+# NetworkPolicies. Ingress is default-deny for every pod of the release; only
+# the API port and the metrics ports are opened to the peers listed below.
+# kubectl port-forward and kubelet probes are not affected.
+# ---------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  ingress:
+    # Who may call the API (port api.port). Standard NetworkPolicy peers.
+    api:
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+    # Who may scrape metrics (API port + worker metrics ports).
+    metrics:
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+  # Egress least privilege, per component (each one only reaches the
+  # backends it uses). Off by default because destinations are environment
+  # specific. NetworkPolicy matches pod IPs after Service DNAT: list backend
+  # pod/endpoint CIDRs (or selectors for in-cluster backends), not ClusterIPs.
+  # A destination with neither `cidrs` nor `to` allows its ports to anywhere.
+  egress:
+    enabled: false
+    dns:
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    destinations:
+      postgresql:
+        cidrs: []
+        to: []
+        ports:
+          - port: 5432
+            protocol: TCP
+      kafka:
+        cidrs: []
+        to: []
+        ports:
+          - port: 9092
+            protocol: TCP
+      redis:
+        cidrs: []
+        to: []
+        ports:
+          - port: 6379
+            protocol: TCP
+      # Only used when tracing.enabled.
+      otlp:
+        cidrs: []
+        to: []
+        ports:
+          - port: 4317
+            protocol: TCP
+          - port: 4318
+            protocol: TCP

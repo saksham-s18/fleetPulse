@@ -1,0 +1,16 @@
+# Local Kind cluster for FleetPulse (dev only).
+#   kind create cluster --name fleetpulse --config deploy/kind/kind-config.yaml
+# kubectl context: kind-fleetpulse. Every script passes that context explicitly
+# so no other cluster (e.g. docker-desktop) is ever touched.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: fleetpulse
+networking:
+  # kindnet enforces NetworkPolicy (kind >= v0.24), so the chart's policies
+  # are exercised for real.
+  disableDefaultCNI: false
+nodes:
+  - role: control-plane
+  # Optional second node, e.g. to try topologySpread / PDB behaviour during
+  # `kubectl drain`. Uncomment before creating the cluster.
+  # - role: worker

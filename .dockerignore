@@ -1,0 +1,28 @@
+# Allow-list build context: ignore everything, then re-include only what the
+# Dockerfile needs. New files (scratch code, credentials, data dumps) therefore
+# never reach the Docker daemon by accident.
+*
+
+!pyproject.toml
+!README.md
+!app/
+!alembic/
+!alembic.ini
+
+# Re-exclude anything unwanted *inside* the allowed paths (later rules win).
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+
+# Secrets and local environment: never part of an image, even if moved into
+# an allowed directory.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+
+# Explicitly listed for readers (already excluded by the leading `*`):
+# .git/ .github/ .venv/ venv/ tests/ simulator/ ops/ deploy/ *.cpp
+# compose.yaml Dockerfile .dockerignore htmlcov/ coverage.xml

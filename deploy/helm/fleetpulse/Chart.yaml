@@ -1,0 +1,19 @@
+apiVersion: v2
+name: fleetpulse
+description: >-
+  FleetPulse real-time fleet intelligence platform: API, Kafka consumer workers,
+  lease-based maintenance workers and the Alembic migration hook.
+type: application
+# Chart version (bump on every chart change).
+version: 0.1.0
+# Default image tag when image.tag is empty.
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+keywords:
+  - fleet
+  - telemetry
+  - kafka
+  - fastapi
+# No chart dependencies: PostgreSQL, Kafka and Redis are external services
+# (managed offerings or separately operated clusters). deploy/kind/ installs
+# disposable dev-only copies for local testing.

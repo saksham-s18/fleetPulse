@@ -1,0 +1,16 @@
+FleetPulse {{ .Chart.AppVersion }} deployed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Image:   {{ include "fleetpulse.image" . }}
+Secret:  {{ .Values.secret.existingSecret }}{{ if .Values.secret.create }} (DEV ONLY: rendered by the chart){{ end }}
+KEDA:    {{ if .Values.keda.enabled }}enabled (gps-worker, evaluation-worker){{ else }}disabled (fixed replica counts){{ end }}
+
+Check the rollout:
+  kubectl -n {{ .Release.Namespace }} get deploy,pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+Reach the API locally:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fleetpulse.componentFullname" (dict "root" . "name" "api") }} 8000:{{ .Values.api.service.port }}
+  curl -H "Host: {{ include "fleetpulse.apiProbeHost" . | default "localhost" }}" http://127.0.0.1:8000/health/ready
+
+Worker health (example):
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "fleetpulse.componentFullname" (dict "root" . "name" "gps-worker") }} 9100:{{ .Values.workerDefaults.metricsPort }}
+  curl http://127.0.0.1:9100/health/ready
