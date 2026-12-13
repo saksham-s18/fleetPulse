@@ -13,12 +13,14 @@ from app.api.routes import (
     assignments,
     audit,
     auth,
+    dlq,
     drivers,
     geofences,
     health,
     locations,
     metrics,
     replay_jobs,
+    retention,
     root,
     shipments,
     users,
@@ -30,6 +32,7 @@ from app.infrastructure.database import create_engine, create_session_factory
 from app.infrastructure.kafka import KafkaGpsEventPublisher
 from app.infrastructure.redis import RedisClient, RedisUnavailableError
 from app.observability.http import ObservabilityMiddleware
+from app.observability.tracing import configure_tracing, shutdown_tracing
 from app.security.rate_limit import LoginRateLimiter
 from app.services.bootstrap import bootstrap_administrator
 from app.services.gps_publisher import (
@@ -55,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        tracer_provider = configure_tracing(resolved_settings, service_name="fleetpulse-api")
         engine = create_engine(resolved_settings)
         app.state.db_engine = engine
         session_factory = create_session_factory(engine)
@@ -130,6 +134,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await publisher.close()
             await engine.dispose()
             logger.info("Database engine disposed")
+            shutdown_tracing(tracer_provider)
 
     app = FastAPI(
         title=resolved_settings.app_name,
@@ -171,6 +176,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(alerts.router, prefix="/api/v1")
     app.include_router(geofences.router, prefix="/api/v1")
     app.include_router(replay_jobs.router, prefix="/api/v1")
+    app.include_router(dlq.router, prefix="/api/v1")
+    app.include_router(retention.router, prefix="/api/v1")
     if resolved_settings.metrics_enabled:
         app.include_router(metrics.router)
 

@@ -53,6 +53,112 @@ class ReplayJobStatus(StrEnum):
         }
 
 
+class DlqMessageStatus(StrEnum):
+    """Operational state of one durable dead-letter record."""
+
+    REGISTERED = "registered"
+    REPLAY_REQUESTED = "replay_requested"
+    REPLAYING = "replaying"
+    REPLAYED = "replayed"
+    REPLAY_FAILED = "replay_failed"
+    DISCARDED = "discarded"
+
+
+class DlqFailureCategory(StrEnum):
+    """Coarse, low-cardinality reason a message was quarantined."""
+
+    INVALID_MESSAGE = "invalid_message"
+    SCHEMA_VALIDATION = "schema_validation"
+    DATABASE = "database"
+    REDIS = "redis"
+    HANDLER = "handler"
+    EVALUATION = "evaluation"
+    UNKNOWN = "unknown"
+
+
+class DlqReplayStatus(StrEnum):
+    """Lifecycle of one controlled re-publication."""
+
+    REQUESTED = "requested"
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            DlqReplayStatus.PUBLISHED,
+            DlqReplayStatus.COMPLETED,
+            DlqReplayStatus.FAILED,
+            DlqReplayStatus.CANCELLED,
+        }
+
+    @property
+    def is_active(self) -> bool:
+        return self in {
+            DlqReplayStatus.REQUESTED,
+            DlqReplayStatus.PUBLISHING,
+            DlqReplayStatus.PROCESSING,
+        }
+
+
+class RetentionRunStatus(StrEnum):
+    """Lifecycle of one retention run (scheduled or manual, dry or real)."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            RetentionRunStatus.SUCCEEDED,
+            RetentionRunStatus.FAILED,
+            RetentionRunStatus.CANCELLED,
+        }
+
+
+class RetentionTrigger(StrEnum):
+    """Who asked for a retention run."""
+
+    SCHEDULED = "scheduled"
+    MANUAL = "manual"
+
+
+class RetentionPolicyName(StrEnum):
+    """Data sets governed by retention. Order is the execution order."""
+
+    GPS_TELEMETRY = "gps_telemetry"
+    ALERTS = "alerts"
+    AUDIT_EVENTS = "audit_events"
+    DLQ_MESSAGES = "dlq_messages"
+    REPLAY_JOBS = "replay_jobs"
+    RETENTION_RUNS = "retention_runs"
+
+
+class RetentionPolicyStatus(StrEnum):
+    """Progress of one policy inside one run."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    #: The per-run batch limit was reached; the next run continues.
+    TRUNCATED = "truncated"
+    #: Skipped on purpose (an active replay still needs the data).
+    DEFERRED = "deferred"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def is_final(self) -> bool:
+        return self not in {RetentionPolicyStatus.PENDING, RetentionPolicyStatus.RUNNING}
+
+
 class GeofenceShape(StrEnum):
     """Geometry kinds a geofence can have."""
 

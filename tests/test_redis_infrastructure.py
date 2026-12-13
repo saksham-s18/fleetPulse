@@ -48,7 +48,7 @@ def test_settings_defaults_and_prefix_validation(monkeypatch: pytest.MonkeyPatch
     settings = Settings(_env_file=None)
 
     assert settings.redis_enabled is True
-    assert settings.redis_url.get_secret_value() == "redis://localhost:6379/0"
+    assert settings.redis_url.get_secret_value() == "redis://localhost:6380/0"
     assert settings.redis_key_prefix == "fleetpulse"
     assert settings.redis_connect_timeout_seconds > 0
     assert settings.redis_socket_timeout_seconds > 0

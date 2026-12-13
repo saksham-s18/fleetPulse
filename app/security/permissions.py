@@ -38,6 +38,12 @@ class Permission(StrEnum):
     ALERT_RESOLVE = "alert:resolve"
     REPLAY_READ = "replay:read"
     REPLAY_WRITE = "replay:write"
+    DLQ_READ = "dlq:read"
+    DLQ_INSPECT_PAYLOAD = "dlq:inspect_payload"
+    DLQ_REPLAY = "dlq:replay"
+    DLQ_MANAGE = "dlq:manage"
+    RETENTION_READ = "retention:read"
+    RETENTION_EXECUTE = "retention:execute"
     USER_READ = "user:read"
     USER_MANAGE = "user:manage"
     AUDIT_READ = "audit:read"
@@ -72,8 +78,20 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         Permission.USER_MANAGE,
         Permission.AUDIT_READ,
         Permission.GPS_INGEST,
+        Permission.DLQ_READ,
+        Permission.DLQ_MANAGE,
+        # Retention deletes history: only administrators may see or run it.
+        Permission.RETENTION_READ,
+        Permission.RETENTION_EXECUTE,
     },
-    Role.REPLAY_OPERATOR: VIEWER_PERMISSIONS | {Permission.REPLAY_READ, Permission.REPLAY_WRITE},
+    Role.REPLAY_OPERATOR: VIEWER_PERMISSIONS
+    | {
+        Permission.REPLAY_READ,
+        Permission.REPLAY_WRITE,
+        Permission.DLQ_READ,
+        Permission.DLQ_INSPECT_PAYLOAD,
+        Permission.DLQ_REPLAY,
+    },
 }
 
 #: Permissions available to a trusted machine client authenticated with the

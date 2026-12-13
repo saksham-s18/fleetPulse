@@ -31,12 +31,20 @@ from datetime import UTC, datetime
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, OffsetAndMetadata, TopicPartition
-from aiokafka.errors import CommitFailedError, KafkaError
+from aiokafka.errors import CommitFailedError, IllegalStateError, KafkaError
 
 from app.infrastructure.kafka import ensure_topic
-from app.observability.metrics import CONSUMER_LAG
+from app.observability.metrics import CONSUMER_LAG, DLQ_REGISTRY_DEGRADED
+from app.observability.tracing import (
+    SpanKind,
+    inject_trace_headers,
+    kafka_attributes,
+    start_span,
+)
+from app.services.dlq_registry import DlqRegistrar
 from app.services.gps_consumer import (
     DeadLetterPublishError,
+    DeadLetterReceipt,
     DeadLetterRecord,
     GpsConsumeOutcome,
     GpsConsumerError,
@@ -218,6 +226,21 @@ class KafkaGpsConsumer:
                 "Offset commit rejected for %s; the record may be redelivered",
                 topic_partition,
             )
+        except IllegalStateError:
+            # The partition was revoked by a rebalance while the record was
+            # being processed (aiokafka refuses to commit an unassigned
+            # partition). Same outcome as a rejected commit: the new owner
+            # redelivers the record and the idempotent handlers absorb it.
+            # Treating it as fatal made every scale-out restart the worker.
+            if topic_partition in self._consumer.assignment():
+                raise GpsConsumerError(
+                    f"Kafka offset commit failed for {topic_partition}"
+                ) from None
+            logger.warning(
+                "Partition %s was revoked before its offset could be committed; "
+                "the record may be redelivered to the new owner",
+                topic_partition,
+            )
         except (TimeoutError, KafkaError, OSError) as exc:
             raise GpsConsumerError(f"Kafka offset commit failed for {topic_partition}") from exc
 
@@ -303,6 +326,9 @@ class KafkaDeadLetterPublisher:
         partitions: int,
         replication_factor: int,
         delivery_timeout_seconds: float,
+        registry: DlqRegistrar | None = None,
+        consumer_name: str = "gps",
+        consumer_group: str | None = None,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -314,12 +340,17 @@ class KafkaDeadLetterPublisher:
             raise ValueError("replication_factor must be at least 1")
         if delivery_timeout_seconds <= 0:
             raise ValueError("delivery_timeout_seconds must be positive")
+        if registry is not None and (not consumer_name or not consumer_group):
+            raise ValueError("a registry requires a consumer name and group")
 
         self._bootstrap_servers = bootstrap_servers
         self._topic = topic
         self._partitions = partitions
         self._replication_factor = replication_factor
         self._delivery_timeout_seconds = delivery_timeout_seconds
+        self._registry = registry
+        self._consumer_name = consumer_name
+        self._consumer_group = consumer_group
         self._started = False
         self._closed = False
         self._producer_started = False
@@ -358,27 +389,95 @@ class KafkaDeadLetterPublisher:
         self._started = True
         logger.info("Dead-letter publisher started for topic %s", self._topic)
 
-    async def publish(self, record: DeadLetterRecord) -> None:
-        """Publish one quarantine envelope and wait for broker acknowledgement."""
+    async def publish(self, record: DeadLetterRecord) -> DeadLetterReceipt | None:
+        """Publish one quarantine envelope and wait for broker acknowledgement.
+
+        When a registry is configured it is written first and updated with the
+        acknowledged DLQ coordinates afterwards. The registry is an inspection
+        aid, not the durability boundary: if PostgreSQL is unavailable (often
+        the very failure that produced this record) the envelope is still
+        published and acknowledged so the consumer is not wedged. The failed
+        registry write is counted and logged, and the Kafka envelope remains
+        the durable copy.
+        """
         if not self._started:
             raise DeadLetterPublishError("dead-letter publisher is not started")
 
-        envelope = self._envelope(record)
+        message_id = None
+        if self._registry is not None:
+            assert self._consumer_group is not None  # validated in __init__
+            try:
+                message_id = await self._registry.record_pending(
+                    record,
+                    consumer=self._consumer_name,
+                    consumer_group=self._consumer_group,
+                )
+            except Exception as exc:
+                DLQ_REGISTRY_DEGRADED.labels(self._consumer_name, "pending").inc()
+                logger.warning(
+                    "DLQ registry unavailable (%s) before publication for %s[%d]@%d; "
+                    "publishing the envelope without registry metadata",
+                    type(exc).__name__,
+                    record.topic,
+                    record.partition,
+                    record.offset,
+                )
+
+        envelope = self._envelope(
+            record,
+            message_id=message_id,
+            consumer=self._consumer_name,
+            consumer_group=self._consumer_group,
+        )
         try:
-            # aiokafka retries retriable errors indefinitely; cap the total wait.
-            await asyncio.wait_for(
-                self._producer.send_and_wait(
-                    self._topic,
-                    value=envelope,
-                    key=record.key,
-                ),
-                timeout=self._delivery_timeout_seconds,
-            )
+            with start_span(
+                f"send {self._topic}",
+                kind=SpanKind.PRODUCER,
+                attributes={
+                    **kafka_attributes(operation="send", topic=self._topic),
+                    "fleetpulse.dlq.message_id": str(message_id) if message_id else None,
+                    "fleetpulse.event_id": str(record.event_id) if record.event_id else None,
+                    "fleetpulse.dlq.error_type": record.error_type[:64],
+                },
+            ):
+                # Trace headers only while tracing is active (empty otherwise).
+                headers = inject_trace_headers()
+                extra: dict[str, Any] = {"headers": headers} if headers else {}
+                # aiokafka retries retriable errors indefinitely; cap the total wait.
+                metadata = await asyncio.wait_for(
+                    self._producer.send_and_wait(
+                        self._topic,
+                        value=envelope,
+                        key=record.key,
+                        **extra,
+                    ),
+                    timeout=self._delivery_timeout_seconds,
+                )
         except (TimeoutError, KafkaError, OSError) as exc:
+            if self._registry is not None and message_id is not None:
+                try:
+                    await self._registry.record_failure(message_id)
+                except Exception:
+                    DLQ_REGISTRY_DEGRADED.labels(self._consumer_name, "failure").inc()
+                    logger.warning("Could not update DLQ registry after a failed publication")
             raise DeadLetterPublishError(
                 f"dead-letter publication failed for "
                 f"{record.topic}[{record.partition}]@{record.offset}"
             ) from exc
+
+        receipt = _receipt(metadata, self._topic)
+        if self._registry is not None and message_id is not None:
+            try:
+                await self._registry.record_published(message_id, receipt)
+            except Exception as exc:
+                DLQ_REGISTRY_DEGRADED.labels(self._consumer_name, "coordinates").inc()
+                logger.warning(
+                    "DLQ envelope published but registry coordinates could not be "
+                    "stored for message %s (%s)",
+                    message_id,
+                    type(exc).__name__,
+                )
+        return receipt
 
     async def close(self) -> None:
         """Stop the producer; safe to call more than once."""
@@ -395,10 +494,28 @@ class KafkaDeadLetterPublisher:
             logger.warning("Dead-letter producer stopped with errors")
 
     @staticmethod
-    def _envelope(record: DeadLetterRecord) -> bytes:
+    def _envelope(
+        record: DeadLetterRecord,
+        *,
+        message_id: object | None = None,
+        consumer: str | None = None,
+        consumer_group: str | None = None,
+    ) -> bytes:
+        """Serialise one quarantine envelope.
+
+        ``dlq_message_id``, ``consumer``, ``consumer_group`` and the replay
+        lineage/trace fields are additive: older envelopes simply do not have
+        them, and all original
+        payload/coordinate fields are unchanged. The registry id is *not* the
+        event id — distinct Kafka records may legitimately carry the same
+        event id.
+        """
         payload, payload_encoding = _encode_bytes(record.payload)
         original_key, original_key_encoding = _encode_bytes(record.key)
         envelope = {
+            "dlq_message_id": str(message_id) if message_id is not None else None,
+            "consumer": consumer,
+            "consumer_group": consumer_group,
             "original_topic": record.topic,
             "original_partition": record.partition,
             "original_offset": record.offset,
@@ -406,6 +523,12 @@ class KafkaDeadLetterPublisher:
             "original_key": original_key,
             "original_key_encoding": original_key_encoding,
             "event_id": str(record.event_id) if record.event_id is not None else None,
+            "attempts": max(1, record.attempts),
+            "replay_of_message_id": (
+                str(record.replay_of_message_id) if record.replay_of_message_id else None
+            ),
+            "replay_id": str(record.replay_id) if record.replay_id else None,
+            "trace_parent": record.trace_parent,
             "payload": payload,
             "payload_encoding": payload_encoding,
             "error": {
@@ -415,6 +538,23 @@ class KafkaDeadLetterPublisher:
             "quarantined_at": datetime.now(UTC).isoformat(),
         }
         return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _receipt(metadata: object | None, topic: str) -> DeadLetterReceipt | None:
+    """Build a receipt from aiokafka metadata, tolerating test doubles."""
+    partition = getattr(metadata, "partition", None)
+    offset = getattr(metadata, "offset", None)
+    timestamp = getattr(metadata, "timestamp", None)
+    if not isinstance(partition, int) or not isinstance(offset, int):
+        # A fake producer returns ``None``; the registry then keeps the row
+        # without invented DLQ coordinates.
+        return None
+    return DeadLetterReceipt(
+        topic=topic,
+        partition=partition,
+        offset=offset,
+        timestamp_ms=timestamp if isinstance(timestamp, int) else None,
+    )
 
 
 def _encode_bytes(value: bytes | None) -> tuple[str | None, str | None]:

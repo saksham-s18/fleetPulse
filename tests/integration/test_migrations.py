@@ -8,7 +8,7 @@ import asyncio
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -31,6 +31,10 @@ BASELINE_REVISION = "05a337c43e7f"
 TELEMETRY_REVISION = "9f1e4b60af2e"
 ALERTS_REVISION = "f6d3a0b25c89"
 AUTH_REVISION = "a1b7c4d92e30"
+DLQ_REVISION = "b7e3c9f14d20"
+DLQ_METADATA_REVISION = "c8f2a1d90e44"
+LINEAGE_REVISION = "d9a3e6b17c52"
+RETENTION_REVISION = "e4f7a2c95d18"
 
 
 def admin_url(database_url: URL) -> URL:
@@ -105,6 +109,39 @@ def existing_table_columns(columns: Mapping[str, list[str]]) -> dict[str, list[s
 
 
 AUTH_TABLES = {"users", "user_roles", "refresh_tokens", "audit_events"}
+DLQ_TABLES = {"dlq_messages", "dlq_replays"}
+RETENTION_TABLES = {"retention_runs", "retention_run_policies", "gps_telemetry_archive"}
+
+
+async def seed_vehicle(database_dsn: str) -> str:
+    """Insert one pre-existing vehicle to prove the DLQ migration keeps data."""
+    vehicle_id = uuid4()
+    registration = f"MIG-{vehicle_id.hex[:8]}"
+    connection = await asyncpg.connect(database_dsn)
+    try:
+        await connection.execute(
+            """
+            INSERT INTO vehicles
+                (id, registration_number, vehicle_type, status)
+            VALUES ($1, $2, 'van', 'active')
+            """,
+            vehicle_id,
+            registration,
+        )
+    finally:
+        await connection.close()
+    return registration
+
+
+async def vehicle_exists(database_dsn: str, registration: str) -> bool:
+    connection = await asyncpg.connect(database_dsn)
+    try:
+        row = await connection.fetchrow(
+            "SELECT 1 FROM vehicles WHERE registration_number = $1", registration
+        )
+    finally:
+        await connection.close()
+    return row is not None
 
 
 def seed_legacy_alert(database_dsn: str) -> tuple[str, str]:
@@ -209,6 +246,71 @@ def authenticated_alert_columns(
 def table_columns(database_dsn: str, table: str) -> set[str]:
     columns = asyncio.run(column_map(database_dsn))
     return set(columns.get(table, []))
+
+
+def seed_legacy_dlq_message(database_dsn: str) -> str:
+    """Insert a DLQ row at the pre-metadata revision to prove the backfill."""
+    message_id = uuid4()
+
+    async def _seed() -> None:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            await connection.execute(
+                """
+                INSERT INTO dlq_messages
+                    (id, consumer, consumer_group, original_topic,
+                     original_partition, original_offset, failure_category,
+                     error_type, error_message, payload_size, status,
+                     replay_count, quarantined_at)
+                VALUES ($1, 'gps', 'legacy-dlq-group', 'gps.events', 0, 42,
+                        'handler', 'handler_error', 'legacy failure', 0,
+                        'registered', 0, now() - interval '1 hour')
+                """,
+                message_id,
+            )
+        finally:
+            await connection.close()
+
+    asyncio.run(_seed())
+    return str(message_id)
+
+
+def dlq_metadata(database_dsn: str, message_id: str) -> dict[str, object]:
+    async def _read() -> dict[str, object]:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            row = await connection.fetchrow(
+                """
+                SELECT attempts, failure_count, last_failure_at, quarantined_at
+                FROM dlq_messages WHERE id = $1
+                """,
+                UUID(message_id),
+            )
+        finally:
+            await connection.close()
+        assert row is not None
+        return {
+            "attempts": row["attempts"],
+            "failure_count": row["failure_count"],
+            "last_failure_at": row["last_failure_at"],
+            "quarantined_at": row["quarantined_at"],
+        }
+
+    return asyncio.run(_read())
+
+
+def dlq_message_exists(database_dsn: str, message_id: str) -> bool:
+    async def _read() -> bool:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT 1 FROM dlq_messages WHERE id = $1", UUID(message_id)
+            )
+        finally:
+            await connection.close()
+        return row is not None
+
+    return asyncio.run(_read())
 
 
 def test_gps_telemetry_migration_upgrade_downgrade_reupgrade() -> None:
@@ -317,6 +419,289 @@ def test_auth_rbac_audit_migration_preserves_alert_history() -> None:
         command.upgrade(alembic_config, AUTH_REVISION)
         assert asyncio.run(table_names(temporary_dsn)) >= AUTH_TABLES
         assert legacy_alert_values(temporary_dsn, alert_id, transition_id) == before
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+def test_dlq_registry_migration_upgrade_downgrade_reupgrade() -> None:
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_dlq_migration_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_dsn = dsn(temporary_url)
+    temporary_database_url = temporary_url.render_as_string(hide_password=False)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_database_url
+    get_settings.cache_clear()
+
+    try:
+        command.upgrade(alembic_config, AUTH_REVISION)
+        auth_tables = asyncio.run(table_names(temporary_dsn))
+        assert not (DLQ_TABLES & auth_tables)
+        registration = asyncio.run(seed_vehicle(temporary_dsn))
+
+        command.upgrade(alembic_config, DLQ_REVISION)
+        base_tables = asyncio.run(table_names(temporary_dsn))
+        assert base_tables >= DLQ_TABLES
+        assert asyncio.run(vehicle_exists(temporary_dsn, registration))
+        base_columns = asyncio.run(column_map(temporary_dsn))
+        assert "attempts" not in base_columns["dlq_messages"]
+        assert "failure_count" not in base_columns["dlq_messages"]
+        assert "last_failure_at" not in base_columns["dlq_messages"]
+        assert "correlation_id" not in base_columns["dlq_replays"]
+        legacy_id = seed_legacy_dlq_message(temporary_dsn)
+
+        command.upgrade(alembic_config, DLQ_METADATA_REVISION)
+        upgraded_tables = asyncio.run(table_names(temporary_dsn))
+        assert upgraded_tables == base_tables
+        assert asyncio.run(vehicle_exists(temporary_dsn, registration))
+        dlq_columns = asyncio.run(column_map(temporary_dsn))
+        assert {
+            "consumer_group",
+            "original_topic",
+            "original_partition",
+            "original_offset",
+            "failure_category",
+            "payload_stored",
+            "status",
+        } <= set(dlq_columns["dlq_messages"])
+        assert {
+            "attempts",
+            "failure_count",
+            "last_failure_at",
+        } <= set(dlq_columns["dlq_messages"])
+        assert {
+            "message_id",
+            "idempotency_key",
+            "status",
+            "attempts",
+            "locked_by",
+            "cancel_requested",
+            "correlation_id",
+        } <= set(dlq_columns["dlq_replays"])
+        # The additive migration backfills an existing row instead of dropping
+        # it: the first failure time is the original quarantine time.
+        backfilled = dlq_metadata(temporary_dsn, legacy_id)
+        assert backfilled["attempts"] == 1
+        assert backfilled["failure_count"] == 1
+        assert backfilled["last_failure_at"] == backfilled["quarantined_at"]
+
+        command.downgrade(alembic_config, DLQ_REVISION)
+        downgraded_columns = asyncio.run(column_map(temporary_dsn))
+        assert "attempts" not in downgraded_columns["dlq_messages"]
+        assert "failure_count" not in downgraded_columns["dlq_messages"]
+        assert "last_failure_at" not in downgraded_columns["dlq_messages"]
+        assert "correlation_id" not in downgraded_columns["dlq_replays"]
+        assert dlq_message_exists(temporary_dsn, legacy_id)
+
+        command.upgrade(alembic_config, DLQ_METADATA_REVISION)
+        reupgraded_tables = asyncio.run(table_names(temporary_dsn))
+        assert reupgraded_tables == upgraded_tables
+        assert asyncio.run(vehicle_exists(temporary_dsn, registration))
+        assert dlq_metadata(temporary_dsn, legacy_id)["attempts"] == 1
+
+        command.downgrade(alembic_config, AUTH_REVISION)
+        fully_downgraded_tables = asyncio.run(table_names(temporary_dsn))
+        assert not (DLQ_TABLES & fully_downgraded_tables)
+        assert reupgraded_tables - fully_downgraded_tables == DLQ_TABLES
+        assert asyncio.run(vehicle_exists(temporary_dsn, registration))
+
+        command.upgrade(alembic_config, "head")
+        fresh_head_tables = asyncio.run(table_names(temporary_dsn))
+        # Later revisions only add tables (retention); none is lost.
+        assert fresh_head_tables == reupgraded_tables | RETENTION_TABLES
+        assert asyncio.run(vehicle_exists(temporary_dsn, registration))
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+async def constraint_names(database_dsn: str, table: str) -> set[str]:
+    connection = await asyncpg.connect(database_dsn)
+    try:
+        rows = await connection.fetch(
+            "SELECT conname FROM pg_constraint WHERE conrelid = $1::regclass", table
+        )
+    finally:
+        await connection.close()
+    return {str(row["conname"]) for row in rows}
+
+
+async def index_names(database_dsn: str, table: str) -> set[str]:
+    connection = await asyncpg.connect(database_dsn)
+    try:
+        rows = await connection.fetch(
+            "SELECT indexname FROM pg_indexes WHERE tablename = $1", table
+        )
+    finally:
+        await connection.close()
+    return {str(row["indexname"]) for row in rows}
+
+
+def seed_lifecycle_rows(database_dsn: str) -> dict[str, UUID]:
+    """Rows of every table the lineage/retention revisions touch."""
+    ids = {name: uuid4() for name in ("vehicle", "event", "message", "replay", "job", "alert")}
+
+    async def _seed() -> None:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            await connection.execute(
+                "INSERT INTO vehicles (id, registration_number, vehicle_type, status) "
+                "VALUES ($1, $2, 'van', 'active')",
+                ids["vehicle"],
+                f"LIFE-{ids['vehicle'].hex[:8]}",
+            )
+            await connection.execute(
+                "INSERT INTO gps_telemetry (event_id, vehicle_id, latitude, longitude, "
+                "speed_kmh, recorded_at) VALUES ($1, $2, 1, 1, 1, now() - interval '1 day')",
+                ids["event"],
+                ids["vehicle"],
+            )
+            await connection.execute(
+                "INSERT INTO dlq_messages (id, consumer, consumer_group, original_topic, "
+                "original_partition, original_offset, failure_category, error_type, "
+                "error_message, payload_size, status, replay_count, quarantined_at) "
+                "VALUES ($1, 'gps', 'lifecycle-group', 'gps.events', 0, 7, 'handler', "
+                "'handler_error', 'seeded', 0, 'replayed', 1, now())",
+                ids["message"],
+            )
+            await connection.execute(
+                "INSERT INTO dlq_replays (id, message_id, idempotency_key, status, "
+                "target_topic, attempts, max_attempts, cancel_requested) "
+                "VALUES ($1, $2, 'lifecycle-key-1', 'completed', 'gps.events', 1, 5, false)",
+                ids["replay"],
+                ids["message"],
+            )
+            await connection.execute(
+                "INSERT INTO replay_jobs (id, kind, status, scope_key, batch_size, "
+                "batches_done, events_scanned, events_applied, events_unchanged, "
+                "events_stale, events_rejected, attempts, cancel_requested) "
+                "VALUES ($1, 'rebuild', 'completed', 'lifecycle', 100, 0, 0, 0, 0, 0, 0, "
+                "1, false)",
+                ids["job"],
+            )
+            await connection.execute(
+                "INSERT INTO alerts (id, type, severity, status, vehicle_id, dedupe_key, "
+                "title, message, details, occurred_at, acknowledged_at, resolved_at) "
+                "VALUES ($1, 'VEHICLE_INACTIVE', 'warning', 'resolved', $2, $3, 't', 'm', "
+                "'{}'::jsonb, now(), now(), now())",
+                ids["alert"],
+                ids["vehicle"],
+                f"lifecycle-{ids['alert'].hex}",
+            )
+        finally:
+            await connection.close()
+
+    asyncio.run(_seed())
+    return ids
+
+
+def lifecycle_rows_present(database_dsn: str, ids: dict[str, UUID]) -> bool:
+    async def _read() -> bool:
+        connection = await asyncpg.connect(database_dsn)
+        try:
+            checks = (
+                ("gps_telemetry", "event_id", ids["event"]),
+                ("dlq_messages", "id", ids["message"]),
+                ("dlq_replays", "id", ids["replay"]),
+                ("replay_jobs", "id", ids["job"]),
+                ("alerts", "id", ids["alert"]),
+            )
+            for table, column, value in checks:
+                row = await connection.fetchrow(
+                    f"SELECT 1 FROM {table} WHERE {column} = $1",
+                    value,
+                )
+                if row is None:
+                    return False
+            return True
+        finally:
+            await connection.close()
+
+    return asyncio.run(_read())
+
+
+def test_lineage_and_retention_migrations_upgrade_downgrade_reupgrade() -> None:
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_lifecycle_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_dsn = dsn(temporary_url)
+    temporary_database_url = temporary_url.render_as_string(hide_password=False)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_database_url
+    get_settings.cache_clear()
+
+    try:
+        command.upgrade(alembic_config, DLQ_METADATA_REVISION)
+        doubled = "ck_dlq_messages_ck_dlq_messages_attempts_positive"
+        assert doubled in asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
+        ids = seed_lifecycle_rows(temporary_dsn)
+        before_tables = asyncio.run(table_names(temporary_dsn))
+
+        command.upgrade(alembic_config, LINEAGE_REVISION)
+        columns = asyncio.run(column_map(temporary_dsn))
+        assert {"replay_of_message_id", "replay_id", "trace_parent"} <= set(columns["dlq_messages"])
+        assert "trace_parent" in columns["dlq_replays"]
+        assert "trace_parent" in columns["replay_jobs"]
+        dlq_constraints = asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
+        assert doubled not in dlq_constraints
+        assert {
+            "ck_dlq_messages_attempts_positive",
+            "ck_dlq_messages_payload_and_error_valid",
+            "fk_dlq_messages_replay_id_dlq_replays",
+            "fk_dlq_messages_replay_of_message_id_dlq_messages",
+        } <= dlq_constraints
+        assert "ck_dlq_replays_publishing_has_lease" in asyncio.run(
+            constraint_names(temporary_dsn, "dlq_replays")
+        )
+        assert lifecycle_rows_present(temporary_dsn, ids)
+
+        command.upgrade(alembic_config, RETENTION_REVISION)
+        head_tables = asyncio.run(table_names(temporary_dsn))
+        assert head_tables == before_tables | RETENTION_TABLES
+        assert "ix_alerts_resolved_retention" in asyncio.run(index_names(temporary_dsn, "alerts"))
+        assert "uq_retention_runs_active" in asyncio.run(
+            index_names(temporary_dsn, "retention_runs")
+        )
+        assert lifecycle_rows_present(temporary_dsn, ids)
+
+        # Downgrade both revisions: the added objects go, every row stays, and
+        # the constraint names are restored exactly as the older revision made them.
+        command.downgrade(alembic_config, DLQ_METADATA_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables
+        downgraded = asyncio.run(column_map(temporary_dsn))
+        assert "replay_id" not in downgraded["dlq_messages"]
+        assert "trace_parent" not in downgraded["replay_jobs"]
+        assert doubled in asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
+        assert "ix_alerts_resolved_retention" not in asyncio.run(
+            index_names(temporary_dsn, "alerts")
+        )
+        assert lifecycle_rows_present(temporary_dsn, ids)
+
+        command.upgrade(alembic_config, "head")
+        assert asyncio.run(table_names(temporary_dsn)) == head_tables
+        assert doubled not in asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
+        assert lifecycle_rows_present(temporary_dsn, ids)
     finally:
         if previous_database_url is None:
             os.environ.pop("DATABASE_URL", None)

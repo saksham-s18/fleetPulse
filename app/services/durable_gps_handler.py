@@ -8,6 +8,7 @@ PostgreSQL duplicate and still repairs the projection.
 
 import logging
 
+from app.observability.tracing import SpanKind, start_span
 from app.schemas.gps import GpsEvent
 from app.services.gps_consumer import (
     GpsEventHandler,
@@ -38,7 +39,18 @@ class DurableGpsEventHandler:
         while carrying the telemetry outcome when Redis fails afterwards.
         """
         try:
-            telemetry_outcome = await self._telemetry.persist(event)
+            with start_span(
+                "INSERT gps_telemetry",
+                kind=SpanKind.CLIENT,
+                attributes={
+                    "db.system.name": "postgresql",
+                    "db.operation.name": "INSERT",
+                    "db.collection.name": "gps_telemetry",
+                    "fleetpulse.event_id": str(event.event_id),
+                },
+            ) as span:
+                telemetry_outcome = await self._telemetry.persist(event)
+                span.set_attribute("fleetpulse.telemetry_outcome", telemetry_outcome.value)
         except GpsTelemetryUnavailableError as exc:
             raise GpsHandlerError(
                 "telemetry persistence is unavailable",
@@ -46,7 +58,15 @@ class DurableGpsEventHandler:
             ) from exc
 
         try:
-            result = await self._live_location.handle(event)
+            with start_span(
+                "live_location apply",
+                kind=SpanKind.CLIENT,
+                attributes={
+                    "db.system.name": "redis",
+                    "fleetpulse.event_id": str(event.event_id),
+                },
+            ):
+                result = await self._live_location.handle(event)
         except Exception as exc:  # preserve the durable outcome across retries
             failure_kind = exc.failure_kind if isinstance(exc, GpsHandlerError) else "handler"
             message = str(exc) if isinstance(exc, GpsHandlerError) else type(exc).__name__

@@ -8,12 +8,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.infrastructure.database import get_db_session
+from app.infrastructure.kafka_dlq import KafkaDlqPayloadReader
 from app.repositories.live_location import LiveLocationRepository
 from app.security.rate_limit import LoginRateLimiter
 from app.services.alert import AlertService
 from app.services.assignment import AssignmentService
 from app.services.audit import AuditService
 from app.services.auth import AuthService
+from app.services.dlq_inspection import DlqInspectionService
+from app.services.dlq_replay import DlqReplayService
 from app.services.driver import DriverService
 from app.services.geofence import GeofenceService
 from app.services.gps import GpsIngestService
@@ -21,6 +24,7 @@ from app.services.gps_history import GpsHistoryService
 from app.services.gps_publisher import GpsEventPublisher
 from app.services.live_location import LiveLocationService
 from app.services.replay_jobs import ReplayJobService
+from app.services.retention import RetentionService
 from app.services.shipment import ShipmentService
 from app.services.users import UserService
 from app.services.vehicle import VehicleService
@@ -90,6 +94,44 @@ def get_replay_job_service(session: SessionDep) -> ReplayJobService:
     return ReplayJobService(session)
 
 
+def get_retention_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> RetentionService:
+    return RetentionService(session, settings=settings)
+
+
+def get_dlq_payload_reader(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> KafkaDlqPayloadReader | None:
+    """Build a group-less DLQ reader; no connection is opened until a fetch."""
+    if not settings.kafka_enabled:
+        return None
+    return KafkaDlqPayloadReader(
+        bootstrap_servers=settings.kafka_bootstrap_servers,
+        timeout_seconds=settings.kafka_consumer_poll_timeout_seconds * 10,
+    )
+
+
+def get_dlq_inspection_service(
+    session: SessionDep,
+    reader: Annotated[KafkaDlqPayloadReader | None, Depends(get_dlq_payload_reader)],
+) -> DlqInspectionService:
+    return DlqInspectionService(session, payload_reader=reader)
+
+
+def get_dlq_replay_service(
+    session: SessionDep,
+    inspection: Annotated[DlqInspectionService, Depends(get_dlq_inspection_service)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> DlqReplayService:
+    return DlqReplayService(
+        session,
+        inspection=inspection,
+        max_attempts=settings.dlq_replay_max_attempts,
+    )
+
+
 def get_gps_publisher(request: Request) -> GpsEventPublisher:
     """Return the application-scoped publisher created during lifespan startup."""
     publisher: GpsEventPublisher = request.app.state.gps_publisher
@@ -136,6 +178,9 @@ GpsHistoryServiceDep = Annotated[GpsHistoryService, Depends(get_gps_history_serv
 AlertServiceDep = Annotated[AlertService, Depends(get_alert_service)]
 GeofenceServiceDep = Annotated[GeofenceService, Depends(get_geofence_service)]
 ReplayJobServiceDep = Annotated[ReplayJobService, Depends(get_replay_job_service)]
+RetentionServiceDep = Annotated[RetentionService, Depends(get_retention_service)]
+DlqInspectionServiceDep = Annotated[DlqInspectionService, Depends(get_dlq_inspection_service)]
+DlqReplayServiceDep = Annotated[DlqReplayService, Depends(get_dlq_replay_service)]
 GpsEventPublisherDep = Annotated[GpsEventPublisher, Depends(get_gps_publisher)]
 GpsIngestServiceDep = Annotated[GpsIngestService, Depends(get_gps_ingest_service)]
 RedisClientDep = Annotated[Redis, Depends(get_redis_client)]

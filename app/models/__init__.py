@@ -6,15 +6,23 @@ can autogenerate migrations. Add new model modules to the imports below.
 
 from app.infrastructure.database import Base
 from app.models.alert import Alert, AlertTransition
+from app.models.dlq import DlqMessage, DlqReplay
 from app.models.driver import Driver
 from app.models.enums import (
     AlertSeverity,
     AlertStatus,
     AlertType,
+    DlqFailureCategory,
+    DlqMessageStatus,
+    DlqReplayStatus,
     DriverStatus,
     GeofenceShape,
     ReplayJobKind,
     ReplayJobStatus,
+    RetentionPolicyName,
+    RetentionPolicyStatus,
+    RetentionRunStatus,
+    RetentionTrigger,
     ShipmentStatus,
     VehicleStatus,
     ZoneState,
@@ -22,6 +30,7 @@ from app.models.enums import (
 from app.models.geofence import Geofence, GeofenceVehicleState
 from app.models.gps_telemetry import GpsTelemetry
 from app.models.replay_job import ReplayJob
+from app.models.retention import GpsTelemetryArchive, RetentionRun, RetentionRunPolicy
 from app.models.shipment import Shipment
 from app.models.user import AuditEvent, RefreshToken, User, UserRole
 from app.models.vehicle import Vehicle
@@ -35,16 +44,28 @@ __all__ = [
     "AlertType",
     "AuditEvent",
     "Base",
+    "DlqFailureCategory",
+    "DlqMessage",
+    "DlqMessageStatus",
+    "DlqReplay",
+    "DlqReplayStatus",
     "Driver",
     "DriverStatus",
     "Geofence",
     "GeofenceShape",
     "GeofenceVehicleState",
     "GpsTelemetry",
+    "GpsTelemetryArchive",
     "RefreshToken",
     "ReplayJob",
     "ReplayJobKind",
     "ReplayJobStatus",
+    "RetentionPolicyName",
+    "RetentionPolicyStatus",
+    "RetentionRun",
+    "RetentionRunPolicy",
+    "RetentionRunStatus",
+    "RetentionTrigger",
     "Shipment",
     "ShipmentStatus",
     "User",

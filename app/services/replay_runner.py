@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.context import correlation_scope
 from app.models.enums import ReplayJobKind, ReplayJobStatus
 from app.observability.metrics import REPLAY_JOBS, REPLAY_JOBS_RUNNING
+from app.observability.tracing import context_from_traceparent, start_span
 from app.repositories.live_location import LiveLocationRepository, LiveLocationStoreError
 from app.repositories.projection import ProjectionError, ProjectionStateError
 from app.repositories.replay_job import LeaseLostError, ReplayJobRepository
@@ -72,14 +73,29 @@ class ReplayJobRunner:
 
     async def run_next(self) -> bool:
         """Claim and run at most one job; return whether a job was claimed."""
-        job = await self._claim()
-        if job is None:
+        claim = await self._claim()
+        if claim is None:
             return False
-        with correlation_scope(job.id.hex):
+        job, trace_parent = claim
+        # The span continues the trace of the API request that created the
+        # job (its traceparent is stored with the job), across the hand-off
+        # through PostgreSQL.
+        with (
+            correlation_scope(job.id.hex),
+            start_span(
+                f"replay_job {job.kind.value}",
+                context=context_from_traceparent(trace_parent),
+                attributes={
+                    "fleetpulse.replay_job.id": str(job.id),
+                    "fleetpulse.replay_job.kind": job.kind.value,
+                    "fleetpulse.replay_job.attempt": job.attempts,
+                },
+            ),
+        ):
             await self._execute(job)
         return True
 
-    async def _claim(self) -> ReplayJobRead | None:
+    async def _claim(self) -> tuple[ReplayJobRead, str | None] | None:
         async with self._session_factory() as session:
             repository = ReplayJobRepository(session)
             claimed = await repository.claim_next(self._worker_id, self._lease_seconds)
@@ -88,7 +104,7 @@ class ReplayJobRunner:
                 return None
             await session.commit()
             await session.refresh(claimed)
-            return ReplayJobRead.from_job(claimed)
+            return ReplayJobRead.from_job(claimed), claimed.trace_parent
 
     async def _execute(self, job: ReplayJobRead) -> None:
         logger.info(

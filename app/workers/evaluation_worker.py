@@ -37,6 +37,7 @@ from app.infrastructure.database import (
     ensure_database_ready,
 )
 from app.infrastructure.kafka_consumer import KafkaDeadLetterPublisher, KafkaGpsConsumer
+from app.services.dlq_registry import DlqMessageRegistry
 from app.services.evaluation_handler import EvaluationGpsEventHandler
 from app.services.geofence_evaluation import GeofenceEvaluator
 from app.services.gps_consumer import (
@@ -87,12 +88,23 @@ def build_worker(settings: Settings) -> EvaluationResources:
         GeofenceEvaluator(session_factory, cache_ttl_seconds=settings.evaluation_cache_ttl_seconds),
         deviations,
     )
+    registry = (
+        DlqMessageRegistry(
+            session_factory,
+            max_payload_bytes=settings.dlq_payload_max_bytes,
+        )
+        if settings.dlq_registry_enabled
+        else None
+    )
     dead_letters = KafkaDeadLetterPublisher(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         topic=settings.kafka_evaluation_dlq_topic,
         partitions=settings.kafka_gps_partitions,
         replication_factor=settings.kafka_gps_replication_factor,
         delivery_timeout_seconds=settings.kafka_delivery_timeout_seconds,
+        registry=registry,
+        consumer_name=ROLE,
+        consumer_group=settings.kafka_evaluation_consumer_group_id,
     )
     service = GpsConsumerService(
         handler=handler,
@@ -103,6 +115,7 @@ def build_worker(settings: Settings) -> EvaluationResources:
         max_attempts=settings.kafka_max_processing_attempts,
         retry_delay_seconds=settings.kafka_retry_delay_seconds,
         consumer_name=ROLE,
+        consumer_group=settings.kafka_evaluation_consumer_group_id,
     )
     consumer = KafkaGpsConsumer(
         bootstrap_servers=settings.kafka_bootstrap_servers,

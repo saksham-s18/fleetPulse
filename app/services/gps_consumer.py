@@ -26,10 +26,24 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from pydantic import ValidationError
 
-from app.core.context import KAFKA_CORRELATION_HEADER, correlation_scope
+from app.core.context import (
+    KAFKA_CORRELATION_HEADER,
+    KAFKA_DLQ_MESSAGE_ID_HEADER,
+    KAFKA_DLQ_REPLAY_ID_HEADER,
+    correlation_scope,
+)
 from app.observability.metrics import CONSUMER_DURATION, CONSUMER_MESSAGES
+from app.observability.tracing import (
+    SpanKind,
+    current_traceparent,
+    extract_trace_context,
+    kafka_attributes,
+    start_span,
+)
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 
 logger = logging.getLogger(__name__)
@@ -120,13 +134,45 @@ class GpsMessage:
     @property
     def correlation_id(self) -> str | None:
         """The producer's correlation id header, when present and readable."""
+        return self._header_text(KAFKA_CORRELATION_HEADER)
+
+    @property
+    def replay_of_message_id(self) -> UUID | None:
+        """Registry id of the DLQ message this record is a replay of, if any."""
+        return _uuid_or_none(self._header_text(KAFKA_DLQ_MESSAGE_ID_HEADER))
+
+    @property
+    def replay_id(self) -> UUID | None:
+        """Id of the DLQ replay attempt that re-published this record, if any."""
+        return _uuid_or_none(self._header_text(KAFKA_DLQ_REPLAY_ID_HEADER))
+
+    def _header_text(self, header: str) -> str | None:
         for name, value in self.headers:
-            if name == KAFKA_CORRELATION_HEADER:
+            if name == header:
                 try:
                     return value.decode("ascii")
                 except UnicodeDecodeError:
                     return None
         return None
+
+
+def _uuid_or_none(value: str | None) -> UUID | None:
+    if value is None:
+        return None
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class DeadLetterReceipt:
+    """Broker coordinates of a successfully published quarantine envelope."""
+
+    topic: str
+    partition: int
+    offset: int
+    timestamp_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +188,14 @@ class DeadLetterRecord:
     error_type: str
     error_message: str
     event_id: UUID | None = None
+    #: Number of processing attempts made before the message was quarantined.
+    #: Defaults to one for backward compatibility with older publishers.
+    attempts: int = 1
+    #: Lineage when the failed record was itself a DLQ replay (from headers).
+    replay_of_message_id: UUID | None = None
+    replay_id: UUID | None = None
+    #: W3C ``traceparent`` of the consumer span that gave up on the record.
+    trace_parent: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,8 +256,13 @@ class GpsEventHandler(Protocol):
 class DeadLetterPublisher(Protocol):
     """Durably store messages that cannot be processed."""
 
-    async def publish(self, record: DeadLetterRecord) -> None:
-        """Publish ``record`` and wait for the broker acknowledgement."""
+    async def publish(self, record: DeadLetterRecord) -> DeadLetterReceipt | None:
+        """Publish ``record`` and wait for the broker acknowledgement.
+
+        Returning the receipt is optional for test doubles; production
+        publishers return the DLQ coordinates so the registry can point at
+        the exact envelope.
+        """
         ...
 
 
@@ -278,6 +337,7 @@ class GpsConsumerService:
         max_attempts: int = 3,
         retry_delay_seconds: float = 1.0,
         consumer_name: str = "gps",
+        consumer_group: str | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -293,21 +353,49 @@ class GpsConsumerService:
         self._retry_delay_seconds = retry_delay_seconds
         #: Low-cardinality label that tells consumers apart in metrics.
         self._consumer_name = consumer_name
+        #: Span attribute only (never a metric label).
+        self._consumer_group = consumer_group
         self.stats = GpsConsumerStats()
 
     async def process(self, message: GpsMessage) -> ConsumeResult:
         """Process one message; return only when it is safe to commit.
 
         The producer's correlation id (a Kafka header) is bound for the duration
-        of the call, so every log line of this message carries it.
+        of the call, so every log line of this message carries it. A
+        ``CONSUMER`` span continues the producer's W3C trace context from the
+        record headers (a no-op while tracing is disabled).
         """
         started = time.perf_counter()
-        with correlation_scope(message.correlation_id):
+        with (
+            correlation_scope(message.correlation_id),
+            start_span(
+                f"process {message.topic}",
+                kind=SpanKind.CONSUMER,
+                context=extract_trace_context(message.headers),
+                attributes={
+                    **kafka_attributes(
+                        operation="process",
+                        topic=message.topic,
+                        partition=message.partition,
+                        offset=message.offset,
+                        consumer_group=self._consumer_group,
+                    ),
+                    "fleetpulse.consumer": self._consumer_name,
+                    "fleetpulse.dlq.replay_of_message_id": _text(message.replay_of_message_id),
+                    "fleetpulse.dlq.replay_id": _text(message.replay_id),
+                },
+            ) as span,
+        ):
             try:
                 result = await self._process(message)
             except Exception:
                 CONSUMER_MESSAGES.labels(self._consumer_name, "error").inc()
                 raise
+            span.set_attribute("fleetpulse.outcome", result.outcome.value)
+            if result.event_id is not None:
+                span.set_attribute("fleetpulse.event_id", str(result.event_id))
+            if result.outcome is GpsConsumeOutcome.QUARANTINED:
+                span.set_status(Status(StatusCode.ERROR, "quarantined"))
         CONSUMER_MESSAGES.labels(self._consumer_name, result.outcome.value).inc()
         CONSUMER_DURATION.labels(self._consumer_name).observe(time.perf_counter() - started)
         return result
@@ -322,6 +410,7 @@ class GpsConsumerService:
                 error_type=error_type,
                 error_message=error_message,
                 event_id=None,
+                attempts=1,
             )
             return ConsumeResult(GpsConsumeOutcome.QUARANTINED)
 
@@ -349,6 +438,10 @@ class GpsConsumerService:
                         self.stats.redis_failures += 1
                     elif exc.failure_kind == "postgres":
                         self.stats.telemetry_failures += 1
+                trace.get_current_span().add_event(
+                    "handler.attempt_failed",
+                    {"attempt": attempt, "error.type": type(exc).__name__},
+                )
                 logger.warning(
                     "GPS event %s for vehicle %s handler attempt %d/%d failed (%s)",
                     event.event_id,
@@ -397,6 +490,7 @@ class GpsConsumerService:
             error_type=f"{failure_kind}_error",
             error_message=f"{type(last_error).__name__}: {last_error}",
             event_id=event.event_id,
+            attempts=self._max_attempts,
         )
         return ConsumeResult(GpsConsumeOutcome.QUARANTINED, event.event_id)
 
@@ -414,6 +508,7 @@ class GpsConsumerService:
         error_type: str,
         error_message: str,
         event_id: UUID | None,
+        attempts: int,
     ) -> None:
         """Dead-letter a message and wait for the acknowledgement."""
         record = DeadLetterRecord(
@@ -426,6 +521,10 @@ class GpsConsumerService:
             error_type=error_type,
             error_message=error_message[:_MAX_ERROR_MESSAGE_LENGTH],
             event_id=event_id,
+            attempts=attempts,
+            replay_of_message_id=message.replay_of_message_id,
+            replay_id=message.replay_id,
+            trace_parent=current_traceparent(),
         )
         try:
             await self._dead_letters.publish(record)
@@ -463,6 +562,10 @@ class GpsConsumerService:
         except ValidationError as exc:
             return None, "invalid_schema", _truncate(_summarise_validation_error(exc))
         return event, "", ""
+
+
+def _text(value: UUID | None) -> str | None:
+    return str(value) if value is not None else None
 
 
 def _truncate(message: str) -> str:

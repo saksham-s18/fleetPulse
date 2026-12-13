@@ -11,6 +11,8 @@ import logging
 import sys
 from datetime import UTC, datetime
 
+from opentelemetry import trace
+
 from app.core.context import get_correlation_id
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | [%(correlation_id)s] %(message)s"
@@ -20,10 +22,19 @@ _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 
 class CorrelationIdFilter(logging.Filter):
-    """Attach the current correlation id (or ``-``) to every record."""
+    """Attach the current correlation id (or ``-``) and trace ids to every record.
+
+    ``trace_id``/``span_id`` are those of the current OpenTelemetry span, set
+    only when a valid span is active (tracing enabled), so a log line can be
+    opened in the trace backend directly.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.correlation_id = get_correlation_id() or "-"
+        span_context = trace.get_current_span().get_span_context()
+        if span_context.is_valid:
+            record.trace_id = trace.format_trace_id(span_context.trace_id)
+            record.span_id = trace.format_span_id(span_context.span_id)
         return True
 
 
@@ -38,6 +49,10 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             "correlation_id": getattr(record, "correlation_id", None) or "-",
         }
+        trace_id = getattr(record, "trace_id", None)
+        if trace_id:
+            payload["trace_id"] = trace_id
+            payload["span_id"] = getattr(record, "span_id", None)
         if record.exc_info and record.exc_info[0] is not None:
             # Type only: exception text can embed driver or connection detail.
             payload["exception_type"] = record.exc_info[0].__name__
