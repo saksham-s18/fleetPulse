@@ -1,0 +1,60 @@
+# OpenTelemetry Collector for local development (compose profile "observability").
+#
+# FleetPulse processes on the host export OTLP/HTTP to 127.0.0.1:4318; the
+# collector scrubs a few attribute keys defensively and forwards traces to
+# Jaeger over the compose network. Nothing here is required by the application:
+# with TRACING_ENABLED=false (the default) no span is exported at all.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Bounded memory: under pressure the collector refuses data instead of growing.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  # Defence in depth. FleetPulse never sets these keys (route templates only,
+  # no headers, no SQL text, no message keys), but auto-instrumentation added
+  # later might; they must never reach the trace store.
+  attributes/scrub:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: url.query
+        action: delete
+      - key: url.full
+        action: delete
+      - key: db.query.text
+        action: delete
+      - key: db.statement
+        action: delete
+      - key: messaging.kafka.message.key
+        action: delete
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, batch]
+      exporters: [otlp/jaeger]

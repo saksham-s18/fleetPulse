@@ -61,7 +61,10 @@ services:
     container_name: fleetpulse-redis
     restart: unless-stopped
     ports:
-      - "${PUBLISH_HOST:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+      # Host 6380 avoids clashing with a local Redis on 6379; the container
+      # still listens on 6379, which is what REDIS_URL must target inside a
+      # Compose network.
+      - "${PUBLISH_HOST:-127.0.0.1}:${REDIS_PORT:-6380}:6379"
     command:
       - redis-server
       - --appendonly
@@ -87,7 +90,7 @@ services:
 
   # ---------------------------------------------------------------------
   # Observability (optional): docker compose --profile observability up -d
-  # Both services bind to loopback only. FleetPulse itself runs on the host,
+  # Every service binds to loopback only. FleetPulse itself runs on the host,
   # so Prometheus scrapes it through host.docker.internal (see README,
   # "Observability"). Nothing here is needed by the application.
   # ---------------------------------------------------------------------
@@ -143,6 +146,39 @@ services:
       timeout: 5s
       retries: 6
       start_period: 15s
+
+  # Distributed tracing (same profile). FleetPulse processes on the host export
+  # OTLP/HTTP to 127.0.0.1:4318 when TRACING_ENABLED=true; the collector
+  # forwards to Jaeger (in-memory storage: traces are lost on restart, which is
+  # what a local trace viewer should do). UI: http://127.0.0.1:16686
+  otel-collector:
+    profiles: ["observability"]
+    image: otel/opentelemetry-collector-contrib:0.115.1
+    container_name: fleetpulse-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/collector.yaml"]
+    # Hard cap above the collector's own memory_limiter (256 MiB, ops/otel/collector.yaml).
+    mem_limit: 384m
+    depends_on:
+      - jaeger
+    ports:
+      - "127.0.0.1:${OTEL_COLLECTOR_GRPC_PORT:-4317}:4317"
+      - "127.0.0.1:${OTEL_COLLECTOR_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./ops/otel/collector.yaml:/etc/otelcol/collector.yaml:ro
+
+  jaeger:
+    profiles: ["observability"]
+    image: jaegertracing/jaeger:2.1.0
+    container_name: fleetpulse-jaeger
+    restart: unless-stopped
+    # In-memory trace store: cap it so a long local session cannot exhaust the
+    # host (Jaeger restarts empty when the cap is hit).
+    mem_limit: 512m
+    # Only the UI/query port is published; spans arrive from the collector over
+    # the compose network.
+    ports:
+      - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"
 
 volumes:
   fleetpulse_postgres_data:

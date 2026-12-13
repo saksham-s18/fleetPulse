@@ -1298,6 +1298,445 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "type": "row",
+      "title": "Dead letters",
+      "collapsed": false,
+      "id": 30,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 90
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Dead-letter registrations by category",
+      "description": "Messages quarantined into the durable registry. Categories are low-cardinality; payloads and ids are never labels.",
+      "id": 31,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 91
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (consumer, category) (increase(fleetpulse_dlq_messages_registered_total[15m]))",
+          "legendFormat": "{{consumer}} {{category}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DLQ registry backlog by status",
+      "description": "Registered, replay-requested and replayed messages per consumer.",
+      "id": 32,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 91
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (consumer, status) (fleetpulse_dlq_registry_messages)",
+          "legendFormat": "{{consumer}} {{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Controlled replays by status",
+      "description": "requested -> publishing -> published/processing -> completed, or failed/cancelled. `published` means the broker acknowledged delivery.",
+      "id": 33,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (status) (increase(fleetpulse_dlq_replays_total[15m]))",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DLQ payload maintenance (last 24h)",
+      "description": "Expired inline payload copies removed by the replay worker and authorized payload inspections.",
+      "id": 34,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum(increase(fleetpulse_dlq_payloads_purged_total[24h]))",
+          "legendFormat": "purged",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (result) (increase(fleetpulse_dlq_payload_inspections_total[24h]))",
+          "legendFormat": "inspections {{result}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DLQ registry degradation",
+      "description": "Quarantine envelopes published while the registry could not be updated. Envelopes are still durable on Kafka; inspect the DLQ topic and reconcile.",
+      "id": 35,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 107
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (consumer, stage) (increase(fleetpulse_dlq_registry_degraded_total[15m]))",
+          "legendFormat": "{{consumer}} {{stage}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Oldest unresolved dead letter",
+      "description": "Age of the oldest registered message that has not been replayed or discarded, per consumer. Sustained growth means inspection is falling behind.",
+      "id": 36,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 115
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "max by (consumer) (fleetpulse_dlq_oldest_message_age_seconds)",
+          "legendFormat": "{{consumer}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Controlled replay queue depth",
+      "description": "Durable DLQ replay rows by state: requested, publishing, processing and terminal outcomes.",
+      "id": 37,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 115
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (status) (fleetpulse_dlq_replay_jobs)",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Replay lease takeovers and publication failures",
+      "description": "Lease expirations (a worker crashed or stalled) and bounded publication failure reasons. Counts, never identifiers.",
+      "id": 38,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 123
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (phase) (increase(fleetpulse_dlq_replay_lease_expirations_total[15m]))",
+          "legendFormat": "lease {{phase}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (reason) (increase(fleetpulse_dlq_replay_publication_failures_total[15m]))",
+          "legendFormat": "failure {{reason}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
     }
   ]
 }
