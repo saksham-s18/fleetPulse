@@ -335,3 +335,121 @@ does not delete them. Run it against a disposable environment, or clean up
 afterwards. Raise `DEVICE_INGEST_RATE_LIMIT_PER_MINUTE` and `_BURST` for
 throughput runs, otherwise the per-vehicle limit (120/min) is what you
 measure.
+
+## Shipment intelligence cost (M5)
+
+**Measured: CPU of the pure core.** `loadtest/intelligence_core_bench.py`
+replays the simulator scenarios in process: 16 journeys and 392 fixes per run,
+30 runs. Each fix goes through the movement state machine, route projection,
+ETA and delay classification. There is no I/O.
+
+| Item | Value |
+|---|---|
+| Host | Same i7-13700HX, Windows 11, Python 3.12.12. |
+| Median CPU per fix | **37.5–43.0 µs** across three runs (p90 at most 49 µs). This includes the replay harness. |
+| Relative to M4 | One GPS worker handles about 70 events/s, about 14 ms per event, mostly I/O. The intelligence decisions add well under 1% of that in CPU. |
+
+**Measured: the transaction cost (2026-12-21).** The engine adds one
+transaction per GPS event in the evaluation worker. It locks the vehicle row,
+and the shipment row when one is attributed. It writes trips, stops, events
+and alerts only on transitions.
+
+Method: the M4 drain test.
+- The workers were stopped while the `multi_vehicle` scenario at
+  `--fleet-size 50` published about 1,050 events through the API, on an
+  isolated topic and consumer groups. Then each worker was started alone and
+  drained the backlog.
+- Rates are the steady 10–90% slope of the processed counter.
+- Latency is `fleetpulse_consumer_processing_seconds` (bucket-interpolated).
+- CPU and peak RSS are those of the worker process.
+
+| Worker | Events/s | Mean / p50 / p95 / p99 ms | CPU per event | Peak RSS |
+|---|---|---|---|---|
+| GPS worker (for M4 comparison) | 69.5–75.0 | 11.6 / 14.5 / 24 / 25 | 5.3–5.8 ms | 91 MB |
+| Evaluation, `INTELLIGENCE_ENABLED=false` | 82.6 | 9.8 / 8.6 / 23 / 36 | 4.7 ms | 89 MB |
+| Evaluation, `INTELLIGENCE_ENABLED=true` | 25.2–25.7 | 37.0 / 38.2 / 76 / 96 | 16.2 ms | 90 MB |
+
+- The intelligence stage alone (`fleetpulse_intelligence_evaluation_seconds`)
+  had a mean of 27.5 ms and a p95 of 48 ms.
+- A replay of already-applied events, which are all reported as `duplicate`
+  or `out_of_order`, cost 10.5 ms mean in that stage and wrote nothing.
+- **Intelligence makes the evaluation worker about 3.2× slower per
+  partition consumer.** One evaluation worker now drains about 25 events/s,
+  below the about 70 events/s one GPS worker ingests. Sustained ingest above
+  that rate per evaluation consumer builds lag. Scale evaluation workers up to
+  the partition count, as for the GPS worker.
+- The CPU per event (about 11.5 ms more than with intelligence off) is two
+  orders of magnitude above the pure decision core (below). The cost is in
+  per-event database and ORM work, not in the decisions. The profile below
+  shows which statements dominate.
+- The GPS worker matches the M4 baseline. Running the GPS and evaluation
+  workers concurrently gave the same rates as running them alone.
+- The pure-core benchmark measured 80–121 µs per fix on this host that day,
+  against 37.5–43.0 µs earlier. Host speed varies by about 2× between
+  sessions, so compare the ratios rather than absolute values.
+
+Do not size the evaluation worker from the CPU figure of the pure core.
+
+**Profiled and reduced: round trips per event (2026-12-21).** An
+instrumented evaluation worker timed every SQL statement, pre-ping and commit
+by stage and engine step. It ran the same 50-vehicle workload (1,045 events,
+seed 102).
+
+The intelligence stage is **bound by round trips, not by the database or the
+decisions**:
+- each statement costs about 1.3–1.5 ms on this Docker Desktop host, while
+  PostgreSQL executes it in 0.1–0.5 ms (`EXPLAIN ANALYZE`), on existing
+  indexes;
+- the pre-ping at connection checkout costs about 3.3 ms;
+- statement compilation is cached (33 compilations in a whole run);
+- the decisions take about 0.25 ms (movement, ETA, delay and snapshot JSON).
+
+**Route geometry is not reloaded per event.** It loads once per revision
+(0.05 loads per event), from the revision-keyed cache. What ran per event was
+a separate lookup of the active revision id.
+
+Four round trips were removed from every applied event, without changing a
+lock, a transaction or a write:
+
+| Step | Before | After |
+|---|---|---|
+| Lock the vehicle's movement row | upsert, then a locking read | locking read; the upsert runs only for a vehicle's first event |
+| Lock the shipment's intelligence row | upsert, then a locking read | the same (the sweeper's `SKIP LOCKED` variant is unchanged) |
+| Attribute the shipment | assignment read, then shipment load (a declared shipment: one more read) | one statement per rule, returning the shipment |
+| Active route revision | separate read | a column of the attribution statement |
+
+`tests/integration/test_intelligence_round_trips.py` pins the budget: one
+statement for a duplicate or late event, five fixed statements for a steady
+event, and the attribution and re-plan rules.
+
+| Measured | Before | After |
+|---|---|---|
+| Statements per applied event (instrumented) | 11.36 | 7.56 |
+| SQL time per applied event (instrumented) | 18.8 ms | 14.4 ms |
+| Statements per duplicate / late event | 2 | 1 |
+| New events: events/s, 3 alternating pairs | 26.2 / 28.1 / 25.1 | 23.4 / 30.6 / 29.7 |
+| New events: intelligence stage mean | 25.1–27.9 ms | 21.2–26.7 ms |
+| Replay (all duplicate or late): events/s, identical input | 45.0 / 45.0 | 45.6 / 50.5 |
+| Replay: intelligence stage mean | 10.6–10.7 ms | 8.4–9.4 ms |
+| Peak RSS | 88–90 MB | 88–90 MB |
+
+- The gain is real in the statement count and the SQL time. On throughput it
+  is about 10–15% on this host, within the run-to-run noise. Host speed varied
+  during the session (the pure core measured 92–121 µs per fix). A single
+  earlier optimised run reached 40 events/s and was not reproduced.
+- The derived intelligence was **identical** across 16 runs of the workload
+  (baseline, optimised, and three workers). For each of the 50 journeys it
+  covered events by type, trips, stops, alerts, delay status, route kind,
+  progress, ETA confidence and movement state. Every optimised run passed
+  `verify` 50/50.
+- **One evaluation worker still drains about 30 events/s here, short of a
+  50 events/s target.** What remains per applied event: about 3.3 ms of
+  pre-ping, five statements with `BEGIN` and `COMMIT`, about 9 ms for the
+  route-deviation stage (its own pre-ping, alert read and commit), and the
+  Kafka offset commit. Removing more needs a change to connection handling
+  or to transaction boundaries, which is not a low-risk change.
+- **Three workers in one group drained the same workload at 95 events/s**
+  (360 / 294 / 391 events per worker), so throughput scales with the
+  partition count. Events are keyed by vehicle, so per-vehicle order holds,
+  and the movement-row lock serialises a vehicle in any case. KEDA already
+  scales evaluation workers up to `kafka.gpsPartitions`.

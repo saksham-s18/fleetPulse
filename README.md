@@ -51,6 +51,12 @@ repository currently contains these milestones:
   durable alerts with an acknowledge/resolve lifecycle (geofence, inactivity,
   route deviation), and Prometheus/Grafana observability (see
   [Operational intelligence](#operational-intelligence-replay-jobs-geofences-alerts-observability)).
+- **Shipment intelligence (M5)** — versioned route plans, explainable ETAs
+  with confidence, delivery-window classification with hysteresis (on time,
+  at risk, delayed, severely delayed), trip and stop detection, a durable
+  intelligence event log, delay and prolonged-stop alerts, and a deterministic
+  scenario simulator that drives the real API. See
+  [`docs/intelligence.md`](docs/intelligence.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -413,6 +419,8 @@ permission is checked.
 | `location:read`, `history:read`, `geofence:read`, `alert:read` | ✓ | ✓ | ✓ | ✓ | – | – |
 | `alert:acknowledge`, `alert:resolve` | – | ✓ | – | – | – | – |
 | `vehicle:write`, `driver:write`, `shipment:write`, `assignment:write`, `geofence:write` | – | – | ✓ | – | – | – |
+| `route:read` | ✓ | ✓ | ✓ | ✓ | – | – |
+| `route:write` | – | – | ✓ | – | – | – |
 | `user:read`, `user:manage`, `audit:read` | – | – | ✓ | – | – | – |
 | `device_credential:read`, `device_credential:manage` | – | – | ✓ | – | – | – |
 | `replay:read`, `replay:write` | – | – | – | ✓ | – | – |
@@ -434,6 +442,12 @@ Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 | `GET /drivers`, `GET /drivers/{id}` | `driver:read` |
 | `POST /shipments`, `PATCH /shipments/{id}`, `PATCH /shipments/{id}/status` | `shipment:write` |
 | `GET /shipments`, `GET /shipments/{id}` | `shipment:read` |
+| `POST /routes`, `PATCH /routes/{id}`, `POST /routes/{id}/revisions` | `route:write` |
+| `GET /routes`, `GET /routes/{id}`, `GET /routes/{id}/revisions/{revision}` | `route:read` |
+| `PUT /shipments/{id}/route`, `DELETE /shipments/{id}/route` | `shipment:write` |
+| `GET /shipments/{id}/route`, `GET /shipments/{id}/route-history`, `GET /shipments/{id}/intelligence`, `GET /shipments/{id}/intelligence/events` | `shipment:read` |
+| `GET /vehicles/{id}/intelligence` | `location:read` |
+| `GET /vehicles/{id}/intelligence/events`, `GET /vehicles/{id}/trips`, `GET /vehicles/{id}/stops`, `GET /trips/{id}` | `history:read` |
 | `POST /assignments`, `POST /assignments/{id}/end` | `assignment:write` |
 | `GET /assignments`, `GET /assignments/{id}`, `GET /{vehicles,drivers,shipments}/{id}/assignments` | `assignment:read` |
 | `POST /locations` | `gps:ingest` (+ device binding, see below) |

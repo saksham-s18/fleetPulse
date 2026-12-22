@@ -45,8 +45,8 @@ docker build -t fleetpulse:<tag> .
 | --- | --- | --- | --- |
 | `api` | `uvicorn app.main:app --port 8000` | PostgreSQL, Kafka (producer), Redis | Stateless, N replicas, PDB |
 | `gps-worker` | `python -m app.workers.gps_worker` | Kafka group `fleetpulse-gps-processors`, PostgreSQL, Redis | Kafka consumer group, KEDA-eligible |
-| `evaluation-worker` | `python -m app.workers.evaluation_worker` | Kafka group `fleetpulse-evaluation`, PostgreSQL | Kafka consumer group, KEDA-eligible |
-| `alert-monitor` | `python -m app.workers.alert_monitor` | PostgreSQL | **Singleton** (0/1 replica, `Recreate`) |
+| `evaluation-worker` | `python -m app.workers.evaluation_worker` (geofences, route deviation, shipment intelligence) | Kafka group `fleetpulse-evaluation`, PostgreSQL | Kafka consumer group, KEDA-eligible |
+| `alert-monitor` | `python -m app.workers.alert_monitor` (inactivity, intelligence sweep) | PostgreSQL | **Singleton** (0/1 replica, `Recreate`) |
 | `replay-worker` | `python -m app.workers.replay_worker` | PostgreSQL, Redis | Lease-based job runner, N replicas safe |
 | `dlq-replay-worker` | `python -m app.workers.dlq_replay_worker` | PostgreSQL, Kafka (producer) | Lease-based job runner, N replicas safe |
 | `retention-worker` | `python -m app.workers.retention_worker` | PostgreSQL | **Singleton**, disabled by default |
@@ -164,6 +164,12 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
 * Tracing (`tracing.enabled`, default false) sets `TRACING_ENABLED`,
   `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER_RATIO`, and a per-component
   `OTEL_SERVICE_NAME` (`fleetpulse-api`, `fleetpulse-gps-worker`, ...).
+* Shipment intelligence: `config.INTELLIGENCE_ENABLED` (evaluation worker)
+  and `config.INTELLIGENCE_SWEEP_ENABLED` (alert monitor) default to
+  `"true"`. Set both to `"false"` to roll the code out dark, after the
+  migration. Tuning thresholds default in the application. Add
+  `INTELLIGENCE_*` overrides under `config` so that every pod sees the same
+  values. See [`docs/intelligence.md`](../docs/intelligence.md).
 * Retention: `retention.enabled` -> `RETENTION_ENABLED` (default false);
   `retention.config` takes `RETENTION_*` overrides; `retentionWorker.enabled`
   (default false) deploys the worker.

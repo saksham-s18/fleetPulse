@@ -21,6 +21,17 @@ Contents:
 - [Worker crash or crash loop](#runbook-worker-crash-or-crash-loop)
 - [Migration failure](#runbook-migration-failure)
 - [Device credential compromise](#runbook-device-credential-compromise)
+- [ETA calculation failing](#runbook-eta-calculation-failing)
+- [Excessive deviation alerts](#runbook-excessive-deviation-alerts)
+- [Stale or implausible GPS](#runbook-stale-or-implausible-gps)
+- [Intelligence consumer lag](#runbook-intelligence-consumer-lag)
+- [Trip detection malfunction](#runbook-trip-detection-malfunction)
+- [Alert generation failure / delay surge](#runbook-alert-generation-failure--delay-surge)
+
+Shipment intelligence (ETA, delay, trips, stops, deviation) is described in
+[`docs/intelligence.md`](intelligence.md). Every intelligence row is derived:
+it can be wrong, but it never loses source data, and the GPS history it was
+derived from stays in `gps_telemetry`.
 
 ---
 
@@ -62,9 +73,15 @@ Contents:
 3. If connections are exhausted, compare `fleetpulse_db_pool_connections`
    (summed over pods, `state="capacity"`) with `max_connections`. Every
    process can open `DB_POOL_SIZE + DB_MAX_OVERFLOW` connections.
-4. After recovery, watch consumer lag drain. Expect a short spike in
-   `fleetpulse_consumer_messages_total{outcome="duplicate"}`, because
-   redelivered events hit the `event_id` constraint. That is normal.
+4. After recovery, watch consumer lag drain to 0. Redelivered events are
+   absorbed by the `gps_telemetry.event_id` constraint and are still counted
+   as `fleetpulse_consumer_messages_total{outcome="processed"}`, so expect no
+   spike in `outcome="duplicate"`. That label counts only repeats caught by a
+   worker's in-memory window, which a restart clears. Redelivered events
+   create no second telemetry row, and the evaluation worker's intelligence
+   stage reports them as
+   `fleetpulse_intelligence_evaluations_total{outcome="duplicate"}` or
+   `{outcome="out_of_order"}` without writing anything.
 
 ---
 
@@ -261,3 +278,152 @@ blocked migration fails quickly instead of queueing behind long transactions.
 5. If many credentials leaked at once (for example a provisioning system),
    revoke them all and investigate the issuance path. The audit log records
    who issued each credential.
+
+---
+
+## Runbook: ETA calculation failing
+
+Signals: `FleetPulseIntelligenceNotEvaluating`, `FleetPulseEtaAccuracyDegraded`,
+or users reporting `eta: null` / `confidence: unknown`.
+
+1. **Is the engine running?** `fleetpulse_intelligence_evaluations_total` must
+   grow while the evaluation worker consumes. If it stays flat, check
+   `INTELLIGENCE_ENABLED` on the evaluation worker (and that it started: a bad
+   `INTELLIGENCE_*` combination stops it at startup with
+   `invalid INTELLIGENCE_* settings`).
+2. **Is it attributing GPS to shipments?** Only `in_transit` shipments with an
+   active vehicle assignment are evaluated. `GET /api/v1/shipments/{id}/intelligence`
+   with `vehicle_id: null` and no `last_recorded_at` means no fix was
+   attributed: check the assignment (`GET /api/v1/assignments`) and the
+   shipment status. A device-declared `shipment_id` counts only when that
+   shipment's current assignment is the same vehicle.
+3. **Read the explanation.** `eta.explanation.factors` says why the estimate is
+   what it is (`gps_stale`, `straight_line_route`, `few_speed_samples`,
+   `speed_clamped`, `vehicle_stopped`...). `confidence: unknown` with
+   `gps_stale` is correct behaviour: the last fix is older than
+   `INTELLIGENCE_ETA_STALE_SECONDS`.
+4. **Systematic error?** Compare `fleetpulse_intelligence_eta_error_seconds`
+   with the route plans. Straight-line fallbacks (`route_kind: straight_line`)
+   under-estimate road distance; assign a route plan
+   (`PUT /api/v1/shipments/{id}/route`), or adjust
+   `INTELLIGENCE_PLANNING_SPEED_KMPH` and the ETA speed bounds.
+5. Nothing to repair in the data: the next GPS fix (or the next sweep cycle)
+   recomputes the ETA from scratch.
+
+---
+
+## Runbook: Excessive deviation alerts
+
+Signal: `FleetPulseDeviationAlertStorm` (more than 50 `ROUTE_DEVIATION` alerts
+in 15 minutes).
+
+1. **One route or many?** Group the alerts (`GET /api/v1/alerts?type=ROUTE_DEVIATION`)
+   by shipment and look at `details.route_kind` and `details.route_revision_id`.
+2. **Bad plan.** Many alerts on one route revision usually mean coarse or
+   wrong geometry (a straight line through stops where roads curve). Re-plan
+   with a supplied path (`POST /api/v1/routes/{id}/revisions` with `geometry`)
+   and re-assign the shipments; alerts resolve as soon as fixes are within
+   `threshold × clear_ratio` of the new path.
+3. **No plan.** `route_kind: straight_line` alerts on long or winding journeys
+   are expected; assign route plans or raise `ROUTE_DEVIATION_THRESHOLD_METERS`.
+4. **Noise.** If alerts flap on GPS jitter, raise
+   `ROUTE_DEVIATION_MIN_CONSECUTIVE_EVENTS` or lower `ROUTE_DEVIATION_CLEAR_RATIO`
+   (wider hysteresis band). One unresolved alert per vehicle and shipment
+   exists at any time, so a storm is many vehicles, not one vehicle repeating.
+
+---
+
+## Runbook: Stale or implausible GPS
+
+Signals: `FleetPulseImplausibleGpsSpike`, many shipments with
+`eta.confidence: low/unknown`, `VEHICLE_INACTIVE` alerts.
+
+1. **Implausible jumps** (`outcome="implausible"`): a fix implying more than
+   `min(250, GPS_MAX_SPEED_KMH)` km/h from the previous one is held back until
+   a second, consistent fix confirms it. A spike from one vehicle is a bad
+   device; from many, suspect a clock problem (check M1 quarantine metrics) or
+   spoofing (review device credentials).
+2. **Stale GPS**: the ETA keeps the last position, lowers its confidence after
+   `INTELLIGENCE_ETA_FRESH_SECONDS` and gives up after
+   `INTELLIGENCE_ETA_STALE_SECONDS`. The sweep keeps classifying the shipment
+   against its deadline, so a silent vehicle still becomes `delayed` when the
+   deadline passes. Silence never ends a trip.
+3. Check the ingest path first (Kafka, GPS worker, evaluation worker lag)
+   before blaming devices: `fleetpulse_kafka_consumer_lag{consumer="evaluation"}`.
+
+---
+
+## Runbook: Intelligence consumer lag
+
+Signals: `FleetPulseConsumerLagHigh` for `consumer="evaluation"`,
+`FleetPulseIntelligenceEvaluationSlow`, `FleetPulseIntelligenceSweepContended`.
+
+The intelligence engine runs inside the evaluation worker (third stage after
+geofences and route deviation), so its cost is that consumer's cost.
+
+1. Look at `fleetpulse_intelligence_evaluation_seconds` (p95) and
+   `fleetpulse_consumer_processing_seconds{consumer="evaluation"}`. Each event
+   is one transaction that locks the vehicle's `vehicle_movement` row and the
+   shipment's `shipment_intelligence` row.
+2. Lock waits: the sweep skips locked rows (`skipped_locked`), but a delivery
+   status change waits for the shipment row. Long transactions show up in
+   `pg_stat_activity` with `wait_event_type = 'Lock'`.
+3. Scale like any consumer: workers up to the partition count (KEDA scales the
+   evaluation worker on its own lag). Per-vehicle ordering comes from the
+   partition key and does not depend on the worker count.
+4. As an emergency brake, `INTELLIGENCE_ENABLED=false` on the evaluation worker
+   stops the third stage only (geofences and deviation keep running).
+   Re-enabling it resumes from the next event; there is no backfill of the
+   skipped period.
+
+---
+
+## Runbook: Trip detection malfunction
+
+Signal: `FleetPulseTripDetectionSilent`, or trips that start and stop
+constantly.
+
+1. **No trips at all**: a trip starts after two consecutive *moving* fixes
+   (smoothed speed at or above `INTELLIGENCE_MOVING_SPEED_KMPH`) that together
+   cover at least 200 m. A fix counts as stationary when it is slow *and*
+   within `INTELLIGENCE_STATIONARY_RADIUS_METERS` of where the vehicle came to
+   rest. Speed is the device-reported `speed_kmph` (required on every fix);
+   a device that reports `0` while driving looks parked until it leaves the
+   stationary radius. Check a sample of fixes with
+   `GET /api/v1/vehicles/{id}/history`.
+2. **Trips that fragment**: a trip ends only on arrival at the destination or
+   after `INTELLIGENCE_TRIP_END_STOP_SECONDS` parked. Short stops become stops
+   (`INTELLIGENCE_STOP_MIN_SECONDS`), not new trips. Frequent `superseded`
+   trip end reasons mean the movement snapshot and the trip rows disagreed
+   (should not happen; collect the vehicle id and the event ids).
+3. **Phantom stops in traffic**: raise `INTELLIGENCE_STATIONARY_RADIUS_METERS`
+   or `INTELLIGENCE_STOP_MIN_SECONDS`.
+4. Trip and stop ids are deterministic (vehicle and start time), so a replay of
+   the same GPS reproduces the same rows rather than duplicating them.
+
+---
+
+## Runbook: Alert generation failure / delay surge
+
+Signals: `FleetPulseSevereDelaysSurging`, evaluation DLQ growth
+(`FleetPulseDeadLettersGrowing{consumer="evaluation"}`), or expected
+`SHIPMENT_DELAY` / `PROLONGED_STOP` alerts missing.
+
+1. **Surge**: check whether deadlines are real. A batch of shipments created
+   with past `latest_delivery_at` values becomes `delayed`/`severely_delayed`
+   on the first sweep. Correct the windows (`PATCH /api/v1/shipments/{id}`); the
+   next evaluation recovers them (`shipment.delay_recovered`, alert resolved).
+2. **Missing alerts**: delay alerts follow *status changes*. An operator who
+   resolved a delay alert is not re-alerted until the status changes again
+   (by design: no alert storms). At-risk alerts are off unless
+   `INTELLIGENCE_AT_RISK_ALERTS_ENABLED=true`. A shipment with no vehicle
+   assignment gets its status and events but no alert (alerts need a vehicle).
+3. **Failures**: an evaluation that keeps failing is retried
+   `KAFKA_MAX_PROCESSING_ATTEMPTS` times and dead-lettered to the evaluation
+   DLQ; replay it after fixing the cause. Re-processing is idempotent (row
+   watermarks, deterministic event and alert dedupe keys).
+4. The durable record is `intelligence_events`
+   (`GET /api/v1/shipments/{id}/intelligence/events`): if an event is there but
+   an alert is not, the alert was deduplicated or resolved; check the alert's
+   transitions.
+
