@@ -33,6 +33,8 @@ class Permission(StrEnum):
     HISTORY_READ = "history:read"
     GEOFENCE_READ = "geofence:read"
     GEOFENCE_WRITE = "geofence:write"
+    ROUTE_READ = "route:read"
+    ROUTE_WRITE = "route:write"
     ALERT_READ = "alert:read"
     ALERT_ACKNOWLEDGE = "alert:acknowledge"
     ALERT_RESOLVE = "alert:resolve"
@@ -61,6 +63,7 @@ VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
         Permission.LOCATION_READ,
         Permission.HISTORY_READ,
         Permission.GEOFENCE_READ,
+        Permission.ROUTE_READ,
         Permission.ALERT_READ,
     }
 )
@@ -76,6 +79,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         Permission.SHIPMENT_WRITE,
         Permission.ASSIGNMENT_WRITE,
         Permission.GEOFENCE_WRITE,
+        Permission.ROUTE_WRITE,
         Permission.USER_READ,
         Permission.USER_MANAGE,
         Permission.AUDIT_READ,

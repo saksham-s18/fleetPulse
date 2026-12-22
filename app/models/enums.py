@@ -180,6 +180,10 @@ class AlertType(StrEnum):
     GEOFENCE_EXIT = "GEOFENCE_EXIT"
     VEHICLE_INACTIVE = "VEHICLE_INACTIVE"
     ROUTE_DEVIATION = "ROUTE_DEVIATION"
+    #: The shipment is (or will be) late for its delivery window.
+    SHIPMENT_DELAY = "SHIPMENT_DELAY"
+    #: A vehicle on a trip has been stopped for longer than the threshold.
+    PROLONGED_STOP = "PROLONGED_STOP"
 
 
 class AlertSeverity(StrEnum):
@@ -200,6 +204,56 @@ class AlertStatus(StrEnum):
     @property
     def is_unresolved(self) -> bool:
         return self is not AlertStatus.RESOLVED
+
+
+class MovementState(StrEnum):
+    """Confirmed movement state of a vehicle (see app.services.intelligence.movement)."""
+
+    UNKNOWN = "unknown"
+    MOVING = "moving"
+    STOPPED = "stopped"
+
+
+class TripStatus(StrEnum):
+    ACTIVE = "active"
+    COMPLETED = "completed"
+
+
+class StopStatus(StrEnum):
+    ACTIVE = "active"
+    COMPLETED = "completed"
+
+
+class EtaConfidence(StrEnum):
+    """How far an ETA can be trusted."""
+
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    UNKNOWN = "unknown"
+
+
+class EtaBasis(StrEnum):
+    """Which rule produced an ETA."""
+
+    ARRIVED = "arrived"
+    BLENDED = "blended"
+    OBSERVED_SPEED = "observed_speed"
+    PLANNED_SPEED = "planned_speed"
+    DEFAULT_SPEED = "default_speed"
+    PLANNED_SCHEDULE = "planned_schedule"
+    NONE = "none"
+
+
+class DelayStatus(StrEnum):
+    """Delivery-window classification of a shipment."""
+
+    ON_TIME = "on_time"
+    AT_RISK = "at_risk"
+    DELAYED = "delayed"
+    SEVERELY_DELAYED = "severely_delayed"
+    DELIVERED = "delivered"
+    UNKNOWN = "unknown"
 
 
 def enum_values(enum_type: type[Enum]) -> list[str]:

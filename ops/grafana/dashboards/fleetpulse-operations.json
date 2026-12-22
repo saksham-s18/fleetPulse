@@ -1737,6 +1737,403 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "type": "row",
+      "collapsed": false,
+      "id": 39,
+      "title": "Shipment intelligence",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 131
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Intelligence evaluations by outcome",
+      "description": "GPS events evaluated by the intelligence engine. 'implausible' are rejected position jumps; 'out_of_order'/'duplicate' are normal under at-least-once delivery.",
+      "id": 40,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 132
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (outcome) (rate(fleetpulse_intelligence_evaluations_total[5m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Intelligence evaluation latency (p50 / p95)",
+      "description": "One GPS event's intelligence transaction (lock, state machine, ETA, delay, events).",
+      "id": 41,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 132
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(fleetpulse_intelligence_evaluation_seconds_bucket[5m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(fleetpulse_intelligence_evaluation_seconds_bucket[5m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Intelligence events written",
+      "description": "Event log rows by type (deduplicated writes are not counted).",
+      "id": 42,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 140
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (type) (increase(fleetpulse_intelligence_events_total[15m]))",
+          "legendFormat": "{{type}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Delay status changes",
+      "description": "Shipments entering each delay status. A burst of severely_delayed usually means a fleet-wide disruption or stale GPS.",
+      "id": 43,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 140
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (status) (increase(fleetpulse_intelligence_delay_transitions_total[15m]))",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "ETA error at delivery (p50 / p90)",
+      "description": "Absolute difference between the last ETA and the actual delivery time, observed when a shipment is delivered.",
+      "id": 44,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 148
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(fleetpulse_intelligence_eta_error_seconds_bucket[6h])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(fleetpulse_intelligence_eta_error_seconds_bucket[6h])))",
+          "legendFormat": "p90",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Intelligence sweep",
+      "description": "Shipments re-evaluated by the alert monitor's sweep: changed, unchanged, or skipped because the evaluation worker held the row.",
+      "id": 45,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 148
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (result) (increase(fleetpulse_intelligence_sweep_shipments_total[15m]))",
+          "legendFormat": "{{result}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Intelligence alerts raised and auto-resolved",
+      "description": "SHIPMENT_DELAY, PROLONGED_STOP and ROUTE_DEVIATION alerts created and resolved by the system.",
+      "id": 46,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 156
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (type, severity) (increase(fleetpulse_alerts_created_total{type=~\"SHIPMENT_DELAY|PROLONGED_STOP|ROUTE_DEVIATION\"}[15m]))",
+          "legendFormat": "created {{type}} {{severity}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (type) (increase(fleetpulse_alerts_auto_resolved_total{type=~\"SHIPMENT_DELAY|PROLONGED_STOP|ROUTE_DEVIATION\"}[15m]))",
+          "legendFormat": "resolved {{type}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
     }
   ]
 }

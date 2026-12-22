@@ -293,6 +293,39 @@ class Settings(BaseSettings):
     # A new or changed geofence takes effect within this time; 0 disables caching.
     evaluation_cache_ttl_seconds: float = Field(default=5.0, ge=0, le=3600)
 
+    # Shipment intelligence (ETA, delivery-window delay, trips and stops). Runs in
+    # the evaluation worker on every GPS event and, for vehicles that have gone
+    # quiet, in the alert monitor's periodic sweep. All thresholds are documented
+    # in docs/intelligence.md; the cross-field rules are enforced at startup.
+    intelligence_enabled: bool = True
+    # Route plans: straight-line planned duration, and the default ETA speed.
+    intelligence_planning_speed_kmph: float = Field(default=50.0, gt=0, le=200)
+    intelligence_eta_min_speed_kmph: float = Field(default=10.0, gt=0, le=200)
+    intelligence_eta_max_speed_kmph: float = Field(default=110.0, gt=0, le=300)
+    # GPS younger than ``fresh`` gives full confidence; older than ``stale``, low.
+    intelligence_eta_fresh_seconds: int = Field(default=300, ge=10, le=86_400)
+    intelligence_eta_stale_seconds: int = Field(default=1800, ge=20, le=604_800)
+    # ``shipment.eta.updated`` is emitted when the ETA moves at least this much.
+    intelligence_eta_change_event_seconds: int = Field(default=300, ge=0, le=86_400)
+    # Delay classification against the delivery deadline.
+    intelligence_at_risk_margin_seconds: int = Field(default=900, ge=0, le=86_400)
+    intelligence_severe_delay_seconds: int = Field(default=3600, ge=1, le=604_800)
+    intelligence_delay_hysteresis_seconds: int = Field(default=300, ge=0, le=86_400)
+    # Raise SHIPMENT_DELAY alerts already at "at risk" (default: delayed and worse).
+    intelligence_at_risk_alerts_enabled: bool = False
+    # Trip and stop detection.
+    intelligence_moving_speed_kmph: float = Field(default=5.0, gt=0, le=50)
+    intelligence_stationary_radius_meters: float = Field(default=75.0, gt=0, le=5000)
+    intelligence_stop_min_seconds: int = Field(default=180, ge=10, le=86_400)
+    intelligence_prolonged_stop_seconds: int = Field(default=1200, ge=20, le=604_800)
+    intelligence_trip_end_stop_seconds: int = Field(default=3600, ge=30, le=604_800)
+    intelligence_max_gap_seconds: int = Field(default=900, ge=10, le=86_400)
+    intelligence_arrival_radius_meters: float = Field(default=250.0, gt=0, le=10_000)
+    # Re-evaluate ETA freshness and deadlines of quiet shipments in each alert
+    # monitor cycle (a vehicle that stops reporting still becomes "delayed").
+    intelligence_sweep_enabled: bool = True
+    intelligence_sweep_batch_size: int = Field(default=500, ge=1, le=10_000)
+
     # Host header allow-list (comma separated). ``*`` allows any host and is
     # rejected for staging/production, where Host-header attacks matter.
     allowed_hosts: str = Field(default="*", min_length=1)
@@ -496,6 +529,7 @@ class Settings(BaseSettings):
                 "ALERT_MONITOR_INTERVAL_SECONDS must be shorter than "
                 "ALERT_INACTIVITY_THRESHOLD_SECONDS"
             )
+        self._validate_intelligence()
         if self.monitor_vehicle_ids and self.alert_monitor_fleet_scope:
             raise ValueError(
                 "ALERT_MONITOR_VEHICLE_IDS and ALERT_MONITOR_FLEET_SCOPE are mutually exclusive"
@@ -569,6 +603,16 @@ class Settings(BaseSettings):
             )
         self._validate_kafka()
         return self
+
+    def _validate_intelligence(self) -> None:
+        # Builds the engine's own configuration objects, which own the rules
+        # (speed ordering, fresh < stale, stop < prolonged < trip end ...).
+        from app.services.intelligence.config import IntelligenceConfig
+
+        try:
+            IntelligenceConfig.from_settings(self)
+        except ValueError as exc:
+            raise ValueError(f"invalid INTELLIGENCE_* settings: {exc}") from exc
 
     def _validate_trusted_proxies(self) -> None:
         """Refuse proxy trust that would let any client choose its address."""

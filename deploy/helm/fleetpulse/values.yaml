@@ -205,6 +205,14 @@ config:
   TRUSTED_PROXY_CIDRS: ""
   # Retention of Idempotency-Key records (hours).
   IDEMPOTENCY_KEY_TTL_HOURS: "24"
+  # Shipment intelligence (evaluation worker, alert monitor sweep; the API
+  # uses the planning speed for route revisions). Shared by every pod. The
+  # tuning thresholds (INTELLIGENCE_ETA_*, *_STOP_*, delay margins) default in
+  # the application; add them here only to override. See docs/intelligence.md.
+  INTELLIGENCE_ENABLED: "true"
+  INTELLIGENCE_SWEEP_ENABLED: "true"
+  INTELLIGENCE_AT_RISK_ALERTS_ENABLED: "false"
+  INTELLIGENCE_PLANNING_SPEED_KMPH: "50"
   # RATE_LIMIT_FALLBACK_REPLICAS defaults to api.replicaCount + the rolling
   # surge (computed by the chart); set it here only to override.
 

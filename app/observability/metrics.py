@@ -261,6 +261,45 @@ ALERTS_OPEN = Gauge(
     ["type", "status"],
     registry=REGISTRY,
 )
+# Shipment intelligence. Labels are bounded enums (event type, outcome, status):
+# never vehicle or shipment ids.
+INTELLIGENCE_EVENTS = Counter(
+    "fleetpulse_intelligence_events_total",
+    "Intelligence events written to the event log (deduplicated writes not counted).",
+    ["type"],
+    registry=REGISTRY,
+)
+INTELLIGENCE_EVALUATIONS = Counter(
+    "fleetpulse_intelligence_evaluations_total",
+    "GPS events evaluated by the intelligence engine, by outcome.",
+    ["outcome"],
+    registry=REGISTRY,
+)
+INTELLIGENCE_DURATION = Histogram(
+    "fleetpulse_intelligence_evaluation_seconds",
+    "Time to evaluate one GPS event (one transaction), by stage.",
+    ["stage"],
+    buckets=_LATENCY_BUCKETS,
+    registry=REGISTRY,
+)
+INTELLIGENCE_ETA_ERROR = Histogram(
+    "fleetpulse_intelligence_eta_error_seconds",
+    "Absolute error of the last ETA before delivery (measured at delivery).",
+    buckets=(60, 300, 600, 900, 1800, 3600, 7200, 14_400, 43_200),
+    registry=REGISTRY,
+)
+INTELLIGENCE_DELAY_TRANSITIONS = Counter(
+    "fleetpulse_intelligence_delay_transitions_total",
+    "Shipment delay status changes, by new status.",
+    ["status"],
+    registry=REGISTRY,
+)
+INTELLIGENCE_SWEEP = Counter(
+    "fleetpulse_intelligence_sweep_shipments_total",
+    "Shipments re-evaluated by the periodic sweep, by result.",
+    ["result"],
+    registry=REGISTRY,
+)
 MONITOR_CYCLES = Counter(
     "fleetpulse_alert_monitor_cycles_total",
     "Inactivity monitor cycles, by result.",

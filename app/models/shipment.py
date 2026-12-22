@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, Enum, String, func
+from sqlalchemy import CheckConstraint, DateTime, Enum, String, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -21,6 +21,13 @@ class Shipment(Base):
     """A delivery request that can be assigned to a vehicle and driver."""
 
     __tablename__ = "shipments"
+    __table_args__ = (
+        CheckConstraint(
+            "earliest_delivery_at IS NULL OR latest_delivery_at IS NULL "
+            "OR earliest_delivery_at <= latest_delivery_at",
+            name="delivery_window_order",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -49,6 +56,21 @@ class Shipment(Base):
         server_default=ShipmentStatus.CREATED.value,
     )
     expected_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    #: Delivery window. ``latest_delivery_at`` (or, without it,
+    #: ``expected_delivery_at``) is the deadline delay intelligence measures.
+    earliest_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    latest_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    #: Set when the shipment moves to ``delivered``.
+    delivered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )

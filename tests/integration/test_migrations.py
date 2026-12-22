@@ -39,6 +39,7 @@ RETENTION_REVISION = "e4f7a2c95d18"
 EVENT_TIME_REVISION = "a7c3e9d51f02"
 DEVICE_IDENTITY_REVISION = "b8d4f2c6e913"
 IDEMPOTENCY_REVISION = "c3f7a9e2d415"
+INTELLIGENCE_REVISION = "d2e8b4f61a93"
 
 
 def admin_url(database_url: URL) -> URL:
@@ -118,6 +119,17 @@ RETENTION_TABLES = {"retention_runs", "retention_run_policies", "gps_telemetry_a
 EVENT_TIME_TABLES = {"gps_telemetry_quarantine", "telemetry_remediation_runs"}
 DEVICE_IDENTITY_TABLES = {"device_credentials"}
 IDEMPOTENCY_TABLES = {"idempotency_keys"}
+INTELLIGENCE_TABLES = {
+    "routes",
+    "route_revisions",
+    "shipment_route_assignments",
+    "shipment_intelligence",
+    "vehicle_movement",
+    "vehicle_trips",
+    "vehicle_stops",
+    "intelligence_events",
+}
+SHIPMENT_WINDOW_COLUMNS = ["earliest_delivery_at", "latest_delivery_at", "delivered_at"]
 
 
 async def seed_vehicle(database_dsn: str) -> str:
@@ -526,13 +538,14 @@ def test_dlq_registry_migration_upgrade_downgrade_reupgrade() -> None:
         command.upgrade(alembic_config, "head")
         fresh_head_tables = asyncio.run(table_names(temporary_dsn))
         # Later revisions only add tables (retention, event time, device
-        # identity); none is lost.
+        # identity, idempotency, intelligence); none is lost.
         assert fresh_head_tables == (
             reupgraded_tables
             | RETENTION_TABLES
             | EVENT_TIME_TABLES
             | DEVICE_IDENTITY_TABLES
             | IDEMPOTENCY_TABLES
+            | INTELLIGENCE_TABLES
         )
         assert asyncio.run(vehicle_exists(temporary_dsn, registration))
     finally:
@@ -714,9 +727,14 @@ def test_lineage_and_retention_migrations_upgrade_downgrade_reupgrade() -> None:
 
         command.upgrade(alembic_config, "head")
         # RETENTION_REVISION was the head when this test was written; later
-        # revisions are additive (event-time integrity adds two tables).
+        # revisions are additive (event time, device identity, idempotency and
+        # intelligence add tables).
         assert asyncio.run(table_names(temporary_dsn)) == (
-            head_tables | EVENT_TIME_TABLES | DEVICE_IDENTITY_TABLES | IDEMPOTENCY_TABLES
+            head_tables
+            | EVENT_TIME_TABLES
+            | DEVICE_IDENTITY_TABLES
+            | IDEMPOTENCY_TABLES
+            | INTELLIGENCE_TABLES
         )
         assert doubled not in asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
         assert lifecycle_rows_present(temporary_dsn, ids)
@@ -962,3 +980,224 @@ def test_idempotency_migration_is_additive_and_reversible() -> None:
             os.environ["DATABASE_URL"] = previous_database_url
         get_settings.cache_clear()
         asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+async def _seed_shipments(database_dsn: str) -> dict[str, UUID]:
+    """One delivered and one in-transit shipment, plus an alert, before upgrading."""
+    connection = await asyncpg.connect(database_dsn)
+    ids = {"delivered": uuid4(), "in_transit": uuid4(), "vehicle": uuid4()}
+    try:
+        await connection.execute(
+            "INSERT INTO vehicles (id, registration_number, vehicle_type, status) "
+            "VALUES ($1, $2, 'van', 'active')",
+            ids["vehicle"],
+            f"MIG-{ids['vehicle'].hex[:8]}",
+        )
+        for name in ("delivered", "in_transit"):
+            await connection.execute(
+                "INSERT INTO shipments (id, reference, origin, destination, status) "
+                "VALUES ($1, $2, $3::jsonb, $3::jsonb, $4)",
+                ids[name],
+                f"MIG-{ids[name].hex[:8]}",
+                '{"name": "x", "latitude": 1.0, "longitude": 2.0}',
+                name,
+            )
+    finally:
+        await connection.close()
+    return ids
+
+
+async def _intelligence_checks(database_dsn: str, ids: dict[str, UUID]) -> dict[str, object]:
+    connection = await asyncpg.connect(database_dsn)
+    observed: dict[str, object] = {}
+    try:
+        delivered_at = await connection.fetchval(
+            "SELECT delivered_at FROM shipments WHERE id = $1", ids["delivered"]
+        )
+        observed["backfilled_delivered_at"] = delivered_at is not None
+        observed["in_transit_delivered_at"] = await connection.fetchval(
+            "SELECT delivered_at FROM shipments WHERE id = $1", ids["in_transit"]
+        )
+        later = datetime.now(UTC)
+        try:
+            await connection.execute(
+                "UPDATE shipments SET earliest_delivery_at = $2, latest_delivery_at = $3 "
+                "WHERE id = $1",
+                ids["in_transit"],
+                later,
+                later - timedelta(hours=1),
+            )
+        except asyncpg.PostgresError as exc:
+            observed["inverted_window"] = type(exc).__name__
+        # New alert types are accepted; one unresolved delay alert per shipment.
+        insert_alert = (
+            "INSERT INTO alerts (id, type, severity, vehicle_id, shipment_id, dedupe_key, "
+            "title, message, occurred_at, details) VALUES ($1, $2, 'warning', $3, $4, $5, "
+            "'t', 'm', now(), '{}'::jsonb)"
+        )
+        await connection.execute(
+            insert_alert, uuid4(), "SHIPMENT_DELAY", ids["vehicle"], ids["in_transit"], "d1"
+        )
+        try:
+            await connection.execute(
+                insert_alert, uuid4(), "SHIPMENT_DELAY", ids["vehicle"], ids["in_transit"], "d2"
+            )
+        except asyncpg.PostgresError as exc:
+            observed["second_open_delay_alert"] = type(exc).__name__
+        try:
+            await connection.execute(
+                insert_alert, uuid4(), "NOT_A_TYPE", ids["vehicle"], ids["in_transit"], "d3"
+            )
+        except asyncpg.PostgresError as exc:
+            observed["unknown_alert_type"] = type(exc).__name__
+        # Only one active trip per vehicle.
+        insert_trip = (
+            "INSERT INTO vehicle_trips (id, vehicle_id, status, started_at, start_latitude, "
+            "start_longitude, distance_m) VALUES ($1, $2, 'active', now(), 0, 0, 0)"
+        )
+        await connection.execute(insert_trip, uuid4(), ids["vehicle"])
+        try:
+            await connection.execute(insert_trip, uuid4(), ids["vehicle"])
+        except asyncpg.PostgresError as exc:
+            observed["second_active_trip"] = type(exc).__name__
+        try:
+            await connection.execute(
+                "INSERT INTO intelligence_events (id, event_type, schema_version, dedupe_key, "
+                "occurred_at) VALUES ($1, 'x', '1', 'same', now()), ($2, 'x', '1', 'same', now())",
+                uuid4(),
+                uuid4(),
+            )
+        except asyncpg.PostgresError as exc:
+            observed["duplicate_event_dedupe_key"] = type(exc).__name__
+    finally:
+        await connection.close()
+    return observed
+
+
+async def _delete_new_type_alerts(database_dsn: str) -> None:
+    connection = await asyncpg.connect(database_dsn)
+    try:
+        await connection.execute(
+            "DELETE FROM alerts WHERE type IN ('SHIPMENT_DELAY', 'PROLONGED_STOP')"
+        )
+    finally:
+        await connection.close()
+
+
+def test_intelligence_migration_is_additive_guarded_and_reversible() -> None:
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_intelligence_migration_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_dsn = dsn(temporary_url)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_url.render_as_string(hide_password=False)
+    get_settings.cache_clear()
+
+    try:
+        command.upgrade(alembic_config, IDEMPOTENCY_REVISION)
+        before_tables = asyncio.run(table_names(temporary_dsn))
+        before_columns = asyncio.run(column_map(temporary_dsn))
+        ids = asyncio.run(_seed_shipments(temporary_dsn))
+
+        command.upgrade(alembic_config, INTELLIGENCE_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables | INTELLIGENCE_TABLES
+        after_columns = asyncio.run(column_map(temporary_dsn))
+        assert after_columns["shipments"] == before_columns["shipments"] + SHIPMENT_WINDOW_COLUMNS
+        assert {
+            name: columns
+            for name, columns in after_columns.items()
+            if name not in INTELLIGENCE_TABLES and name != "shipments"
+        } == {name: columns for name, columns in before_columns.items() if name != "shipments"}
+        assert asyncio.run(_intelligence_checks(temporary_dsn, ids)) == {
+            "backfilled_delivered_at": True,
+            "in_transit_delivered_at": None,
+            "inverted_window": "CheckViolationError",
+            "second_open_delay_alert": "UniqueViolationError",
+            "unknown_alert_type": "CheckViolationError",
+            "second_active_trip": "UniqueViolationError",
+            "duplicate_event_dedupe_key": "UniqueViolationError",
+        }
+
+        # The old schema cannot hold the new alert types: refuse, delete nothing.
+        with pytest.raises(RuntimeError, match="refusing to downgrade"):
+            command.downgrade(alembic_config, IDEMPOTENCY_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) >= INTELLIGENCE_TABLES
+
+        asyncio.run(_delete_new_type_alerts(temporary_dsn))
+        command.downgrade(alembic_config, IDEMPOTENCY_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables
+        assert asyncio.run(column_map(temporary_dsn)) == before_columns
+
+        command.upgrade(alembic_config, "head")
+        assert asyncio.run(table_names(temporary_dsn)) >= INTELLIGENCE_TABLES
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+async def _schema_drift(url: str) -> list[object]:
+    """Autogenerate's diff between the models and the database (asyncpg via run_sync)."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from app.models import Base
+
+    def compare(connection: object) -> list[object]:
+        context = MigrationContext.configure(connection, opts={"compare_type": True})  # type: ignore[arg-type]
+        return list(compare_metadata(context, Base.metadata))
+
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as connection:
+            return await connection.run_sync(compare)
+    finally:
+        await engine.dispose()
+
+
+def test_the_intelligence_models_match_the_migrated_schema() -> None:
+    """Models and migrations of the M5 tables must not drift apart."""
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_drift_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_url.render_as_string(hide_password=False)
+    get_settings.cache_clear()
+    try:
+        command.upgrade(alembic_config, "head")
+        drift = asyncio.run(
+            _schema_drift(
+                temporary_url.set(drivername="postgresql+asyncpg").render_as_string(
+                    hide_password=False
+                )
+            )
+        )
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+    touched = INTELLIGENCE_TABLES | {"shipments", "alerts"}
+
+    def concerns_m5(item: object) -> bool:
+        return any(name in repr(item) for name in touched)
+
+    assert [item for item in drift if concerns_m5(item)] == []

@@ -1,4 +1,4 @@
-"""Standalone evaluation worker: geofences and route deviation.
+"""Standalone evaluation worker: geofences, route deviation and shipment intelligence.
 
 Run it with::
 
@@ -48,6 +48,8 @@ from app.services.gps_consumer import (
     GpsConsumerService,
     NoopEventDeduplicator,
 )
+from app.services.intelligence.config import IntelligenceConfig
+from app.services.intelligence.engine import IntelligenceEngine
 from app.services.route_deviation import RouteDeviationConfig, RouteDeviationEvaluator
 from app.workers.runtime import WorkerObservability, install_shutdown_handlers
 
@@ -94,6 +96,7 @@ def build_worker(settings: Settings) -> EvaluationResources:
             max_future_skew_seconds=settings.gps_max_future_skew_seconds,
         ),
         deviations,
+        IntelligenceEngine(session_factory, IntelligenceConfig.from_settings(settings)),
     )
     registry = (
         DlqMessageRegistry(

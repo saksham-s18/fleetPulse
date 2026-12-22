@@ -219,6 +219,60 @@ class AlertRepository:
             resolved.append(alert.id)
         return resolved
 
+    async def find_unresolved(
+        self,
+        *,
+        type: AlertType,
+        vehicle_id: UUID | None = None,
+        shipment_id: UUID | None = None,
+    ) -> Alert | None:
+        """The (single) unresolved alert of one kind, locked for update.
+
+        Used for kinds a partial unique index keeps to one unresolved alert per
+        shipment (``SHIPMENT_DELAY``) or per vehicle (``PROLONGED_STOP``).
+        """
+        if vehicle_id is None and shipment_id is None:
+            raise ValueError("vehicle_id or shipment_id is required")
+        conditions = [Alert.type == type, Alert.status != AlertStatus.RESOLVED]
+        if vehicle_id is not None:
+            conditions.append(Alert.vehicle_id == vehicle_id)
+        if shipment_id is not None:
+            conditions.append(Alert.shipment_id == shipment_id)
+        statement = (
+            select(Alert)
+            .where(and_(*conditions))
+            .order_by(Alert.created_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        return (await self._session.execute(statement)).scalar_one_or_none()
+
+    def escalate(
+        self,
+        alert: Alert,
+        severity: AlertSeverity,
+        *,
+        note: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Raise ``alert``'s severity in place, keeping its status and history.
+
+        The status does not change; the escalation is recorded as a history
+        entry (``from_status == to_status``) so the timeline shows it.
+        """
+        alert.severity = severity
+        if details:
+            alert.details = {**(alert.details or {}), **details}
+        self._session.add(
+            AlertTransition(
+                alert_id=alert.id,
+                from_status=alert.status,
+                to_status=alert.status,
+                actor=SYSTEM_ACTOR,
+                note=note,
+            )
+        )
+
     async def count_unresolved_by_type(self) -> dict[tuple[AlertType, AlertStatus], int]:
         rows = await self._session.execute(
             select(Alert.type, Alert.status, func.count())

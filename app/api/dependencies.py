@@ -25,9 +25,11 @@ from app.services.gps_dedupe import GpsDuplicateGuard
 from app.services.gps_history import GpsHistoryService
 from app.services.gps_publisher import GpsEventPublisher
 from app.services.idempotency import IdempotencyService
+from app.services.intelligence_query import IntelligenceQueryService
 from app.services.live_location import LiveLocationService
 from app.services.replay_jobs import ReplayJobService
 from app.services.retention import RetentionService
+from app.services.route import RouteService
 from app.services.shipment import ShipmentService
 from app.services.users import UserService
 from app.services.vehicle import VehicleService
@@ -123,6 +125,17 @@ def get_alert_service(session: SessionDep) -> AlertService:
 
 def get_geofence_service(session: SessionDep) -> GeofenceService:
     return GeofenceService(session)
+
+
+def get_route_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> RouteService:
+    return RouteService(session, planning_speed_kmph=settings.intelligence_planning_speed_kmph)
+
+
+def get_intelligence_query_service(session: SessionDep) -> IntelligenceQueryService:
+    return IntelligenceQueryService(session)
 
 
 def get_idempotency_service(
@@ -239,3 +252,7 @@ DeviceCredentialServiceDep = Annotated[
 IngestAuthorizerDep = Annotated[IngestAuthorizer, Depends(get_ingest_authorizer)]
 DeviceIngestLimiterDep = Annotated[RequestLimiter, Depends(get_device_ingest_limiter)]
 GpsDuplicateGuardDep = Annotated[GpsDuplicateGuard, Depends(get_gps_duplicate_guard)]
+RouteServiceDep = Annotated[RouteService, Depends(get_route_service)]
+IntelligenceQueryServiceDep = Annotated[
+    IntelligenceQueryService, Depends(get_intelligence_query_service)
+]

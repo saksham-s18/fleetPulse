@@ -21,11 +21,13 @@ from app.api.routes import (
     drivers,
     geofences,
     health,
+    intelligence,
     locations,
     metrics,
     replay_jobs,
     retention,
     root,
+    route_plans,
     shipments,
     users,
     vehicles,
@@ -235,6 +237,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(locations.router, prefix="/api/v1")
     app.include_router(alerts.router, prefix="/api/v1")
     app.include_router(geofences.router, prefix="/api/v1")
+    app.include_router(route_plans.router, prefix="/api/v1")
+    app.include_router(intelligence.router, prefix="/api/v1")
     app.include_router(replay_jobs.router, prefix="/api/v1")
     app.include_router(dlq.router, prefix="/api/v1")
     app.include_router(retention.router, prefix="/api/v1")

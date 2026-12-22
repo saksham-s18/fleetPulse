@@ -2,11 +2,21 @@
 
 Baseline
 --------
-The expected route of a shipment is the great-circle segment from its origin to
-its destination. A position's *deviation* is its shortest distance to that
-segment (:func:`app.services.geometry.distance_to_segment_meters`). This is a
-deliberately simple, deterministic baseline that needs no routing service;
-replacing it only means supplying a different ``deviation_meters`` function.
+The expected route of a shipment is its assigned route plan (the polyline of
+the active ``shipment_route_assignments`` revision, see
+:mod:`app.services.intelligence.route_geometry`) or, without one, the
+great-circle segment from its origin to its destination. A position's
+*deviation* is its shortest distance to that path. Both are deterministic and
+need no routing service. Because a revision is immutable, a re-planned route
+(new revision) is a new baseline: alerts raised against the old path resolve as
+soon as a position is within the clear distance of the new one.
+
+Evidence
+--------
+Each deviation alert carries the deviation, threshold, position, route kind
+and revision; raising it records a ``vehicle.route_deviation`` intelligence
+event and resolving it (back on route) a ``vehicle.route_rejoined`` event, in
+the same transaction as the alert change.
 
 Rules
 -----
@@ -35,7 +45,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -50,6 +60,8 @@ from app.repositories.alert import AlertRepository, NewAlert
 from app.repositories.gps_telemetry import GpsTelemetryRepository
 from app.schemas.gps import GpsEvent
 from app.services.geometry import Point, distance_to_segment_meters
+from app.services.intelligence import events as ev
+from app.services.intelligence.route_geometry import RouteGeometry
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +91,17 @@ class RouteBaseline:
     origin: Point
     destination: Point
     in_transit: bool
+    #: The planned route's polyline; ``None`` means the straight segment.
+    path: RouteGeometry | None = None
+    route_revision_id: UUID | None = None
+
+    @property
+    def route_kind(self) -> str:
+        return "planned_route" if self.path is not None else "straight_line"
 
     def deviation_meters(self, point: Point) -> float:
+        if self.path is not None:
+            return self.path.project(point).distance_m
         return distance_to_segment_meters(point, self.origin, self.destination)
 
 
@@ -104,6 +125,18 @@ def _coordinates(location: dict[str, Any] | None) -> Point | None:
     if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
         return None
     return float(latitude), float(longitude)
+
+
+async def _with_planned_route(
+    session: AsyncSession, shipment: Shipment, baseline: RouteBaseline
+) -> RouteBaseline:
+    # Imported here: the engine module imports this package's siblings.
+    from app.services.intelligence.engine import RouteResolver
+
+    route = await RouteResolver().for_shipment(session, shipment)
+    if route is None or route.revision_id is None:
+        return baseline
+    return replace(baseline, path=route.geometry, route_revision_id=route.revision_id)
 
 
 class DeviationOutcome(StrEnum):
@@ -148,6 +181,8 @@ class _BaselineCache:
             async with self._session_factory() as session:
                 shipment = await session.get(Shipment, shipment_id)
                 baseline = None if shipment is None else baseline_from_shipment(shipment)
+                if shipment is not None and baseline is not None:
+                    baseline = await _with_planned_route(session, shipment, baseline)
             if len(self._entries) > 10_000:  # bounded: drop everything rather than grow forever
                 self._entries.clear()
             self._entries[shipment_id] = (self._clock(), baseline)
@@ -196,6 +231,7 @@ class RouteDeviationEvaluator:
                 now=now,
                 outcome=DeviationOutcome.ON_ROUTE,
                 deviation=deviation,
+                baseline=baseline,
             )
         if deviation <= threshold:
             return DeviationResult(DeviationOutcome.NEUTRAL, deviation)
@@ -209,6 +245,7 @@ class RouteDeviationEvaluator:
         now: datetime,
         outcome: DeviationOutcome,
         deviation: float | None,
+        baseline: RouteBaseline | None = None,
     ) -> DeviationResult:
         assert event.shipment_id is not None
         async with self._session_factory() as session:
@@ -221,6 +258,23 @@ class RouteDeviationEvaluator:
                 # A late "on route" observation must not close a newer alert.
                 occurred_before=event.recorded_at,
             )
+            if resolved and baseline is not None and deviation is not None:
+                await ev.record_event(
+                    session,
+                    event_type=ev.EventType.ROUTE_REJOINED,
+                    dedupe_key=f"rejoin:{event.vehicle_id}:{event.shipment_id}:{event.event_id}",
+                    occurred_at=event.recorded_at,
+                    payload=ev.RouteRejoined(
+                        route_revision_id=baseline.route_revision_id,
+                        route_kind=baseline.route_kind,
+                        deviation_meters=round(deviation, 1),
+                        position=ev.Position(latitude=event.latitude, longitude=event.longitude),
+                        resolved_alerts=len(resolved),
+                    ),
+                    vehicle_id=event.vehicle_id,
+                    shipment_id=event.shipment_id,
+                    correlation_id=str(event.event_id),
+                )
             await session.commit()
         if resolved:
             ALERTS_RESOLVED_BY_SYSTEM.labels(AlertType.ROUTE_DEVIATION.value).inc(len(resolved))
@@ -277,9 +331,31 @@ class RouteDeviationEvaluator:
                         "longitude": event.longitude,
                         "origin": list(baseline.origin),
                         "destination": list(baseline.destination),
+                        "route_kind": baseline.route_kind,
+                        "route_revision_id": None
+                        if baseline.route_revision_id is None
+                        else str(baseline.route_revision_id),
                     },
                 )
             )
+            if created is not None:
+                await ev.record_event(
+                    session,
+                    event_type=ev.EventType.ROUTE_DEVIATION,
+                    dedupe_key=f"deviation:{event.vehicle_id}:{event.shipment_id}:{event.event_id}",
+                    occurred_at=event.recorded_at,
+                    payload=ev.RouteDeviation(
+                        route_revision_id=baseline.route_revision_id,
+                        route_kind=baseline.route_kind,
+                        deviation_meters=round(deviation, 1),
+                        threshold_meters=threshold,
+                        position=ev.Position(latitude=event.latitude, longitude=event.longitude),
+                        alert_id=created,
+                    ),
+                    vehicle_id=event.vehicle_id,
+                    shipment_id=event.shipment_id,
+                    correlation_id=str(event.event_id),
+                )
             await session.commit()
         if created is not None:
             ALERTS_CREATED.labels(AlertType.ROUTE_DEVIATION.value, severity.value).inc()
