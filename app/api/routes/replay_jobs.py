@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import ReplayJobServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.models.enums import ReplayJobKind, ReplayJobStatus
 from app.schemas.common import Page
@@ -63,7 +64,7 @@ async def create_replay_job(
 )
 async def list_replay_jobs(
     service: ReplayJobServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[ReplayJobStatus | None, Query(alias="status")] = None,
     kind: ReplayJobKind | None = None,

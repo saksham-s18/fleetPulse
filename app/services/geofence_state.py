@@ -20,7 +20,7 @@ Rules
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID
 
@@ -120,4 +120,41 @@ def advance(
             state_changed_at=state_changed_at,
         ),
         transition,
+    )
+
+
+def heal_future_snapshot(
+    snapshot: ZoneSnapshot, *, now: datetime, max_future_skew: timedelta
+) -> ZoneSnapshot | None:
+    """Repair a snapshot poisoned by a future-dated observation, or ``None``.
+
+    Before event-time validation existed, a single observation dated in the
+    future became ``last_recorded_at`` and every later (valid) observation was
+    skipped as out of order. Anything later than ``now + max_future_skew`` is
+    impossible, so:
+
+    - ``last_recorded_at``/``last_event_id`` fall back to the baseline
+      (:data:`EPOCH`, :data:`NIL_EVENT_ID`), so the next valid observation is
+      applied;
+    - a pending transition that *started* in the future is dropped (its dwell
+      clock is meaningless), while a pending transition that started at a
+      plausible time keeps its dwell history;
+    - a future ``state_changed_at`` is clamped to ``now``.
+
+    ``zone_state`` is never changed: the vehicle is not re-announced, so no
+    duplicate enter/exit alert can result from the repair itself.
+    """
+    limit = now + max_future_skew
+    future_last = snapshot.last_recorded_at > limit
+    future_pending = snapshot.pending_since is not None and snapshot.pending_since > limit
+    future_change = snapshot.state_changed_at is not None and snapshot.state_changed_at > limit
+    if not (future_last or future_pending or future_change):
+        return None
+    return ZoneSnapshot(
+        zone_state=snapshot.zone_state,
+        pending_state=None if future_pending else snapshot.pending_state,
+        pending_since=None if future_pending else snapshot.pending_since,
+        last_recorded_at=EPOCH if future_last else snapshot.last_recorded_at,
+        last_event_id=NIL_EVENT_ID if future_last else snapshot.last_event_id,
+        state_changed_at=now if future_change else snapshot.state_changed_at,
     )

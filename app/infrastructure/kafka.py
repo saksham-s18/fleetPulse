@@ -16,17 +16,33 @@ Design notes:
   their relative order.
 - Topics are created explicitly at startup (partition count and replication
   factor come from settings); broker auto-topic creation stays disabled.
+  ``min.insync.replicas`` and ``retention.ms`` are explicit too, see
+  :mod:`app.infrastructure.kafka_topics`.
+- With ``acks=all`` a write is acknowledged only after ``min.insync.replicas``
+  replicas have it. When fewer replicas are in sync the broker answers
+  NOT_ENOUGH_REPLICAS, aiokafka retries, and the bounded wait in ``publish``
+  turns it into a 503: an event is never reported as accepted unless it is
+  durably replicated. A timed-out send may still be delivered later (the
+  record stays in the producer buffer), which is safe because every consumer
+  is idempotent on ``event_id`` - at-least-once, never exactly-once.
+- Transport security (TLS, SASL) comes from one
+  :class:`~app.infrastructure.kafka_security.KafkaSecurity` shared by the
+  producer and the topic administration client.
 """
+
+__all__ = ["KafkaGpsEventPublisher", "ensure_topic"]
 
 import asyncio
 import json
 import logging
+from datetime import UTC, datetime
 
 from aiokafka import AIOKafkaProducer
-from aiokafka.admin import AIOKafkaAdminClient, NewTopic
-from aiokafka.errors import KafkaError, TopicAlreadyExistsError
+from aiokafka.errors import KafkaError
 
 from app.core.context import KAFKA_CORRELATION_HEADER, get_correlation_id
+from app.infrastructure.kafka_security import PLAINTEXT, KafkaSecurity
+from app.infrastructure.kafka_topics import UNMANAGED, TopicPolicy, ensure_topic
 from app.observability.tracing import (
     SpanKind,
     inject_trace_headers,
@@ -34,65 +50,10 @@ from app.observability.tracing import (
     start_span,
 )
 from app.schemas.gps import GpsEvent
+from app.services.event_time import INGESTED_AT_HEADER, format_ingested_at
 from app.services.gps_publisher import GpsPublishError
 
 logger = logging.getLogger(__name__)
-
-
-async def ensure_topic(
-    *,
-    bootstrap_servers: str,
-    topic: str,
-    partitions: int,
-    replication_factor: int,
-    client_id: str = "fleetpulse-kafka-admin",
-) -> None:
-    """Create ``topic`` with an explicit shape unless it already exists.
-
-    Broker auto-topic creation is disabled in Compose, so both the API producer
-    and the consumer worker create their topics (GPS and dead-letter) here.
-    Errors are left unwrapped so each caller can translate them into its own
-    domain error.
-    """
-    if not bootstrap_servers:
-        raise ValueError("bootstrap_servers must not be empty")
-    if not topic:
-        raise ValueError("topic must not be empty")
-    if partitions < 1:
-        raise ValueError("partitions must be at least 1")
-    if replication_factor < 1:
-        raise ValueError("replication_factor must be at least 1")
-
-    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap_servers, client_id=client_id)
-    try:
-        await admin.start()
-        existing = await admin.list_topics()
-        if topic in existing:
-            logger.info("Kafka topic %s already exists", topic)
-            return
-        try:
-            await admin.create_topics(
-                [
-                    NewTopic(
-                        topic,
-                        num_partitions=partitions,
-                        replication_factor=replication_factor,
-                    )
-                ]
-            )
-        except TopicAlreadyExistsError:
-            # The API and worker can start together; whoever loses the race
-            # simply continues with the topic the other one created.
-            logger.info("Kafka topic %s was created concurrently", topic)
-            return
-        logger.info(
-            "Created Kafka topic %s (%d partitions, replication factor %d)",
-            topic,
-            partitions,
-            replication_factor,
-        )
-    finally:
-        await admin.close()
 
 
 class KafkaGpsEventPublisher:
@@ -106,6 +67,8 @@ class KafkaGpsEventPublisher:
         partitions: int,
         replication_factor: int,
         delivery_timeout_seconds: float,
+        security: KafkaSecurity | None = None,
+        topic_policy: TopicPolicy | None = None,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -123,11 +86,14 @@ class KafkaGpsEventPublisher:
         self._replication_factor = replication_factor
         self._bootstrap_servers = bootstrap_servers
         self._delivery_timeout_seconds = delivery_timeout_seconds
+        self._security = security or PLAINTEXT
+        self._topic_policy = topic_policy or UNMANAGED
         self._started = False
         self._closed = False
         self._producer = AIOKafkaProducer(
             bootstrap_servers=bootstrap_servers,
             client_id="fleetpulse-gps-producer",
+            **self._security.client_kwargs(),
             acks="all",
             enable_idempotence=True,
             # Bounds a single broker request; the total acknowledgement wait
@@ -151,7 +117,9 @@ class KafkaGpsEventPublisher:
         except (TimeoutError, KafkaError, OSError) as exc:
             raise GpsPublishError("GPS producer failed to start") from exc
         self._started = True
-        logger.info("GPS producer started for topic %s", self._topic)
+        logger.info(
+            "GPS producer started for topic %s (%s)", self._topic, self._security.describe()
+        )
 
     async def publish(self, event: GpsEvent) -> None:
         """Serialise and deliver one event, waiting for broker acknowledgement."""
@@ -178,6 +146,9 @@ class KafkaGpsEventPublisher:
                 if correlation_id is not None
                 else []
             )
+            # Trusted ingestion time (see app.services.event_time): consumers
+            # validate against min(this header, their own clock).
+            headers.append((INGESTED_AT_HEADER, format_ingested_at(datetime.now(UTC))))
             # W3C trace context of this producer span: the consumers continue
             # the same trace (nothing is added while tracing is disabled).
             headers = inject_trace_headers(headers)
@@ -237,6 +208,8 @@ class KafkaGpsEventPublisher:
                 partitions=self._partitions,
                 replication_factor=self._replication_factor,
                 client_id="fleetpulse-gps-admin",
+                security=self._security,
+                policy=self._topic_policy,
             )
         except (TimeoutError, KafkaError, OSError) as exc:
-            raise GpsPublishError("GPS topic could not be created") from exc
+            raise GpsPublishError("GPS topic could not be created or verified") from exc

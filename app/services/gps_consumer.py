@@ -21,7 +21,9 @@ import json
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
@@ -36,7 +38,11 @@ from app.core.context import (
     KAFKA_DLQ_REPLAY_ID_HEADER,
     correlation_scope,
 )
-from app.observability.metrics import CONSUMER_DURATION, CONSUMER_MESSAGES
+from app.observability.metrics import (
+    CONSUMER_DURATION,
+    CONSUMER_MESSAGES,
+    EVENT_TIME_REJECTIONS,
+)
 from app.observability.tracing import (
     SpanKind,
     current_traceparent,
@@ -45,11 +51,24 @@ from app.observability.tracing import (
     start_span,
 )
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
+from app.services.event_time import (
+    INGESTED_AT_HEADER,
+    EventTimePolicy,
+    EventTimeViolation,
+    configured_policy,
+    parse_ingested_at,
+    trusted_received_at,
+    utc_now,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DEDUPLICATION_CAPACITY = 100_000
 _MAX_ERROR_MESSAGE_LENGTH = 500
+#: Permanent payload failures: quarantined after one attempt, never retried.
+INVALID_PAYLOAD_ERROR_TYPES = frozenset(
+    {"invalid_json", "invalid_schema", *(violation.value for violation in EventTimeViolation)}
+)
 
 
 class GpsConsumerError(Exception):
@@ -146,6 +165,14 @@ class GpsMessage:
         """Id of the DLQ replay attempt that re-published this record, if any."""
         return _uuid_or_none(self._header_text(KAFKA_DLQ_REPLAY_ID_HEADER))
 
+    @property
+    def ingested_at(self) -> datetime | None:
+        """Trusted ingestion time header, or ``None`` when absent or malformed.
+
+        Only an upper bound: consumers use ``min(header, own clock)``.
+        """
+        return parse_ingested_at(self._header_text(INGESTED_AT_HEADER))
+
     def _header_text(self, header: str) -> str | None:
         for name, value in self.headers:
             if name == header:
@@ -196,6 +223,10 @@ class DeadLetterRecord:
     replay_id: UUID | None = None
     #: W3C ``traceparent`` of the consumer span that gave up on the record.
     trace_parent: str | None = None
+    #: Trusted receive time the record was validated against (server clock or
+    #: the API ingestion header, whichever is earlier). Preserved through the
+    #: DLQ so a replay re-validates against the same instant.
+    ingested_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +369,8 @@ class GpsConsumerService:
         retry_delay_seconds: float = 1.0,
         consumer_name: str = "gps",
         consumer_group: str | None = None,
+        event_time_policy: EventTimePolicy | None = None,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -355,6 +388,8 @@ class GpsConsumerService:
         self._consumer_name = consumer_name
         #: Span attribute only (never a metric label).
         self._consumer_group = consumer_group
+        self._policy = event_time_policy if event_time_policy is not None else configured_policy()
+        self._clock = clock
         self.stats = GpsConsumerStats()
 
     async def process(self, message: GpsMessage) -> ConsumeResult:
@@ -402,6 +437,9 @@ class GpsConsumerService:
 
     async def _process(self, message: GpsMessage) -> ConsumeResult:
         self.stats.received += 1
+        # The receive time is never taken from the payload: the API's trusted
+        # header can only tighten it (see app.services.event_time).
+        received_at = trusted_received_at(message.ingested_at, self._clock())
 
         event, error_type, error_message = self._deserialize(message)
         if event is None:
@@ -411,8 +449,24 @@ class GpsConsumerService:
                 error_message=error_message,
                 event_id=None,
                 attempts=1,
+                ingested_at=received_at,
             )
             return ConsumeResult(GpsConsumeOutcome.QUARANTINED)
+
+        issue = self._policy.check_event(event, received_at=received_at)
+        if issue is not None:
+            # Permanent: retrying cannot make the observation plausible, and a
+            # handler must never see it (it would poison Redis/geofence state).
+            EVENT_TIME_REJECTIONS.labels(self._consumer_name, issue.violation.value).inc()
+            await self._quarantine(
+                message,
+                error_type=issue.violation.value,
+                error_message=issue.message,
+                event_id=event.event_id,
+                attempts=1,
+                ingested_at=received_at,
+            )
+            return ConsumeResult(GpsConsumeOutcome.QUARANTINED, event.event_id)
 
         if await self._deduplicator.seen(event.event_id):
             self.stats.duplicates += 1
@@ -491,6 +545,7 @@ class GpsConsumerService:
             error_message=f"{type(last_error).__name__}: {last_error}",
             event_id=event.event_id,
             attempts=self._max_attempts,
+            ingested_at=received_at,
         )
         return ConsumeResult(GpsConsumeOutcome.QUARANTINED, event.event_id)
 
@@ -509,6 +564,7 @@ class GpsConsumerService:
         error_message: str,
         event_id: UUID | None,
         attempts: int,
+        ingested_at: datetime | None = None,
     ) -> None:
         """Dead-letter a message and wait for the acknowledgement."""
         record = DeadLetterRecord(
@@ -525,6 +581,7 @@ class GpsConsumerService:
             replay_of_message_id=message.replay_of_message_id,
             replay_id=message.replay_id,
             trace_parent=current_traceparent(),
+            ingested_at=ingested_at,
         )
         try:
             await self._dead_letters.publish(record)
@@ -537,7 +594,7 @@ class GpsConsumerService:
             ) from exc
 
         self.stats.quarantined += 1
-        if error_type in {"invalid_json", "invalid_schema"}:
+        if error_type in INVALID_PAYLOAD_ERROR_TYPES:
             self.stats.invalid += 1
         logger.warning(
             "Quarantined message at %s[%d]@%d (%s)",

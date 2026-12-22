@@ -179,6 +179,13 @@ class DlqMessage(Base):
     )
     #: W3C ``traceparent`` of the consumer span that quarantined the record.
     trace_parent: Mapped[str | None] = mapped_column(String(55), nullable=True)
+    #: Trusted receive time the original record was validated against (the API
+    #: ingestion header or the consumer clock, whichever was earlier). A DLQ
+    #: replay re-validates event time against it; ``NULL`` for rows registered
+    #: before this column existed, which fall back to ``quarantined_at``.
+    original_ingested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     quarantined_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

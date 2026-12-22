@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import ScalarSelect, case, func, select, update
+from sqlalchemy import DateTime, ScalarSelect, case, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -81,7 +81,9 @@ def classify_failure(error_type: str, consumer: str) -> DlqFailureCategory:
     lowered = error_type.lower()
     if lowered == "invalid_json":
         return DlqFailureCategory.INVALID_MESSAGE
-    if lowered == "invalid_schema":
+    if lowered in ("invalid_schema", "invalid_event_time", "invalid_speed"):
+        # Event-time and speed violations are contract violations too; the
+        # precise reason stays in ``error_type``.
         return DlqFailureCategory.SCHEMA_VALIDATION
     if "postgres" in lowered or "database" in lowered or "sqlalchemy" in lowered:
         return DlqFailureCategory.DATABASE
@@ -230,6 +232,7 @@ class DlqMessageRegistry:
             "replay_of_message_id": _existing(DlqMessage.id, record.replay_of_message_id),
             "replay_id": _existing(DlqReplay.id, record.replay_id),
             "trace_parent": record.trace_parent,
+            "original_ingested_at": record.ingested_at,
             "quarantined_at": func.now(),
             "last_failure_at": func.now(),
             "registered_at": func.now(),
@@ -255,6 +258,15 @@ class DlqMessageRegistry:
             ),
             else_=DlqMessage.status,
         )
+        # The trusted reference time only ever moves earlier (a redelivery is
+        # validated later than the first delivery), never later.
+        if record.ingested_at is None:
+            del updates["original_ingested_at"]
+        else:
+            updates["original_ingested_at"] = func.least(
+                DlqMessage.original_ingested_at,
+                literal(record.ingested_at, DateTime(timezone=True)),
+            )
         if copy.stored:
             # A fresh inline copy invalidates an earlier retention purge.
             updates["payload_purged_at"] = None

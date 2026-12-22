@@ -9,10 +9,18 @@ ingestion path.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 
-from app.api.dependencies import GeofenceServiceDep
+from app.api.dependencies import GeofenceServiceDep, IdempotencyServiceDep
+from app.api.idempotency import (
+    IDEMPOTENCY_REPLAYED_HEADER,
+    IdempotencyKeyHeader,
+    IdempotentResourceGoneError,
+    idempotency_scope,
+)
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
+from app.core.exceptions import NotFoundError
 from app.models.enums import GeofenceShape, ZoneState
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
@@ -23,11 +31,13 @@ from app.schemas.geofence import (
     GeofenceUpdate,
 )
 from app.security.permissions import Permission
+from app.services.idempotency import Replay, request_fingerprint
 
 router = APIRouter(prefix="/geofences", tags=["geofences"])
 
 _READ = [Depends(require_permission(Permission.GEOFENCE_READ))]
 _WRITE = [Depends(require_permission(Permission.GEOFENCE_WRITE))]
+_CREATE_OPERATION = "geofence.create"
 
 _NOT_FOUND: dict[int | str, dict[str, object]] = {
     404: {"model": ErrorResponse, "description": "The geofence does not exist."},
@@ -44,12 +54,56 @@ _INVALID: dict[int | str, dict[str, object]] = {
     summary="Create a circular or polygonal geofence",
     dependencies=_WRITE,
     responses={
+        400: {"model": ErrorResponse, "description": "Malformed Idempotency-Key."},
         404: {"model": ErrorResponse, "description": "The vehicle does not exist."},
-        **_INVALID,
+        409: {
+            "model": ErrorResponse,
+            "description": "The geofence created under this Idempotency-Key was deleted "
+            "(`idempotency_resource_gone`).",
+        },
+        422: {
+            "model": ErrorResponse,
+            "description": "The request failed validation, or the Idempotency-Key was "
+            "already used for a different request (`idempotency_key_reused`).",
+        },
     },
 )
-async def create_geofence(payload: GeofenceCreate, service: GeofenceServiceDep) -> GeofenceRead:
-    return await service.create(payload)
+async def create_geofence(
+    payload: GeofenceCreate,
+    service: GeofenceServiceDep,
+    idempotency: IdempotencyServiceDep,
+    request: Request,
+    response: Response,
+    idempotency_key: IdempotencyKeyHeader = None,
+) -> GeofenceRead:
+    """Create a geofence.
+
+    With an ``Idempotency-Key``, a resend of the same request returns the
+    geofence created the first time (current state, ``Idempotent-Replayed:
+    true``) instead of creating a duplicate that would raise duplicate alerts.
+    """
+    if idempotency_key is None:
+        return await service.create(payload)
+    outcome = await idempotency.begin(
+        scope=idempotency_scope(_CREATE_OPERATION),
+        key=idempotency_key,
+        request_hash=request_fingerprint(
+            request.method, request.url.path, payload.model_dump(mode="json")
+        ),
+        resource_type="geofence",
+        status_code=status.HTTP_201_CREATED,
+        operation=_CREATE_OPERATION,
+    )
+    if isinstance(outcome, Replay):
+        response.headers[IDEMPOTENCY_REPLAYED_HEADER] = "true"
+        try:
+            return await service.get(outcome.resource_id)
+        except NotFoundError:
+            raise IdempotentResourceGoneError(
+                "The geofence created with this Idempotency-Key no longer exists.",
+                details={"geofence_id": str(outcome.resource_id)},
+            ) from None
+    return await service.create(payload, geofence_id=outcome.resource_id)
 
 
 @router.get(
@@ -60,7 +114,7 @@ async def create_geofence(payload: GeofenceCreate, service: GeofenceServiceDep) 
 )
 async def list_geofences(
     service: GeofenceServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     is_active: bool | None = None,
     vehicle_id: UUID | None = None,
@@ -139,7 +193,7 @@ async def delete_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> Res
 async def list_geofence_vehicle_states(
     geofence_id: UUID,
     service: GeofenceServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     zone_state: Annotated[ZoneState | None, Query(alias="state")] = None,
 ) -> Page[GeofenceStateRead]:

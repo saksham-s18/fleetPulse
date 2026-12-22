@@ -162,7 +162,7 @@ Configuration
 
 {{/* Keys that must only ever come from the Secret. */}}
 {{- define "fleetpulse.secretOnlyKeys" -}}
-DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN,AUTH_BOOTSTRAP_ADMIN_EMAIL,AUTH_BOOTSTRAP_ADMIN_PASSWORD
+DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN,AUTH_BOOTSTRAP_ADMIN_EMAIL,AUTH_BOOTSTRAP_ADMIN_PASSWORD,KAFKA_SASL_PASSWORD,KAFKA_SSL_KEY_PASSWORD
 {{- end -}}
 
 {{/*
@@ -182,12 +182,40 @@ startup, so the mistake surfaces at `helm template` time.
 {{- range $k, $v := .Values.retention.config -}}
 {{- $_ := set $cfg (upper $k) (toString $v) -}}
 {{- end -}}
+{{- if not (hasKey $cfg "RATE_LIMIT_FALLBACK_REPLICAS") -}}
+{{- $_ := set $cfg "RATE_LIMIT_FALLBACK_REPLICAS" (include "fleetpulse.apiMaxProcesses" .) -}}
+{{- end -}}
 {{- $_ := set $cfg "KAFKA_BOOTSTRAP_SERVERS" (toString .Values.kafka.bootstrapServers) -}}
 {{- $_ := set $cfg "KAFKA_GPS_TOPIC" (toString .Values.kafka.gpsTopic) -}}
 {{- $_ := set $cfg "KAFKA_GPS_PARTITIONS" (toString .Values.kafka.gpsPartitions) -}}
 {{- $_ := set $cfg "KAFKA_GPS_REPLICATION_FACTOR" (toString .Values.kafka.gpsReplicationFactor) -}}
 {{- $_ := set $cfg "KAFKA_CONSUMER_GROUP_ID" (toString .Values.kafka.gpsConsumerGroupId) -}}
 {{- $_ := set $cfg "KAFKA_EVALUATION_CONSUMER_GROUP_ID" (toString .Values.kafka.evaluationConsumerGroupId) -}}
+{{- include "fleetpulse.validateKafka" . -}}
+{{- $sec := .Values.kafka.security -}}
+{{- $_ := set $cfg "KAFKA_MIN_INSYNC_REPLICAS" (toString .Values.kafka.minInsyncReplicas) -}}
+{{- $_ := set $cfg "KAFKA_GPS_RETENTION_MS" (toString (int64 .Values.kafka.gpsRetentionMs)) -}}
+{{- $_ := set $cfg "KAFKA_DLQ_RETENTION_MS" (toString (int64 .Values.kafka.dlqRetentionMs)) -}}
+{{- $_ := set $cfg "KAFKA_TOPIC_CONFIG_MODE" (toString .Values.kafka.topicConfigMode) -}}
+{{- $_ := set $cfg "KAFKA_SECURITY_PROTOCOL" (upper $sec.protocol) -}}
+{{- $_ := set $cfg "KAFKA_ALLOW_PLAINTEXT" (toString $sec.allowPlaintext) -}}
+{{- if hasPrefix "SASL_" (upper $sec.protocol) -}}
+{{- $_ := set $cfg "KAFKA_SASL_MECHANISM" (upper $sec.sasl.mechanism) -}}
+{{- if $sec.sasl.username -}}
+{{- $_ := set $cfg "KAFKA_SASL_USERNAME" (toString $sec.sasl.username) -}}
+{{- end -}}
+{{- end -}}
+{{- if has (upper $sec.protocol) (list "SSL" "SASL_SSL") -}}
+{{- $_ := set $cfg "KAFKA_SSL_CHECK_HOSTNAME" (toString $sec.tls.checkHostname) -}}
+{{- $_ := set $cfg "KAFKA_SSL_MINIMUM_VERSION" (toString $sec.tls.minimumVersion) -}}
+{{- if and $sec.tls.existingSecret $sec.tls.caKey -}}
+{{- $_ := set $cfg "KAFKA_SSL_CAFILE" "/etc/fleetpulse/kafka-tls/ca.crt" -}}
+{{- end -}}
+{{- if and $sec.tls.existingSecret $sec.tls.certKey -}}
+{{- $_ := set $cfg "KAFKA_SSL_CERTFILE" "/etc/fleetpulse/kafka-tls/tls.crt" -}}
+{{- $_ := set $cfg "KAFKA_SSL_KEYFILE" "/etc/fleetpulse/kafka-tls/tls.key" -}}
+{{- end -}}
+{{- end -}}
 {{- $_ := set $cfg "WORKER_METRICS_HOST" "0.0.0.0" -}}
 {{- $_ := set $cfg "TRACING_ENABLED" (toString .Values.tracing.enabled) -}}
 {{- $_ := set $cfg "OTEL_TRACES_SAMPLER_RATIO" (toString .Values.tracing.samplerRatio) -}}
@@ -221,6 +249,157 @@ release namespace only, so Prometheus can scrape every replica under that name
 {{- fail "tracing.enabled requires tracing.otlpEndpoint" -}}
 {{- end -}}
 {{- toYaml $cfg -}}
+{{- end -}}
+
+{{/*
+Kafka security / durability rules. Mirrors the application's own validation
+(app/core/config.py) so a broken combination fails at `helm template` time.
+*/}}
+{{- define "fleetpulse.validateKafka" -}}
+{{- $k := .Values.kafka -}}
+{{- $sec := $k.security -}}
+{{- $protocol := upper (toString $sec.protocol) -}}
+{{- $env := lower (toString (.Values.config.APP_ENV | default "development")) -}}
+{{- if not (has $protocol (list "PLAINTEXT" "SSL" "SASL_SSL" "SASL_PLAINTEXT")) -}}
+{{- fail (printf "kafka.security.protocol %q is not one of PLAINTEXT, SSL, SASL_SSL, SASL_PLAINTEXT" $sec.protocol) -}}
+{{- end -}}
+{{- if and (eq $protocol "PLAINTEXT") (has $env (list "staging" "production")) (not $sec.allowPlaintext) -}}
+{{- fail "kafka.security.protocol=PLAINTEXT is refused in staging/production: use SASL_SSL (or SSL), or set kafka.security.allowPlaintext=true for a network that already encrypts and authenticates broker traffic" -}}
+{{- end -}}
+{{- $mechanism := upper (toString $sec.sasl.mechanism) -}}
+{{- if hasPrefix "SASL_" $protocol -}}
+{{- if not (has $mechanism (list "PLAIN" "SCRAM-SHA-256" "SCRAM-SHA-512")) -}}
+{{- fail (printf "kafka.security.protocol=%s requires kafka.security.sasl.mechanism (PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512)" $protocol) -}}
+{{- end -}}
+{{- if and (eq $protocol "SASL_PLAINTEXT") (eq $mechanism "PLAIN") -}}
+{{- fail "SASL PLAIN over SASL_PLAINTEXT sends the password unencrypted: use SASL_SSL or a SCRAM mechanism" -}}
+{{- end -}}
+{{- if not $sec.sasl.existingSecret -}}
+{{- fail "kafka.security.sasl.existingSecret is required for SASL: the password is only ever read from a Secret" -}}
+{{- end -}}
+{{- if not (or $sec.sasl.username $sec.sasl.usernameKey) -}}
+{{- fail "kafka.security.sasl.username or kafka.security.sasl.usernameKey is required for SASL" -}}
+{{- end -}}
+{{- if and $sec.sasl.username $sec.sasl.usernameKey -}}
+{{- fail "kafka.security.sasl.username and usernameKey are mutually exclusive" -}}
+{{- end -}}
+{{- else if or $mechanism $sec.sasl.existingSecret $sec.sasl.username $sec.sasl.usernameKey -}}
+{{- fail (printf "kafka.security.sasl.* is set but kafka.security.protocol=%s does not use SASL" $protocol) -}}
+{{- end -}}
+{{- $tls := $sec.tls -}}
+{{- if has $protocol (list "SSL" "SASL_SSL") -}}
+{{- if ne (not $tls.certKey) (not $tls.keyKey) -}}
+{{- fail "kafka.security.tls.certKey and keyKey must be set together (mutual TLS)" -}}
+{{- end -}}
+{{- if and (or $tls.certKey $tls.keyKey) (not $tls.existingSecret) -}}
+{{- fail "kafka.security.tls.certKey/keyKey require kafka.security.tls.existingSecret" -}}
+{{- end -}}
+{{- if ne (not $tls.keyPasswordSecret) (not $tls.keyPasswordKey) -}}
+{{- fail "kafka.security.tls.keyPasswordSecret and keyPasswordKey must be set together" -}}
+{{- end -}}
+{{- if and $tls.keyPasswordSecret (not $tls.keyKey) -}}
+{{- fail "kafka.security.tls.keyPasswordSecret requires a client key (keyKey)" -}}
+{{- end -}}
+{{- if not (has (toString $tls.minimumVersion) (list "TLSv1.3" "TLSv1.2")) -}}
+{{- fail "kafka.security.tls.minimumVersion must be TLSv1.3 or TLSv1.2" -}}
+{{- end -}}
+{{- if and (not $tls.checkHostname) (has $env (list "staging" "production")) -}}
+{{- fail "kafka.security.tls.checkHostname=false is refused in staging/production" -}}
+{{- end -}}
+{{- else if or $tls.existingSecret $tls.certKey $tls.keyKey $tls.keyPasswordSecret -}}
+{{- fail (printf "kafka.security.tls.* is set but kafka.security.protocol=%s does not use TLS" $protocol) -}}
+{{- end -}}
+{{- if gt (int $k.minInsyncReplicas) (int $k.gpsReplicationFactor) -}}
+{{- fail (printf "kafka.minInsyncReplicas (%d) cannot exceed kafka.gpsReplicationFactor (%d): every acks=all write would be refused" (int $k.minInsyncReplicas) (int $k.gpsReplicationFactor)) -}}
+{{- end -}}
+{{- if lt (int $k.minInsyncReplicas) 1 -}}
+{{- fail "kafka.minInsyncReplicas must be at least 1" -}}
+{{- end -}}
+{{- if not (has (toString $k.topicConfigMode) (list "reconcile" "verify")) -}}
+{{- fail "kafka.topicConfigMode must be reconcile or verify" -}}
+{{- end -}}
+{{- if lt (int64 $k.gpsRetentionMs) 3600000 -}}
+{{- fail "kafka.gpsRetentionMs must be at least 3600000 (1 hour)" -}}
+{{- end -}}
+{{- if lt (int64 $k.dlqRetentionMs) 86400000 -}}
+{{- fail "kafka.dlqRetentionMs must be at least 86400000 (1 day)" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* "true" when a component talks to Kafka (receives credentials/TLS material). */}}
+{{- define "fleetpulse.usesKafka" -}}
+{{- if has "kafka" (.def.deps | default list) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Kafka credential env entries (Secret references only).
+Args: dict "root" $ "c" <component values> "name" <component key>.
+A component's optional `kafkaSasl` (own principal, least privilege) replaces
+kafka.security.sasl for that component only; explicit env wins over the
+ConfigMap's shared KAFKA_SASL_USERNAME.
+*/}}
+{{- define "fleetpulse.kafkaSecretEnv" -}}
+{{- $sec := .root.Values.kafka.security -}}
+{{- $sasl := $sec.sasl -}}
+{{- $own := dig "kafkaSasl" dict (.c | default dict) -}}
+{{- if $own.existingSecret -}}
+{{- if not (or $own.username $own.usernameKey) -}}
+{{- fail (printf "%s.kafkaSasl.username or usernameKey is required with %s.kafkaSasl.existingSecret" .name .name) -}}
+{{- end -}}
+{{- $sasl = $own -}}
+{{- else if or $own.username $own.usernameKey -}}
+{{- fail (printf "%s.kafkaSasl.existingSecret is required with a username" .name) -}}
+{{- end -}}
+{{- if hasPrefix "SASL_" (upper $sec.protocol) }}
+- name: KAFKA_SASL_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $sasl.existingSecret }}
+      key: {{ $sasl.passwordKey | default "password" }}
+{{- if $sasl.usernameKey }}
+- name: KAFKA_SASL_USERNAME
+  valueFrom:
+    secretKeyRef:
+      name: {{ $sasl.existingSecret }}
+      key: {{ $sasl.usernameKey }}
+{{- else if $own.existingSecret }}
+- name: KAFKA_SASL_USERNAME
+  value: {{ $own.username | quote }}
+{{- end }}
+{{- end }}
+{{- if and (has (upper $sec.protocol) (list "SSL" "SASL_SSL")) $sec.tls.keyPasswordSecret }}
+- name: KAFKA_SSL_KEY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $sec.tls.keyPasswordSecret }}
+      key: {{ $sec.tls.keyPasswordKey }}
+{{- end }}
+{{- end -}}
+
+{{/* "true" when Kafka pods mount the TLS Secret. */}}
+{{- define "fleetpulse.kafkaTlsMounted" -}}
+{{- $sec := .Values.kafka.security -}}
+{{- if and (has (upper $sec.protocol) (list "SSL" "SASL_SSL")) $sec.tls.existingSecret -}}true{{- end -}}
+{{- end -}}
+
+{{- define "fleetpulse.kafkaTlsVolume" -}}
+{{- $tls := .Values.kafka.security.tls -}}
+- name: kafka-tls
+  secret:
+    secretName: {{ $tls.existingSecret }}
+    # Group-readable for the pod's fsGroup only; mounted read-only.
+    defaultMode: 0440
+    items:
+      {{- if $tls.caKey }}
+      - key: {{ $tls.caKey }}
+        path: ca.crt
+      {{- end }}
+      {{- if $tls.certKey }}
+      - key: {{ $tls.certKey }}
+        path: tls.crt
+      - key: {{ $tls.keyKey }}
+        path: tls.key
+      {{- end }}
 {{- end -}}
 
 {{/* Host header for API probes ("" = none). */}}
@@ -306,6 +485,9 @@ metadata:
     {{- end }}
   annotations:
     checksum/config: {{ include "fleetpulse.configData" $root | sha256sum }}
+    {{- if and (include "fleetpulse.usesKafka" (dict "def" $def)) $root.Values.kafka.security.rotationToken }}
+    fleetpulse.io/kafka-credentials-rotation: {{ $root.Values.kafka.security.rotationToken | toString | quote }}
+    {{- end }}
     {{- if $root.Values.secret.create }}
     checksum/secret: {{ toYaml $root.Values.secret.stringData | sha256sum }}
     {{- end }}
@@ -337,6 +519,8 @@ spec:
         {{- if eq $def.type "api" }}
         - --port
         - {{ $port | quote }}
+        # Forwarded headers are trusted only by the app (TRUSTED_PROXY_CIDRS).
+        - --no-proxy-headers
         {{- else }}
         - --metrics-port
         - {{ $port | quote }}
@@ -348,6 +532,11 @@ spec:
       {{- include "fleetpulse.envFrom" (dict "root" $root "configMap" true) | nindent 6 }}
       env:
         {{- include "fleetpulse.secretEnv" (dict "root" $root) | trim | nindent 8 }}
+        {{- if include "fleetpulse.usesKafka" (dict "def" $def) }}
+        {{- with include "fleetpulse.kafkaSecretEnv" (dict "root" $root "c" $c "name" $def.key) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- end }}
         - name: FLEETPULSE_COMPONENT
           value: {{ $def.name | quote }}
         {{- if $root.Values.tracing.enabled }}
@@ -393,8 +582,16 @@ spec:
         {{- toYaml $root.Values.containerSecurityContext | nindent 8 }}
       volumeMounts:
         {{- include "fleetpulse.tmpVolumeMount" $root | nindent 8 }}
+        {{- if and (include "fleetpulse.usesKafka" (dict "def" $def)) (include "fleetpulse.kafkaTlsMounted" $root) }}
+        - name: kafka-tls
+          mountPath: /etc/fleetpulse/kafka-tls
+          readOnly: true
+        {{- end }}
   volumes:
     {{- include "fleetpulse.tmpVolume" $root | nindent 4 }}
+    {{- if and (include "fleetpulse.usesKafka" (dict "def" $def)) (include "fleetpulse.kafkaTlsMounted" $root) }}
+    {{- include "fleetpulse.kafkaTlsVolume" $root | nindent 4 }}
+    {{- end }}
   {{- with $c.nodeSelector }}
   nodeSelector:
     {{- toYaml . | nindent 4 }}
@@ -416,4 +613,24 @@ spec:
         matchLabels:
           {{- include "fleetpulse.componentSelectorLabels" (dict "root" $root "name" $def.name) | nindent 10 }}
   {{- end }}
+{{- end -}}
+
+
+{{/*
+Most API processes that can run at once: replicas plus the rolling-update
+surge. Used as RATE_LIMIT_FALLBACK_REPLICAS so the per-process budgets used
+while Redis is unavailable add up to the configured limit. A percentage surge
+is rounded up, as Kubernetes does.
+*/}}
+{{- define "fleetpulse.apiMaxProcesses" -}}
+{{- $replicas := int .Values.api.replicaCount -}}
+{{- $surge := 0 -}}
+{{- $rolling := dig "strategy" "rollingUpdate" "maxSurge" 0 .Values.api -}}
+{{- if kindIs "string" $rolling -}}
+{{- $pct := int (trimSuffix "%" $rolling) -}}
+{{- $surge = div (add (mul $replicas $pct) 99) 100 -}}
+{{- else -}}
+{{- $surge = int $rolling -}}
+{{- end -}}
+{{- max 1 (add $replicas $surge) -}}
 {{- end -}}

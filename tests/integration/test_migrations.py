@@ -7,6 +7,7 @@ database is never upgraded or downgraded by the test suite.
 import asyncio
 import os
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -35,6 +36,9 @@ DLQ_REVISION = "b7e3c9f14d20"
 DLQ_METADATA_REVISION = "c8f2a1d90e44"
 LINEAGE_REVISION = "d9a3e6b17c52"
 RETENTION_REVISION = "e4f7a2c95d18"
+EVENT_TIME_REVISION = "a7c3e9d51f02"
+DEVICE_IDENTITY_REVISION = "b8d4f2c6e913"
+IDEMPOTENCY_REVISION = "c3f7a9e2d415"
 
 
 def admin_url(database_url: URL) -> URL:
@@ -111,6 +115,9 @@ def existing_table_columns(columns: Mapping[str, list[str]]) -> dict[str, list[s
 AUTH_TABLES = {"users", "user_roles", "refresh_tokens", "audit_events"}
 DLQ_TABLES = {"dlq_messages", "dlq_replays"}
 RETENTION_TABLES = {"retention_runs", "retention_run_policies", "gps_telemetry_archive"}
+EVENT_TIME_TABLES = {"gps_telemetry_quarantine", "telemetry_remediation_runs"}
+DEVICE_IDENTITY_TABLES = {"device_credentials"}
+IDEMPOTENCY_TABLES = {"idempotency_keys"}
 
 
 async def seed_vehicle(database_dsn: str) -> str:
@@ -518,8 +525,15 @@ def test_dlq_registry_migration_upgrade_downgrade_reupgrade() -> None:
 
         command.upgrade(alembic_config, "head")
         fresh_head_tables = asyncio.run(table_names(temporary_dsn))
-        # Later revisions only add tables (retention); none is lost.
-        assert fresh_head_tables == reupgraded_tables | RETENTION_TABLES
+        # Later revisions only add tables (retention, event time, device
+        # identity); none is lost.
+        assert fresh_head_tables == (
+            reupgraded_tables
+            | RETENTION_TABLES
+            | EVENT_TIME_TABLES
+            | DEVICE_IDENTITY_TABLES
+            | IDEMPOTENCY_TABLES
+        )
         assert asyncio.run(vehicle_exists(temporary_dsn, registration))
     finally:
         if previous_database_url is None:
@@ -699,7 +713,11 @@ def test_lineage_and_retention_migrations_upgrade_downgrade_reupgrade() -> None:
         assert lifecycle_rows_present(temporary_dsn, ids)
 
         command.upgrade(alembic_config, "head")
-        assert asyncio.run(table_names(temporary_dsn)) == head_tables
+        # RETENTION_REVISION was the head when this test was written; later
+        # revisions are additive (event-time integrity adds two tables).
+        assert asyncio.run(table_names(temporary_dsn)) == (
+            head_tables | EVENT_TIME_TABLES | DEVICE_IDENTITY_TABLES | IDEMPOTENCY_TABLES
+        )
         assert doubled not in asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
         assert lifecycle_rows_present(temporary_dsn, ids)
     finally:
@@ -762,6 +780,181 @@ def test_bootstrap_provisions_one_admin_in_a_fresh_database() -> None:
                 await engine.dispose()
 
         asyncio.run(_run())
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+async def _device_credential_checks(database_dsn: str, registration: str) -> dict[str, object]:
+    """Exercise the new table's constraints with raw SQL; return observations."""
+    connection = await asyncpg.connect(database_dsn)
+    observed: dict[str, object] = {}
+    try:
+        vehicle_id = await connection.fetchval(
+            "SELECT id FROM vehicles WHERE registration_number = $1", registration
+        )
+        insert = """
+            INSERT INTO device_credentials (id, vehicle_id, key_id, secret_hash, expires_at)
+            VALUES ($1, $2, $3, $4, now() + $5)
+        """
+        await connection.execute(
+            insert, uuid4(), vehicle_id, "00112233445566aa", "a" * 64, timedelta(days=1)
+        )
+        for label, args in {
+            "duplicate_key_id": ("00112233445566aa", "b" * 64, timedelta(days=1)),
+            "short_hash": ("00112233445566bb", "c" * 10, timedelta(days=1)),
+            "expiry_not_after_creation": ("00112233445566cc", "d" * 64, timedelta(days=-1)),
+        }.items():
+            try:
+                await connection.execute(insert, uuid4(), vehicle_id, *args)
+            except asyncpg.IntegrityConstraintViolationError as exc:
+                observed[label] = type(exc).__name__
+            else:
+                observed[label] = "accepted"
+        observed["rows_before_delete"] = await connection.fetchval(
+            "SELECT count(*) FROM device_credentials WHERE vehicle_id = $1", vehicle_id
+        )
+        await connection.execute("DELETE FROM vehicles WHERE id = $1", vehicle_id)
+        observed["rows_after_vehicle_delete"] = await connection.fetchval(
+            "SELECT count(*) FROM device_credentials WHERE vehicle_id = $1", vehicle_id
+        )
+    finally:
+        await connection.close()
+    return observed
+
+
+def test_device_identity_migration_is_additive_and_reversible() -> None:
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_device_migration_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_dsn = dsn(temporary_url)
+    temporary_database_url = temporary_url.render_as_string(hide_password=False)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_database_url
+    get_settings.cache_clear()
+
+    try:
+        command.upgrade(alembic_config, EVENT_TIME_REVISION)
+        before_tables = asyncio.run(table_names(temporary_dsn))
+        before_columns = asyncio.run(column_map(temporary_dsn))
+        kept = asyncio.run(seed_vehicle(temporary_dsn))
+
+        command.upgrade(alembic_config, DEVICE_IDENTITY_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables | {"device_credentials"}
+        after_columns = asyncio.run(column_map(temporary_dsn))
+        assert {k: v for k, v in after_columns.items() if k != "device_credentials"} == (
+            before_columns
+        )
+        assert asyncio.run(vehicle_exists(temporary_dsn, kept))
+
+        doomed = asyncio.run(seed_vehicle(temporary_dsn))
+        observed = asyncio.run(_device_credential_checks(temporary_dsn, doomed))
+        assert observed == {
+            "duplicate_key_id": "UniqueViolationError",
+            "short_hash": "CheckViolationError",
+            "expiry_not_after_creation": "CheckViolationError",
+            "rows_before_delete": 1,
+            "rows_after_vehicle_delete": 0,
+        }
+
+        command.downgrade(alembic_config, EVENT_TIME_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables
+        assert asyncio.run(column_map(temporary_dsn)) == before_columns
+        assert asyncio.run(vehicle_exists(temporary_dsn, kept))
+
+        command.upgrade(alembic_config, "head")
+        assert "device_credentials" in asyncio.run(table_names(temporary_dsn))
+        assert asyncio.run(vehicle_exists(temporary_dsn, kept))
+    finally:
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
+        get_settings.cache_clear()
+        asyncio.run(drop_database(maintenance_dsn, temporary_name))
+
+
+async def _idempotency_checks(database_dsn: str) -> dict[str, object]:
+    connection = await asyncpg.connect(database_dsn)
+    observed: dict[str, object] = {}
+    insert = (
+        "INSERT INTO idempotency_keys (scope, key, request_hash, resource_type, resource_id, "
+        "status_code, expires_at) VALUES ($1, $2, $3, 'geofence', $4, 201, $5)"
+    )
+    later = datetime.now(UTC) + timedelta(days=1)
+    earlier = datetime.now(UTC) - timedelta(days=1)
+    try:
+        await connection.execute(insert, "s", "k", "a" * 64, uuid4(), later)
+        for name, args in {
+            "duplicate_scope_and_key": ("s", "k", "b" * 64, uuid4(), later),
+            "short_hash": ("s", "k2", "short", uuid4(), later),
+            "expiry_not_after_creation": ("s", "k3", "c" * 64, uuid4(), earlier),
+        }.items():
+            try:
+                await connection.execute(insert, *args)
+            except asyncpg.PostgresError as exc:
+                observed[name] = type(exc).__name__
+        # The same key in another caller's scope is a different key.
+        await connection.execute(insert, "other-scope", "k", "d" * 64, uuid4(), later)
+        observed["rows"] = await connection.fetchval("SELECT count(*) FROM idempotency_keys")
+    finally:
+        await connection.close()
+    return observed
+
+
+def test_idempotency_migration_is_additive_and_reversible() -> None:
+    configured_url = make_url(get_settings().database_url.get_secret_value())
+    maintenance_dsn = dsn(admin_url(configured_url))
+    temporary_name = f"fleetpulse_idempotency_migration_{uuid4().hex[:12]}"
+    temporary_url = configured_url.set(database=temporary_name)
+    temporary_dsn = dsn(temporary_url)
+    temporary_database_url = temporary_url.render_as_string(hide_password=False)
+
+    previous_database_url = os.environ.get("DATABASE_URL")
+    alembic_config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+
+    asyncio.run(create_database(maintenance_dsn, temporary_name))
+    os.environ["DATABASE_URL"] = temporary_database_url
+    get_settings.cache_clear()
+
+    try:
+        command.upgrade(alembic_config, DEVICE_IDENTITY_REVISION)
+        before_tables = asyncio.run(table_names(temporary_dsn))
+        before_columns = asyncio.run(column_map(temporary_dsn))
+        kept = asyncio.run(seed_vehicle(temporary_dsn))
+
+        command.upgrade(alembic_config, IDEMPOTENCY_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables | IDEMPOTENCY_TABLES
+        after_columns = asyncio.run(column_map(temporary_dsn))
+        assert {k: v for k, v in after_columns.items() if k not in IDEMPOTENCY_TABLES} == (
+            before_columns
+        )
+        assert asyncio.run(_idempotency_checks(temporary_dsn)) == {
+            "duplicate_scope_and_key": "UniqueViolationError",
+            "short_hash": "CheckViolationError",
+            "expiry_not_after_creation": "CheckViolationError",
+            "rows": 2,
+        }
+
+        command.downgrade(alembic_config, DEVICE_IDENTITY_REVISION)
+        assert asyncio.run(table_names(temporary_dsn)) == before_tables
+        assert asyncio.run(column_map(temporary_dsn)) == before_columns
+        assert asyncio.run(vehicle_exists(temporary_dsn, kept))
+
+        command.upgrade(alembic_config, "head")
+        assert "idempotency_keys" in asyncio.run(table_names(temporary_dsn))
+        assert asyncio.run(vehicle_exists(temporary_dsn, kept))
     finally:
         if previous_database_url is None:
             os.environ.pop("DATABASE_URL", None)

@@ -14,11 +14,35 @@ secret:
   create: false
 
 kafka:
-  bootstrapServers: "kafka-bootstrap.kafka.svc.cluster.local:9092"
+  bootstrapServers: "kafka-bootstrap.kafka.svc.cluster.local:9093"
   # Keep in sync with the real partition count of gps.events; it bounds the
   # useful consumer replicas and the KEDA maxReplicaCount.
   gpsPartitions: 6
   gpsReplicationFactor: 3
+  # verify: topics are owned by the platform (Strimzi KafkaTopic / GitOps);
+  # workers refuse to start on min.insync.replicas or retention drift instead
+  # of altering them (the application user needs no AlterConfigs ACL).
+  minInsyncReplicas: 2
+  topicConfigMode: verify
+  # SASL_SSL with SCRAM-SHA-512. The password and CA come from Secrets that
+  # are managed outside Git (e.g. a Strimzi KafkaUser Secret and the cluster
+  # CA Secret); see deploy/README.md, "Kafka security".
+  security:
+    protocol: SASL_SSL
+    sasl:
+      mechanism: SCRAM-SHA-512
+      username: fleetpulse
+      existingSecret: fleetpulse-kafka-user
+      passwordKey: password
+    tls:
+      existingSecret: fleetpulse-kafka-cluster-ca
+      caKey: ca.crt
+  topicProvisioning:
+    enabled: true
+    sasl:
+      username: fleetpulse-topic-admin
+      existingSecret: fleetpulse-kafka-topic-admin
+      passwordKey: password
 
 config:
   APP_ENV: production
@@ -27,8 +51,15 @@ config:
   ALLOWED_HOSTS: "api.fleetpulse.example.com,fleetpulse-api,fleetpulse-api.fleetpulse.svc,fleetpulse-api.fleetpulse.svc.cluster.local"
   DB_POOL_SIZE: "10"
   DB_MAX_OVERFLOW: "10"
+  # GPS only from per-device credentials (no shared-credential ingestion).
+  GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS: "true"
 
 api:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-api
+    existingSecret: fleetpulse-api
+    passwordKey: password
   replicaCount: 3
   topologySpread:
     enabled: true
@@ -54,6 +85,11 @@ workerDefaults:
       memory: 768Mi
 
 gpsWorker:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-gps-worker
+    existingSecret: fleetpulse-gps-worker
+    passwordKey: password
   # Ignored while KEDA manages the Deployment (keda.enabled=true).
   replicaCount: 3
   topologySpread:
@@ -66,6 +102,11 @@ gpsWorker:
     activationLagThreshold: "20"
 
 evaluationWorker:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-evaluation-worker
+    existingSecret: fleetpulse-evaluation-worker
+    passwordKey: password
   replicaCount: 2
   topologySpread:
     enabled: true
@@ -86,10 +127,19 @@ alertMonitor:
 replayWorker:
   replicaCount: 2
 dlqReplayWorker:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-dlq-replay-worker
+    existingSecret: fleetpulse-dlq-replay-worker
+    passwordKey: password
   replicaCount: 1
 
 # Enable once KEDA is installed in the cluster.
 keda:
+  sasl:
+    username: fleetpulse-keda
+    existingSecret: fleetpulse-keda
+    passwordKey: password
   enabled: false
 
 networkPolicy:
@@ -115,7 +165,7 @@ networkPolicy:
       kafka:
         cidrs: ["10.20.1.0/24"]
         ports:
-          - port: 9092
+          - port: 9093
             protocol: TCP
       redis:
         cidrs: ["10.20.2.0/24"]

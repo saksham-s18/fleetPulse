@@ -64,3 +64,6 @@ class GpsIngestAck(BaseModel):
     shipment_id: UUID | None
     status: str = "accepted"
     persisted: bool = False
+    #: ``True`` when a device resent an event that was already accepted; the
+    #: retry was acknowledged without publishing the event a second time.
+    duplicate: bool = False

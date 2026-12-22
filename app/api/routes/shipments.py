@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import GpsHistoryServiceDep, ShipmentServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.models.enums import ShipmentStatus
 from app.schemas.common import Page
@@ -49,7 +50,7 @@ async def create_shipment(
 )
 async def list_shipments(
     service: ShipmentServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[ShipmentStatus | None, Query(alias="status")] = None,
 ) -> Page[ShipmentRead]:

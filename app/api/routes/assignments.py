@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import AssignmentServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.schemas.assignment import AssignmentCreate, AssignmentRead
 from app.schemas.common import Page
@@ -39,7 +40,7 @@ async def create_assignment(
 )
 async def list_assignments(
     service: AssignmentServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     vehicle_id: UUID | None = None,
     driver_id: UUID | None = None,
@@ -91,7 +92,7 @@ async def end_assignment(
 async def list_vehicle_assignments(
     vehicle_id: UUID,
     service: AssignmentServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     active: bool | None = None,
 ) -> Page[AssignmentRead]:
@@ -112,7 +113,7 @@ async def list_vehicle_assignments(
 async def list_driver_assignments(
     driver_id: UUID,
     service: AssignmentServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     active: bool | None = None,
 ) -> Page[AssignmentRead]:
@@ -133,7 +134,7 @@ async def list_driver_assignments(
 async def list_shipment_assignments(
     shipment_id: UUID,
     service: AssignmentServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     active: bool | None = None,
 ) -> Page[AssignmentRead]:

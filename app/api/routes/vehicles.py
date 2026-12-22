@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import GpsHistoryServiceDep, VehicleServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.models.enums import VehicleStatus
 from app.schemas.common import Page
@@ -49,7 +50,7 @@ async def create_vehicle(
 )
 async def list_vehicles(
     service: VehicleServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[VehicleStatus | None, Query(alias="status")] = None,
     vehicle_type: Annotated[str | None, Query(min_length=1, max_length=50)] = None,

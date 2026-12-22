@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, Depends, Query
 from pydantic import AwareDatetime
 
 from app.api.dependencies import AlertServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.models.enums import AlertSeverity, AlertStatus, AlertType
 from app.schemas.alert import AlertAction, AlertDetail, AlertRead
@@ -38,7 +39,7 @@ _NOT_FOUND: dict[int | str, dict[str, object]] = {
 )
 async def list_alerts(
     service: AlertServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[AlertStatus | None, Query(alias="status")] = None,
     type_filter: Annotated[AlertType | None, Query(alias="type")] = None,

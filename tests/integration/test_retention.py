@@ -438,6 +438,29 @@ async def test_telemetry_boundaries_and_latest_row_protection(db: Db) -> None:
     assert abs(cutoff_age.total_seconds() - 30 * 86400) < 600
 
 
+async def test_future_dated_legacy_row_does_not_make_the_latest_valid_row_deletable(
+    db: Db,
+) -> None:
+    """Keep-latest compares valid rows only (event-time integrity)."""
+    settings = db.settings()
+    vehicle = await _vehicle(db)
+    older = await _telemetry(db, vehicle, recorded_age="70 days")
+    latest_valid = await _telemetry(db, vehicle, recorded_age="60 days")
+    # Legacy row: recorded 50 min after it was received (inside the 1 h
+    # database ceiling, beyond the 300 s skew) and "newer" than every valid row.
+    poisoned = await _telemetry(
+        db, vehicle, recorded_age="40 days 10 minutes", received_age="40 days 1 hour"
+    )
+
+    await _request(db, settings, policies=[GPS])
+    assert await _drain(_runner(db, settings)) == 1
+
+    remaining = set(await db.scalar("SELECT array_agg(event_id) FROM gps_telemetry"))
+    assert older not in remaining  # a newer valid row exists
+    assert latest_valid in remaining  # the poisoned row does not count as newer
+    assert poisoned in remaining  # left for remediation, never silently deleted
+
+
 async def test_cutoff_is_absolute_whatever_the_offset_or_session_time_zone(db: Db) -> None:
     settings = db.settings()
     vehicle = await _vehicle(db)

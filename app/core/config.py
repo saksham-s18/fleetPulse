@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables."""
 
+import ipaddress
 import secrets
 from functools import lru_cache
 from typing import Literal
@@ -7,6 +8,15 @@ from uuid import UUID
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.infrastructure.kafka_security import (
+    KafkaSaslMechanism,
+    KafkaSecurity,
+    KafkaSecurityError,
+    KafkaSecurityProtocol,
+    KafkaTlsMinimumVersion,
+    security_from_settings,
+)
 
 AppEnvironment = Literal["development", "staging", "production", "test"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -51,6 +61,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        # A validation error must never echo the raw input: it contains
+        # DATABASE_URL, AUTH_JWT_SECRET, KAFKA_SASL_PASSWORD, ... and startup
+        # failures end up in container logs.
+        hide_input_in_errors=True,
     )
 
     app_name: str = Field(default="FleetPulse API", min_length=1)
@@ -74,6 +88,14 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_pool_timeout_seconds: float = Field(default=30.0, gt=0)
     db_connect_timeout_seconds: float = Field(default=5.0, gt=0)
+    # Applied to the API's connections only (workers run long, deliberately
+    # bounded batch statements of their own). A statement over the limit is
+    # cancelled by PostgreSQL and answered with 503 ``database_timeout``.
+    # 0 disables the limit.
+    api_db_statement_timeout_ms: int = Field(default=15_000, ge=0, le=600_000)
+    # Ends an API session that sits idle inside an open transaction (a leaked
+    # transaction would otherwise hold row locks indefinitely). 0 disables.
+    api_db_idle_in_transaction_timeout_ms: int = Field(default=60_000, ge=0, le=3_600_000)
 
     # Kafka is used for publishing validated GPS events and for the standalone
     # consumer worker. When enabled it is required: API startup fails if the
@@ -89,6 +111,51 @@ class Settings(BaseSettings):
     # publisher caps the total wait at this value (and uses it as the
     # per-request timeout); exceeding it fails the publication with 503.
     kafka_delivery_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    # Kafka transport security, shared by every producer, consumer and admin
+    # client of every process (see app.infrastructure.kafka_security and the
+    # README, "Kafka security"). PLAINTEXT is the local development default;
+    # staging/production refuse it unless KAFKA_ALLOW_PLAINTEXT=true (e.g. a
+    # broker reachable only through a mesh that already encrypts traffic).
+    kafka_security_protocol: KafkaSecurityProtocol = "PLAINTEXT"
+    kafka_sasl_mechanism: KafkaSaslMechanism | None = None
+    kafka_sasl_username: str | None = Field(default=None, min_length=1, max_length=255)
+    # Secrets: Kubernetes Secret / .env only, never ConfigMaps or Helm values.
+    kafka_sasl_password: SecretStr | None = None
+    # PEM files (mounted from a Secret). Without a CA file the system trust
+    # store verifies the broker; certificate + key enable mutual TLS.
+    kafka_ssl_cafile: str | None = None
+    kafka_ssl_certfile: str | None = None
+    kafka_ssl_keyfile: str | None = None
+    kafka_ssl_key_password: SecretStr | None = None
+    # Certificate verification is always on; only the hostname check can be
+    # disabled, and only in development/test.
+    kafka_ssl_check_hostname: bool = True
+    kafka_ssl_minimum_version: KafkaTlsMinimumVersion = "TLSv1.3"
+    kafka_allow_plaintext: bool = False
+
+    # Topic durability, applied to the GPS topic and both dead-letter topics
+    # (see app.infrastructure.kafka_topics). Producers always use acks=all, so
+    # a write is acknowledged only once min.insync.replicas replicas have it;
+    # with fewer in-sync replicas the broker refuses the write (503 / retry)
+    # instead of acknowledging it. Production: replication 3, min ISR 2.
+    kafka_min_insync_replicas: int = Field(default=1, ge=1, le=1000)
+    # 7 days. Also the redelivery/rebuild horizon (see RETENTION_MINIMUM_DAYS).
+    kafka_gps_retention_ms: int = Field(default=604_800_000, ge=3_600_000)
+    # 30 days: quarantined envelopes must outlive triage and DLQ replay.
+    kafka_dlq_retention_ms: int = Field(default=2_592_000_000, ge=86_400_000)
+    # reconcile: fix drifted min.insync.replicas/retention.ms at startup.
+    # verify: refuse to start on drift (topics owned by an operator/GitOps).
+    kafka_topic_config_mode: Literal["reconcile", "verify"] = "reconcile"
+
+    # Event-time integrity (see app.services.event_time). An observation whose
+    # device ``recorded_at`` is later than the trusted server receive time plus
+    # this skew is rejected everywhere (API, both consumers, DLQ replay, Redis
+    # and every PostgreSQL reader). The ceiling of one hour matches the
+    # database constraint ``ck_gps_telemetry_recorded_at_not_future``.
+    gps_max_future_skew_seconds: int = Field(default=300, ge=0, le=3_600)
+    # Physically implausible speeds are rejected with the same paths.
+    gps_max_speed_kmh: float = Field(default=400.0, gt=0, le=2_000)
 
     # Standalone GPS consumer worker (``python -m app.workers.gps_worker``).
     kafka_consumer_group_id: str = Field(
@@ -230,6 +297,25 @@ class Settings(BaseSettings):
     # rejected for staging/production, where Host-header attacks matter.
     allowed_hosts: str = Field(default="*", min_length=1)
 
+    # Largest accepted request body. Larger bodies are refused with 413 before
+    # they are read (declared Content-Length) or as soon as the streamed size
+    # exceeds it (chunked uploads). The largest legitimate body is a geofence
+    # polygon, far below the 1 MiB default.
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1_024, le=67_108_864)
+
+    # Reverse proxies (load balancer / ingress controller) allowed to report
+    # the client address through X-Forwarded-For and the scheme through
+    # X-Forwarded-Proto: comma separated IP addresses or CIDR ranges. Empty
+    # (the default) trusts no proxy, so the client is the TCP peer. Set it to
+    # the ingress controller's pod/node range only; a broader range lets any
+    # client in it forge its address and evade per-client rate limits.
+    # Wildcards and catch-all ranges are refused.
+    trusted_proxy_cidrs: str = Field(default="", max_length=4096)
+
+    # How long an Idempotency-Key is remembered (geofence creation, device
+    # credential issuance). A retry after this is treated as a new request.
+    idempotency_key_ttl_hours: int = Field(default=24, ge=1, le=720)
+
     # ------------------------------------------------------------------
     # Authentication and authorization.
     #
@@ -248,8 +334,10 @@ class Settings(BaseSettings):
     auth_access_token_ttl_seconds: int = Field(default=900, ge=60, le=86_400)
     auth_refresh_token_ttl_seconds: int = Field(default=604_800, ge=300, le=31_536_000)
     auth_password_min_length: int = Field(default=12, ge=8, le=128)
-    # Per-process sliding-window limiter on failed logins. It is intentionally
-    # in-memory (no extra infrastructure); see the README for the limitation.
+    # Failed-login limiter. With Redis enabled the budget is shared by every
+    # API replica (Redis keys under ``<REDIS_KEY_PREFIX>:ratelimit:``); if
+    # Redis is unreachable each process falls back to its own in-memory
+    # window, so brute force stays bounded per replica instead of unbounded.
     auth_login_rate_limit_enabled: bool = True
     auth_login_rate_limit_attempts: int = Field(default=5, ge=1, le=100)
     auth_login_rate_limit_window_seconds: float = Field(default=60.0, gt=0, le=3600)
@@ -267,6 +355,53 @@ class Settings(BaseSettings):
     # Optional bearer token for Prometheus. When unset the scrape endpoints
     # remain unauthenticated (bind them to the monitoring network only).
     metrics_auth_token: SecretStr | None = None
+
+    # ------------------------------------------------------------------
+    # Device identity and ingestion protection.
+    #
+    # Each telematics device authenticates with its own credential
+    # (``X-Device-Token: fpd_<key id>.<secret>``) bound to exactly one
+    # vehicle; only the SHA-256 digest of the secret is stored. Once a
+    # vehicle has an active device credential, no shared credential (service
+    # token or human user) may ingest GPS for it. ``GPS_INGEST_REQUIRE_DEVICE_
+    # CREDENTIALS=true`` goes further and accepts GPS only from devices.
+    # ------------------------------------------------------------------
+    gps_ingest_require_device_credentials: bool = False
+    device_credential_default_ttl_days: int = Field(default=90, ge=1, le=3650)
+    device_credential_max_ttl_days: int = Field(default=365, ge=1, le=3650)
+    # Two lets an operator rotate with overlap; one forbids any overlap.
+    device_credential_max_active_per_vehicle: int = Field(default=2, ge=1, le=10)
+    # Longest time a rotated credential may keep working after its successor
+    # is issued (the request chooses within this bound; 0 = immediate).
+    device_credential_rotation_max_grace_seconds: int = Field(default=86_400, ge=0, le=604_800)
+    # ``last_used_at`` is written at most this often per credential, so
+    # authentication does not turn every GPS event into a database write.
+    device_credential_last_used_resolution_seconds: int = Field(default=300, ge=1, le=86_400)
+    # Per-vehicle GPS ingestion budget for device principals (GCRA in Redis,
+    # shared by every API replica): sustained rate plus an instantaneous burst.
+    device_ingest_rate_limit_enabled: bool = True
+    device_ingest_rate_limit_per_minute: int = Field(default=120, ge=1, le=60_000)
+    device_ingest_rate_limit_burst: int = Field(default=20, ge=1, le=10_000)
+    # Failed device authentications per presented key id (or client address
+    # when the token is malformed) before answering 429.
+    device_auth_failure_limit_attempts: int = Field(default=10, ge=1, le=1000)
+    device_auth_failure_limit_window_seconds: float = Field(default=60.0, gt=0, le=3600)
+    # Redis-backed duplicate guard for GPS ingestion: a repeated event id with
+    # the same payload is acknowledged without being published again; the
+    # same event id with a different payload is refused (409). 0 disables.
+    gps_ingest_dedupe_ttl_seconds: int = Field(default=600, ge=0, le=86_400)
+    # How long a GPS event id stays claimed while its first submission is
+    # being published to Kafka. Bounds how long a crashed request can block a
+    # resend of the same event; must exceed the Kafka delivery timeout.
+    gps_ingest_dedupe_claim_seconds: int = Field(default=60, ge=5, le=3_600)
+
+    # Degraded mode for the shared (Redis) rate limits. When Redis is
+    # unavailable each API process enforces a local budget equal to the
+    # configured limit divided by this number, so the fleet-wide total stays
+    # near the configured limit while every replica is healthy. Set it to the
+    # maximum number of API processes (replicas x workers per pod, including
+    # rolling-update surge). 1 keeps the full budget per process.
+    rate_limit_fallback_replicas: int = Field(default=1, ge=1, le=1_000)
 
     @field_validator("alert_monitor_vehicle_ids", mode="before")
     @classmethod
@@ -291,6 +426,10 @@ class Settings(BaseSettings):
     @property
     def allowed_host_list(self) -> list[str]:
         return [part.strip() for part in self.allowed_hosts.split(",") if part.strip()]
+
+    @property
+    def trusted_proxy_list(self) -> list[str]:
+        return [part.strip() for part in self.trusted_proxy_cidrs.split(",") if part.strip()]
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> "Settings":
@@ -409,7 +548,102 @@ class Settings(BaseSettings):
             and len(self.metrics_auth_token.get_secret_value()) < 16
         ):
             raise ValueError("METRICS_AUTH_TOKEN must be at least 16 characters")
+        if self.device_credential_default_ttl_days > self.device_credential_max_ttl_days:
+            raise ValueError(
+                "DEVICE_CREDENTIAL_DEFAULT_TTL_DAYS must not exceed DEVICE_CREDENTIAL_MAX_TTL_DAYS"
+            )
+        self._validate_trusted_proxies()
+        if self.gps_ingest_dedupe_claim_seconds <= self.kafka_delivery_timeout_seconds:
+            raise ValueError(
+                "GPS_INGEST_DEDUPE_CLAIM_SECONDS must exceed KAFKA_DELIVERY_TIMEOUT_SECONDS: "
+                "a claim that expires mid-publish would let a resend publish twice"
+            )
+        if self.gps_ingest_dedupe_claim_seconds > self.gps_ingest_dedupe_ttl_seconds > 0:
+            raise ValueError(
+                "GPS_INGEST_DEDUPE_CLAIM_SECONDS must not exceed GPS_INGEST_DEDUPE_TTL_SECONDS"
+            )
+        if self.gps_ingest_require_device_credentials and not self.auth_enabled:
+            raise ValueError(
+                "GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS needs AUTH_ENABLED=true: "
+                "device identity cannot be enforced with authentication disabled"
+            )
+        self._validate_kafka()
         return self
+
+    def _validate_trusted_proxies(self) -> None:
+        """Refuse proxy trust that would let any client choose its address."""
+        for entry in self.trusted_proxy_list:
+            if entry == "*":
+                raise ValueError("TRUSTED_PROXY_CIDRS must list explicit proxies, not '*'")
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TRUSTED_PROXY_CIDRS entry {entry!r} is not an IP address or CIDR range"
+                ) from exc
+            if network.prefixlen == 0:
+                raise ValueError(
+                    "TRUSTED_PROXY_CIDRS must not trust every address "
+                    f"({entry!r}); list the ingress controller range"
+                )
+
+    @field_validator(
+        "kafka_sasl_mechanism",
+        "kafka_sasl_username",
+        "kafka_sasl_password",
+        "kafka_ssl_cafile",
+        "kafka_ssl_certfile",
+        "kafka_ssl_keyfile",
+        "kafka_ssl_key_password",
+        mode="before",
+    )
+    @classmethod
+    def _empty_kafka_option_is_unset(cls, value: object) -> object:
+        # KAFKA_SASL_USERNAME= in an env file means "not configured".
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, SecretStr) and not value.get_secret_value():
+            return None
+        return value
+
+    @field_validator("kafka_security_protocol", "kafka_sasl_mechanism", mode="before")
+    @classmethod
+    def _normalise_kafka_enums(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
+
+    def kafka_security(self) -> KafkaSecurity:
+        """The validated transport-security options of every Kafka client."""
+        return security_from_settings(self)
+
+    def _validate_kafka(self) -> None:
+        # Structure only. The SASL password itself is required when a Kafka
+        # client is built (security_from_settings), so processes that never
+        # touch Kafka (alert monitor, retention, replay, migrations) do not
+        # need the Kafka credential Secret mounted - least privilege.
+        structural = (
+            self
+            if self.kafka_sasl_password is not None
+            or self.kafka_security_protocol not in ("SASL_SSL", "SASL_PLAINTEXT")
+            else self.model_copy(update={"kafka_sasl_password": SecretStr("<checked-at-use>")})
+        )
+        try:
+            security = security_from_settings(structural)
+        except KafkaSecurityError as exc:
+            raise ValueError(f"Kafka security settings are invalid: {exc}") from exc
+        production_like = self.app_env in ("staging", "production")
+        if production_like and security.protocol == "PLAINTEXT" and not self.kafka_allow_plaintext:
+            raise ValueError(
+                "KAFKA_SECURITY_PROTOCOL=PLAINTEXT is refused in staging/production: use "
+                "SASL_SSL (or SSL), or set KAFKA_ALLOW_PLAINTEXT=true for a network that "
+                "already encrypts and authenticates broker traffic"
+            )
+        if production_like and not self.kafka_ssl_check_hostname:
+            raise ValueError("KAFKA_SSL_CHECK_HOSTNAME=false is refused in staging/production")
+        if self.kafka_min_insync_replicas > self.kafka_gps_replication_factor:
+            raise ValueError(
+                "KAFKA_MIN_INSYNC_REPLICAS cannot exceed KAFKA_GPS_REPLICATION_FACTOR: every "
+                "acks=all write would be refused"
+            )
 
     @field_validator("auth_bootstrap_admin_email", mode="before")
     @classmethod

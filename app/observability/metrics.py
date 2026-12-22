@@ -7,7 +7,12 @@ event ids, URLs or other request data ever become labels, so metrics cannot
 leak identifiers or connection details.
 """
 
+import weakref
+from collections.abc import Iterator
+from typing import Any
+
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
+from prometheus_client.core import GaugeMetricFamily
 
 REGISTRY = CollectorRegistry(auto_describe=True)
 
@@ -31,6 +36,28 @@ GPS_INGEST = Counter(
     "fleetpulse_gps_ingest_total",
     "GPS events submitted to the ingestion API, by result.",
     ["result"],
+    registry=REGISTRY,
+)
+EVENT_TIME_REJECTIONS = Counter(
+    "fleetpulse_gps_event_time_rejections_total",
+    "GPS observations rejected by the event-time integrity policy.",
+    # source: api | gps | evaluation | dlq_replay | redis | <worker name>;
+    # reason: invalid_event_time | invalid_speed. Both are closed sets.
+    ["source", "reason"],
+    registry=REGISTRY,
+)
+TELEMETRY_REMEDIATION = Counter(
+    "fleetpulse_telemetry_remediation_total",
+    "Rows or projection entries handled by the event-time remediation tool.",
+    # step: quarantine | geofence_state | redis; outcome: closed set per step.
+    ["step", "outcome"],
+    registry=REGISTRY,
+)
+KAFKA_TOPIC_CHECKS = Counter(
+    "fleetpulse_kafka_topic_checks_total",
+    "Startup topic checks: created, unchanged, reconciled, mismatch or error.",
+    # outcome only: topic names are configuration and would add nothing here.
+    ["outcome"],
     registry=REGISTRY,
 )
 CONSUMER_MESSAGES = Counter(
@@ -265,6 +292,45 @@ AUTH_TOKEN_EVENTS = Counter(
     registry=REGISTRY,
 )
 
+DEVICE_AUTHENTICATIONS = Counter(
+    "fleetpulse_device_authentications_total",
+    "Device credential authentications, by result.",
+    ["result"],
+    registry=REGISTRY,
+)
+DEVICE_CREDENTIAL_EVENTS = Counter(
+    "fleetpulse_device_credential_events_total",
+    "Device credential lifecycle operations (issue, rotate, revoke).",
+    ["event"],
+    registry=REGISTRY,
+)
+RATE_LIMIT_DECISIONS = Counter(
+    "fleetpulse_rate_limit_decisions_total",
+    "Rate limiter decisions, by limiter and result (allowed or limited).",
+    ["limiter", "result"],
+    registry=REGISTRY,
+)
+IDEMPOTENCY_REQUESTS = Counter(
+    "fleetpulse_idempotency_requests_total",
+    "Requests carrying an Idempotency-Key, by operation and outcome "
+    "(executed, replayed, key_reused).",
+    ["operation", "outcome"],
+    registry=REGISTRY,
+)
+
+RATE_LIMIT_BACKEND_FALLBACKS = Counter(
+    "fleetpulse_rate_limit_backend_fallbacks_total",
+    "Times a limiter used in-process state because Redis was unavailable.",
+    ["limiter"],
+    registry=REGISTRY,
+)
+GPS_INGEST_DUPLICATES = Counter(
+    "fleetpulse_gps_ingest_duplicates_total",
+    "Device GPS submissions recognised by the duplicate guard, by outcome.",
+    ["outcome"],
+    registry=REGISTRY,
+)
+
 
 def render_metrics() -> bytes:
     """Serialise the registry in the Prometheus text exposition format."""
@@ -272,3 +338,48 @@ def render_metrics() -> bytes:
 
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+
+class _DatabasePoolCollector:
+    """Reports the connection pool of each component at scrape time.
+
+    ``fleetpulse_db_pool_connections{component, state}``: ``in_use`` (checked
+    out), ``idle`` (checked in), ``overflow`` (opened beyond pool_size) and the
+    configured ``capacity`` (pool_size + max_overflow). ``in_use`` approaching
+    ``capacity`` means requests are about to queue for a connection (and fail
+    with 503 database_timeout after DB_POOL_TIMEOUT_SECONDS).
+    """
+
+    def __init__(self) -> None:
+        self._pools: dict[str, tuple[weakref.ReferenceType[Any], int]] = {}
+
+    def track(self, component: str, pool: Any, capacity: int) -> None:
+        # Latest wins: one series per component even if an app is recreated.
+        self._pools[component] = (weakref.ref(pool), capacity)
+
+    def describe(self) -> list[Any]:
+        return []
+
+    def collect(self) -> Iterator[GaugeMetricFamily]:
+        family = GaugeMetricFamily(
+            "fleetpulse_db_pool_connections",
+            "Database connection pool state by component.",
+            labels=["component", "state"],
+        )
+        for component, (reference, capacity) in list(self._pools.items()):
+            pool = reference()
+            if pool is None:
+                continue
+            try:
+                in_use, idle, overflow = pool.checkedout(), pool.checkedin(), pool.overflow()
+            except AttributeError:  # pragma: no cover - a pool without counters
+                continue
+            family.add_metric([component, "in_use"], in_use)
+            family.add_metric([component, "idle"], idle)
+            family.add_metric([component, "overflow"], max(0, overflow))
+            family.add_metric([component, "capacity"], capacity)
+        yield family
+
+
+DB_POOL = _DatabasePoolCollector()
+REGISTRY.register(DB_POOL)

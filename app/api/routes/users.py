@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import UserServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.schemas.common import Page
 from app.schemas.user import UserCreate, UserRead, UserUpdate
@@ -36,7 +37,7 @@ async def create_user(payload: UserCreate, service: UserServiceDep) -> UserRead:
 )
 async def list_users(
     service: UserServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> Page[UserRead]:
     return await service.list(page=page, page_size=page_size)

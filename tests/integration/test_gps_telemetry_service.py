@@ -160,7 +160,9 @@ async def test_duplicate_event_does_not_insert_or_modify_the_row(
         vehicle_id,
         event_id=event.event_id,
         speed_kmph=99.0,
-        recorded_at=datetime(2027, 1, 1, 0, 0, tzinfo=UTC),
+        # Deliberately different from the original, and in the past: the
+        # event-time constraint rejects future-dated rows even on conflict.
+        recorded_at=datetime(2001, 1, 1, 0, 0, tzinfo=UTC),
     )
     second = await service.persist(duplicate)
 

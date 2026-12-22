@@ -2,6 +2,13 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# Highest accepted ``page`` on offset-paginated endpoints. Bounded so
+# ``OFFSET (page - 1) * page_size`` always fits a PostgreSQL bigint (an
+# unbounded value used to surface as a 500) and so deep offset scans stay
+# cheap: 10,000 pages of the largest page size reach 2 million rows. Deeper
+# traversal belongs to filters or the keyset-paginated endpoints.
+MAX_PAGE = 10_000
+
 
 class RequestModel(BaseModel):
     """Base model for request payloads with strict, normalised input."""

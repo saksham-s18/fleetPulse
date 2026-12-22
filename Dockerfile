@@ -83,4 +83,6 @@ EXPOSE 8000
 # Kubernetes probes (/health/live, /health/ready) are authoritative; no Docker
 # HEALTHCHECK is defined because the same image also runs the workers, which
 # serve health on their metrics port instead of 8000.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# --no-proxy-headers: forwarded headers are honoured only by the application,
+# from TRUSTED_PROXY_CIDRS (validated settings), so there is one trust decision.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

@@ -82,7 +82,17 @@ class AuditAction:
     RETENTION_RUN_STARTED = "retention.run_started"
     RETENTION_RUN_COMPLETED = "retention.run_completed"
     RETENTION_RUN_FAILED = "retention.run_failed"
+    TELEMETRY_REMEDIATION_STARTED = "telemetry_remediation.started"
+    TELEMETRY_REMEDIATION_COMPLETED = "telemetry_remediation.completed"
+    TELEMETRY_REMEDIATION_FAILED = "telemetry_remediation.failed"
+    TELEMETRY_CONSTRAINT_VALIDATED = "telemetry_remediation.constraint_validated"
     AUTHZ_DENIED = "authz.denied"
+    DEVICE_CREDENTIAL_ISSUE = "device_credential.issue"
+    DEVICE_CREDENTIAL_ROTATE = "device_credential.rotate"
+    DEVICE_CREDENTIAL_REVOKE = "device_credential.revoke"
+    DEVICE_AUTH_FAILED = "device.auth_failed"
+    GPS_INGEST_DENIED = "gps.ingest_denied"
+    GPS_INGEST_CONFLICT = "gps.ingest_conflict"
 
 
 def _safe_value(value: Any, depth: int = 0) -> Any:

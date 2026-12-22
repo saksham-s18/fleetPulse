@@ -36,3 +36,6 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
+
+# Generated local-only Kafka test certificates (ops/kafka-secure/generate-certs.sh)
+ops/kafka-secure/certs/

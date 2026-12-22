@@ -10,6 +10,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.common import MAX_PAGE
+
 MAX_HISTORY_PAGE_SIZE = 200
 DEFAULT_HISTORY_PAGE_SIZE = 50
 
@@ -35,7 +37,9 @@ class GpsHistoryQuery(BaseModel):
         default=None,
         description="Inclusive upper bound for recorded_at (ISO 8601 with timezone).",
     )
-    page: int = Field(default=1, ge=1, description="1-based page number.")
+    page: int = Field(
+        default=1, ge=1, le=MAX_PAGE, description=f"1-based page number (at most {MAX_PAGE})."
+    )
     page_size: int = Field(
         default=DEFAULT_HISTORY_PAGE_SIZE,
         ge=1,

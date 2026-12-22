@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import DriverServiceDep
+from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.models.enums import DriverStatus
 from app.schemas.common import Page
@@ -42,7 +43,7 @@ async def create_driver(
 )
 async def list_drivers(
     service: DriverServiceDep,
-    page: Annotated[int, Query(ge=1)] = 1,
+    page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[DriverStatus | None, Query(alias="status")] = None,
 ) -> Page[DriverRead]:

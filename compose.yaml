@@ -180,6 +180,120 @@ services:
     ports:
       - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"
 
+  # ---------------------------------------------------------------------
+  # Secure Kafka (optional): a separate three-broker KRaft cluster with NO
+  # plaintext client listener and ACL authorization (deny by default).
+  # LOCAL TESTING ONLY credentials and certificates (ops/kafka-secure/README.md):
+  #   docker compose --profile kafka-secure up -d --wait kafka-secure kafka-secure-2 kafka-secure-3
+  #   docker compose --profile kafka-secure run --rm kafka-secure-init
+  # Host listeners: 9094/9096/9098 SASL_SSL (PLAIN, SCRAM-SHA-256/512) and
+  # 9095/9097/9099 SSL with a required client certificate, on nodes 1/2/3.
+  # Three brokers allow production-shaped replication factor 3 with
+  # min.insync.replicas=2, and in-sync-replica failure tests.
+  # The plaintext `kafka` service above is unchanged and stays the default.
+  # No volumes: `down` discards everything; restarts keep data and SCRAM users.
+  # ---------------------------------------------------------------------
+  kafka-secure-certs:
+    profiles: ["kafka-secure"]
+    image: apache/kafka:3.9.0
+    container_name: fleetpulse-kafka-secure-certs
+    entrypoint: ["bash", "/work/generate-certs.sh", "/work/certs"]
+    restart: "no"
+    volumes:
+      - ./ops/kafka-secure:/work
+
+  kafka-secure:
+    profiles: ["kafka-secure"]
+    image: apache/kafka:3.9.0
+    container_name: fleetpulse-kafka-secure
+    hostname: kafka-secure
+    restart: unless-stopped
+    depends_on:
+      kafka-secure-certs:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${KAFKA_SECURE_SASL_PORT:-9094}:9094"
+      - "127.0.0.1:${KAFKA_SECURE_MTLS_PORT:-9095}:9095"
+    environment: &kafka-secure-env
+      CLUSTER_ID: c2VjdXJlLWZsZWV0cHVsc2U
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      # File input: the image copies this to /opt/kafka/config/server.properties.
+      - ./ops/kafka-secure/server.properties:/mnt/shared/config/server.properties:ro
+      - ./ops/kafka-secure/certs:/etc/kafka/secrets:ro
+      - ./ops/kafka-secure:/mnt/kafka-secure:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9094 --command-config /mnt/kafka-secure/admin.properties > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 20s
+      retries: 12
+      start_period: 30s
+
+  kafka-secure-2:
+    profiles: ["kafka-secure"]
+    image: apache/kafka:3.9.0
+    container_name: fleetpulse-kafka-secure-2
+    hostname: kafka-secure-2
+    restart: unless-stopped
+    depends_on:
+      kafka-secure:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${KAFKA_SECURE_2_SASL_PORT:-9096}:9096"
+      - "127.0.0.1:${KAFKA_SECURE_2_MTLS_PORT:-9097}:9097"
+    environment: *kafka-secure-env
+    volumes:
+      - ./ops/kafka-secure/server-2.properties:/mnt/shared/config/server.properties:ro
+      - ./ops/kafka-secure/certs:/etc/kafka/secrets:ro
+      - ./ops/kafka-secure:/mnt/kafka-secure:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9096 --command-config /mnt/kafka-secure/admin.properties > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 20s
+      retries: 12
+      start_period: 30s
+
+  kafka-secure-3:
+    profiles: ["kafka-secure"]
+    image: apache/kafka:3.9.0
+    container_name: fleetpulse-kafka-secure-3
+    hostname: kafka-secure-3
+    restart: unless-stopped
+    depends_on:
+      kafka-secure:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${KAFKA_SECURE_3_SASL_PORT:-9098}:9098"
+      - "127.0.0.1:${KAFKA_SECURE_3_MTLS_PORT:-9099}:9099"
+    environment: *kafka-secure-env
+    volumes:
+      - ./ops/kafka-secure/server-3.properties:/mnt/shared/config/server.properties:ro
+      - ./ops/kafka-secure/certs:/etc/kafka/secrets:ro
+      - ./ops/kafka-secure:/mnt/kafka-secure:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9098 --command-config /mnt/kafka-secure/admin.properties > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 20s
+      retries: 12
+      start_period: 30s
+
+  kafka-secure-init:
+    profiles: ["kafka-secure"]
+    image: apache/kafka:3.9.0
+    container_name: fleetpulse-kafka-secure-init
+    entrypoint: ["bash", "/mnt/kafka-secure/init-scram.sh"]
+    restart: "no"
+    depends_on:
+      kafka-secure:
+        condition: service_healthy
+      kafka-secure-2:
+        condition: service_healthy
+      kafka-secure-3:
+        condition: service_healthy
+    volumes:
+      - ./ops/kafka-secure/certs:/etc/kafka/secrets:ro
+      - ./ops/kafka-secure:/mnt/kafka-secure:ro
+
 volumes:
   fleetpulse_postgres_data:
   fleetpulse_kafka_data:

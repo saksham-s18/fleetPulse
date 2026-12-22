@@ -48,6 +48,8 @@ class Permission(StrEnum):
     USER_MANAGE = "user:manage"
     AUDIT_READ = "audit:read"
     GPS_INGEST = "gps:ingest"
+    DEVICE_CREDENTIAL_READ = "device_credential:read"
+    DEVICE_CREDENTIAL_MANAGE = "device_credential:manage"
 
 
 VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
@@ -78,6 +80,8 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         Permission.USER_MANAGE,
         Permission.AUDIT_READ,
         Permission.GPS_INGEST,
+        Permission.DEVICE_CREDENTIAL_READ,
+        Permission.DEVICE_CREDENTIAL_MANAGE,
         Permission.DLQ_READ,
         Permission.DLQ_MANAGE,
         # Retention deletes history: only administrators may see or run it.
@@ -99,6 +103,11 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
 SERVICE_PERMISSIONS: frozenset[Permission] = frozenset(
     {Permission.VEHICLE_READ, Permission.GPS_INGEST}
 )
+
+#: Permissions of an authenticated telematics device. A device may only
+#: report GPS, and only for the one vehicle its credential is bound to (that
+#: binding is enforced by the ingestion path, not by the permission alone).
+DEVICE_PERMISSIONS: frozenset[Permission] = frozenset({Permission.GPS_INGEST})
 
 
 def permissions_for_roles(roles: Iterable[Role]) -> frozenset[Permission]:

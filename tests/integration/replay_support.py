@@ -25,7 +25,7 @@ from tests.integration.db_helpers import (
     ordered_event_ids,
 )
 
-BASE = datetime(2099, 3, 1, 12, 0, tzinfo=UTC)
+BASE = datetime(2001, 3, 1, 12, 0, tzinfo=UTC)
 
 ApplyHook = Callable[[LiveLocationRepository, LiveLocationWrite], Awaitable[None]]
 

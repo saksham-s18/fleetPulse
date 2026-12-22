@@ -41,6 +41,7 @@ from app.observability.metrics import (
     DLQ_REPLAY_DURATION,
     DLQ_REPLAY_PUBLICATION_FAILURES,
     DLQ_REPLAYS,
+    EVENT_TIME_REJECTIONS,
 )
 from app.observability.tracing import (
     context_from_traceparent,
@@ -51,6 +52,12 @@ from app.repositories.dlq import DlqLeaseLostError, DlqRepository
 from app.schemas.gps import GpsEvent
 from app.services.audit import AuditAction, AuditService
 from app.services.dlq_inspection import DlqInspectionService, publish_dlq_metrics
+from app.services.event_time import (
+    EventTimePolicy,
+    configured_policy,
+    trusted_received_at,
+    utc_now,
+)
 from app.services.transactions import commit_session
 
 logger = logging.getLogger(__name__)
@@ -66,6 +73,7 @@ class ReplayPublisher(Protocol):
         correlation_id: str | None,
         dlq_message_id: UUID | None = None,
         replay_id: UUID | None = None,
+        ingested_at: datetime | None = None,
     ) -> ReplayReceipt: ...
 
 
@@ -113,8 +121,12 @@ class DlqReplayRunner:
         retention_days: int,
         should_stop: Callable[[], bool],
         random_source: Callable[[], float] = random.random,
+        event_time_policy: EventTimePolicy | None = None,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._session_factory = session_factory
+        self._policy = event_time_policy if event_time_policy is not None else configured_policy()
+        self._clock = clock
         self._publisher = publisher
         self._payload_reader = payload_reader
         self._verifier = verifier
@@ -251,6 +263,28 @@ class DlqReplayRunner:
                 )
                 return True
 
+            # Re-validate event time against the *original* trusted receive
+            # time, never the replay time: an event must not become valid just
+            # because it waited in the DLQ. Rows registered before the column
+            # existed fall back to the server-side first quarantine time.
+            reference = trusted_received_at(
+                message.original_ingested_at or message.quarantined_at, self._clock()
+            )
+            issue = self._policy.check_event(event, received_at=reference)
+            if issue is not None:
+                EVENT_TIME_REJECTIONS.labels("dlq_replay", issue.violation.value).inc()
+                await self._fail(
+                    session,
+                    repo,
+                    replay_id,
+                    message_id=message.id,
+                    attempt=attempt,
+                    code=issue.violation.value,
+                    error=issue.message,
+                    allowed=(DlqReplayStatus.PUBLISHING,),
+                )
+                return True
+
             try:
                 cancel_requested = await repo.heartbeat(
                     replay_id,
@@ -314,6 +348,7 @@ class DlqReplayRunner:
                         correlation_id=correlation_id,
                         dlq_message_id=message.id,
                         replay_id=replay_id,
+                        ingested_at=reference,
                     )
                 except Exception as exc:  # external broker boundary
                     # A DLQ replay publish failure is almost always transient

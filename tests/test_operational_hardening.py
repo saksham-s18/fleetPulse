@@ -97,6 +97,7 @@ def test_production_accepts_explicit_hosts() -> None:
         allowed_hosts="api.example.com,ops.example.com",
         auth_enabled=True,
         auth_jwt_secret="a-production-signing-secret-with-enough-entropy",
+        kafka_allow_plaintext=True,
     )
     assert settings.allowed_host_list == ["api.example.com", "ops.example.com"]
 
@@ -130,6 +131,7 @@ def test_pod_dns_scrape_hosts_are_scoped_to_one_namespace(host: str, status: int
         allowed_hosts="fleet.example.com,*.fleetpulse.pod.cluster.local",
         auth_enabled=True,
         auth_jwt_secret="a-production-signing-secret-with-enough-entropy",
+        kafka_allow_plaintext=True,
         kafka_enabled=False,
         redis_enabled=False,
     )

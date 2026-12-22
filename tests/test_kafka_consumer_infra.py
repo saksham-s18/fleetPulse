@@ -35,6 +35,7 @@ from app.services.gps_consumer import (
     GpsHandlerError,
     GpsMessage,
 )
+from tests.kafka_admin_fake import FakeAdmin
 
 
 @dataclass
@@ -105,31 +106,6 @@ class FakeConsumer:
         return self.positions[partition]
 
 
-class FakeAdmin:
-    """Pretend to administer topics on an imaginary broker."""
-
-    instances: ClassVar[list["FakeAdmin"]] = []
-    existing_topics: ClassVar[set[str]] = set()
-
-    def __init__(self, **kwargs: object) -> None:
-        self.kwargs = kwargs
-        self.created: list[Any] = []
-        FakeAdmin.instances.append(self)
-
-    async def start(self) -> None:
-        pass
-
-    async def close(self) -> None:
-        pass
-
-    async def list_topics(self) -> list[str]:
-        return sorted(FakeAdmin.existing_topics)
-
-    async def create_topics(self, new_topics: list[object], **kwargs: object) -> None:
-        del kwargs
-        self.created.extend(new_topics)
-
-
 class FakeProducer:
     """Record DLQ sends; optionally fail or hang."""
 
@@ -196,12 +172,11 @@ class FakeService:
 @pytest.fixture(autouse=True)
 def fake_kafka(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     FakeConsumer.instances.clear()
-    FakeAdmin.instances.clear()
-    FakeAdmin.existing_topics = set()
+    FakeAdmin.reset()
     FakeProducer.instances.clear()
     monkeypatch.setattr("app.infrastructure.kafka_consumer.AIOKafkaConsumer", FakeConsumer)
     monkeypatch.setattr("app.infrastructure.kafka_consumer.AIOKafkaProducer", FakeProducer)
-    monkeypatch.setattr("app.infrastructure.kafka.AIOKafkaAdminClient", FakeAdmin)
+    monkeypatch.setattr("app.infrastructure.kafka_topics.AIOKafkaAdminClient", FakeAdmin)
     return SimpleNamespace(consumer=FakeConsumer, admin=FakeAdmin, producer=FakeProducer)
 
 
@@ -346,7 +321,7 @@ async def test_consumer_start_creates_topic_and_joins_group() -> None:
 
 @pytest.mark.asyncio
 async def test_consumer_start_skips_existing_topic_and_is_idempotent() -> None:
-    FakeAdmin.existing_topics.add("gps.events")
+    FakeAdmin.existing_topics["gps.events"] = (3, 1)
     consumer = make_consumer()
 
     await consumer.start()

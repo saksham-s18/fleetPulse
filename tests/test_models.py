@@ -11,18 +11,22 @@ def test_all_domain_tables_are_registered() -> None:
         "alert_transitions",
         "alerts",
         "audit_events",
+        "device_credentials",
         "drivers",
         "dlq_messages",
         "dlq_replays",
         "geofence_vehicle_states",
         "geofences",
+        "idempotency_keys",
         "gps_telemetry",
         "gps_telemetry_archive",
+        "gps_telemetry_quarantine",
         "refresh_tokens",
         "replay_jobs",
         "retention_run_policies",
         "retention_runs",
         "shipments",
+        "telemetry_remediation_runs",
         "user_roles",
         "users",
         "vehicle_assignments",
@@ -115,6 +119,9 @@ def test_gps_telemetry_has_range_checks() -> None:
         "ck_gps_telemetry_latitude_range": "latitude >= -90 AND latitude <= 90",
         "ck_gps_telemetry_longitude_range": "longitude >= -180 AND longitude <= 180",
         "ck_gps_telemetry_speed_kmh_non_negative": "speed_kmh >= 0",
+        "ck_gps_telemetry_recorded_at_not_future": (
+            "recorded_at <= received_at + interval '1 hour'"
+        ),
     }
 
 

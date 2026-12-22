@@ -70,6 +70,83 @@ kafka:
   gpsReplicationFactor: 1
   gpsConsumerGroupId: fleetpulse-gps-processors
   evaluationConsumerGroupId: fleetpulse-evaluation
+  # Topic durability for gps.events and both dead-letter topics. Producers use
+  # acks=all, so a write is acknowledged only once minInsyncReplicas replicas
+  # have it. Production: replication 3, minInsyncReplicas 2. Must not exceed
+  # gpsReplicationFactor (render fails otherwise).
+  minInsyncReplicas: 1
+  gpsRetentionMs: 604800000     # 7 days (also the redelivery/rebuild horizon)
+  dlqRetentionMs: 2592000000    # 30 days
+  # Startup topic check of every Kafka component:
+  #   verify (staging/production): describe only. A missing topic or ANY
+  #     difference stops the pod; runtime principals need no Create/Alter ACL.
+  #     Topics come from topicProvisioning below, Strimzi KafkaTopic or GitOps.
+  #   reconcile (development): create missing topics and apply safe changes
+  #     (longer retention, higher min.insync.replicas). Data-loss changes
+  #     (shorter retention, lower min.insync.replicas) are always refused.
+  topicConfigMode: reconcile
+  # Pre-install/pre-upgrade Job `kafka_topic_admin apply` with a separate
+  # topic-admin principal (ACLs: Create, Describe, DescribeConfigs,
+  # AlterConfigs on the three topics; print them with
+  # `python -m app.workers.kafka_topic_admin acls --role topic-admin ...`).
+  topicProvisioning:
+    enabled: false
+    sasl:
+      # Must differ from kafka.security.sasl.username (render fails otherwise).
+      username: ""
+      usernameKey: ""
+      existingSecret: ""
+      passwordKey: password
+    # Topics whose data-loss changes this upgrade may apply. Empty: such a
+    # change fails the Job (exit 3) and stops the release. Remove afterwards.
+    approveDataLoss: []
+    hookWeight: "-4"   # after the migrations hook (-5)
+    deletePolicy: before-hook-creation,hook-succeeded
+    backoffLimit: 1
+    activeDeadlineSeconds: 300
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+  # Transport security, applied to every Kafka client of the API and the
+  # Kafka workers (gps-worker, evaluation-worker, dlq-replay-worker). Other
+  # components never receive Kafka credentials or certificates.
+  # Credentials and keys come ONLY from Kubernetes Secrets referenced here.
+  security:
+    # PLAINTEXT | SSL | SASL_SSL | SASL_PLAINTEXT (SCRAM only).
+    # staging/production refuse PLAINTEXT unless allowPlaintext is true.
+    protocol: PLAINTEXT
+    allowPlaintext: false
+    sasl:
+      # PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512
+      mechanism: ""
+      # Username: a literal (not secret), or a key of existingSecret (usernameKey).
+      username: ""
+      usernameKey: ""
+      # Secret holding the password, e.g. a Strimzi KafkaUser Secret (key: password).
+      existingSecret: ""
+      passwordKey: password
+    tls:
+      # Secret mounted read-only at /etc/fleetpulse/kafka-tls in Kafka pods.
+      # Required for SSL/SASL_SSL unless the brokers use a publicly trusted CA.
+      existingSecret: ""
+      caKey: ca.crt
+      # Mutual TLS: client certificate and key keys of the same Secret.
+      certKey: ""
+      keyKey: ""
+      # Optional encrypted client key: Secret + key holding its password.
+      keyPasswordSecret: ""
+      keyPasswordKey: ""
+      checkHostname: true
+      minimumVersion: TLSv1.3
+    # Change (e.g. to a date) after rotating Kafka credentials/certificates in
+    # place: the pod annotation changes and every Kafka pod rolls. See
+    # deploy/README.md, "Kafka credential and certificate rotation".
+    rotationToken: ""
 
 # OpenTelemetry tracing (off by default). OTEL_SERVICE_NAME is set per
 # component as "<serviceName>-<component>", e.g. fleetpulse-gps-worker.
@@ -101,6 +178,35 @@ config:
   KAFKA_ENABLED: "true"
   REDIS_ENABLED: "true"
   AUTH_ENABLED: "true"
+  # Event-time integrity. Every pod (API, all workers, remediation) must use
+  # the same values, so they live here rather than per workload.
+  GPS_MAX_FUTURE_SKEW_SECONDS: "300"
+  GPS_MAX_SPEED_KMH: "400"
+  # Device identity (API pods). "true" accepts GPS only from per-device
+  # credentials; staging and production values turn it on. The limiters and
+  # the duplicate guard share their state through Redis across API replicas.
+  GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS: "false"
+  DEVICE_CREDENTIAL_DEFAULT_TTL_DAYS: "90"
+  DEVICE_CREDENTIAL_MAX_TTL_DAYS: "365"
+  DEVICE_INGEST_RATE_LIMIT_PER_MINUTE: "120"
+  DEVICE_INGEST_RATE_LIMIT_BURST: "20"
+  GPS_INGEST_DEDUPE_TTL_SECONDS: "600"
+  GPS_INGEST_DEDUPE_CLAIM_SECONDS: "60"
+  # Request hardening (API pods).
+  MAX_REQUEST_BODY_BYTES: "1048576"
+  API_DB_STATEMENT_TIMEOUT_MS: "15000"
+  API_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: "60000"
+  # Reverse proxies allowed to set X-Forwarded-For / X-Forwarded-Proto:
+  # comma separated IPs or CIDRs of the ingress controller ONLY. Empty trusts
+  # no proxy (client = TCP peer). Behind an ingress, leaving it empty makes
+  # every client share the ingress address for rate limiting and lockouts;
+  # setting it too wide lets clients forge their address. The operator must
+  # supply the real range; the chart ships no default. See deploy/README.md.
+  TRUSTED_PROXY_CIDRS: ""
+  # Retention of Idempotency-Key records (hours).
+  IDEMPOTENCY_KEY_TTL_HOURS: "24"
+  # RATE_LIMIT_FALLBACK_REPLICAS defaults to api.replicaCount + the rolling
+  # surge (computed by the chart); set it here only to override.
 
 # ---------------------------------------------------------------------------
 # Pod / container security (applied to every workload, including migrations).
@@ -146,6 +252,13 @@ clusterDomain: cluster.local
 api:
   enabled: true
   replicaCount: 2
+  # Optional own Kafka principal for this component (least privilege; also on
+  # gpsWorker, evaluationWorker, dlqReplayWorker). Unset: kafka.security.sasl.
+  # Print its ACLs: `kafka_topic_admin acls --role api --principal User:<name>`.
+  # kafkaSasl:
+  #   username: fleetpulse-api
+  #   existingSecret: fleetpulse-kafka-api
+  #   passwordKey: password
   command: ["uvicorn", "app.main:app", "--host", "0.0.0.0"]
   # Extra arguments; the chart appends `--port <api.port>`.
   args: ["--timeout-graceful-shutdown", "20"]
@@ -383,8 +496,18 @@ keda:
   offsetResetPolicy: earliest
   # Never scale above the number of partitions that actually have lag.
   limitToPartitionsWithLag: "true"
-  # Optional TriggerAuthentication name (SASL/TLS brokers).
+  # TriggerAuthentication for SASL/TLS brokers. Empty: when
+  # kafka.security.protocol is not PLAINTEXT the chart renders one from the
+  # Secrets below (TLS: kafka.security.tls). Set a name to use your own.
   authenticationRef: ""
+  # KEDA's own SASL principal (least privilege: Describe on the GPS topic and
+  # both consumer groups - `kafka_topic_admin acls --role keda`). Empty
+  # existingSecret: reuse kafka.security.sasl (the workers' identity).
+  sasl:
+    username: ""
+    usernameKey: ""
+    existingSecret: ""
+    passwordKey: password
   # Optional override of the bootstrap servers KEDA's operator uses (it runs in
   # its own namespace and may need a fully-qualified name). Defaults to
   # kafka.bootstrapServers.

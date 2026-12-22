@@ -91,6 +91,14 @@ groups:
         annotations:
           summary: "More than 5% of API requests fail with a 5xx status"
 
+      - alert: FleetPulseRateLimitFallback
+        expr: sum by (limiter) (increase(fleetpulse_rate_limit_backend_fallbacks_total[5m])) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Rate limiter {{ $labels.limiter }} has used per-process budgets for 10 minutes"
+          description: "Redis is unreachable from the API. Limits are bounded by RATE_LIMIT_FALLBACK_REPLICAS but no longer shared, and the GPS duplicate guard is off. See docs/runbooks.md (Runbook: Redis unavailable)."
+
       - alert: FleetPulseAlertMonitorFailing
         expr: sum(increase(fleetpulse_alert_monitor_cycles_total{result="error"}[10m])) > 2
         labels: { severity: warning }

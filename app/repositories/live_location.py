@@ -33,13 +33,14 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, cast
 from uuid import UUID
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app.observability.metrics import REDIS_DURATION, REDIS_OPERATIONS
+from app.observability.metrics import EVENT_TIME_REJECTIONS, REDIS_DURATION, REDIS_OPERATIONS
 from app.schemas.live_location import (
     LiveLocationRecord,
     LiveLocationWrite,
@@ -47,6 +48,7 @@ from app.schemas.live_location import (
     NearbyLocationRecord,
     NearbyVehicle,
 )
+from app.services.event_time import EventTimePolicy, EventTimeViolation, configured_policy
 
 logger = logging.getLogger(__name__)
 
@@ -138,33 +140,58 @@ class LiveLocationKeys:
         return f"{self.prefix}:projection:shadow"
 
 
-# Atomic compare-and-set. Returns 1 when applied, 0 for an exact duplicate and
-# -1 for an observation older than (or losing the tie-break to) the stored one.
+# Atomic compare-and-set. Returns 1 when applied, 0 for an exact duplicate,
+# -1 for an observation older than (or losing the tie-break to) the stored one
+# and -2 for an observation rejected by the event-time guard.
 #
 # KEYS[1] = active-namespace pointer, KEYS[2] = shadow-namespace pointer.
 # ARGV: vehicle_id, event_id, recorded_at_ms, latitude, longitude, speed_kmh,
 #       heading, recorded_at, received_at, received_at_ms, shipment_id,
-#       mode ("route" | "pinned"), prefix, namespace (pinned mode only).
+#       mode ("route" | "pinned"), prefix, namespace (pinned mode only),
+#       max_future_skew_ms.
 #
 # "route" resolves the active namespace inside this script and, while a shadow
 # rebuild is registered, applies the same write to the shadow as well; the
 # result reported to the caller is the active namespace's. "pinned" writes to
 # exactly one namespace and is used by the rebuild worker itself.
 #
+# Event-time guard (ARGV[15]; see app.services.event_time):
+# - an incoming observation with recorded_at_ms > received_at_ms + skew is
+#   never stored (-2), in any namespace;
+# - a *stored* entry is poisoned when its recorded_at_ms exceeds its own
+#   received_at_ms + skew (it was invalid when written) or the Redis clock +
+#   skew (it is in the future right now). A poisoned entry never wins the
+#   comparison, so the next valid observation recovers the vehicle. Both tests
+#   are independent of the caller's received_at, which a replay sets to the
+#   historical PostgreSQL ingestion time.
+#
 # Keys are built from the prefix because the target namespace is only known
 # after reading the pointers. That is valid on a single Redis node (the
 # deployment this project targets) but not on Redis Cluster.
 UPDATE_SCRIPT = """
+local skew_ms = tonumber(ARGV[15] or '')
+
 local function base(prefix, ns)
   if ns == '' then return prefix .. ':live' end
   return prefix .. ':ns:' .. ns .. ':live'
 end
 
+local function now_ms()
+  local t = redis.call('TIME')
+  return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+
+local function poisoned(recorded_ms, received_ms)
+  if not skew_ms then return false end
+  if received_ms and recorded_ms > received_ms + skew_ms then return true end
+  return recorded_ms > now_ms() + skew_ms
+end
+
 local function compare_and_set(hash_key, geo_key)
-  local existing_ms = redis.call('HGET', hash_key, 'recorded_at_ms')
-  if existing_ms then
-    local existing_event = redis.call('HGET', hash_key, 'event_id') or ''
-    local existing_number = tonumber(existing_ms)
+  local existing = redis.call('HMGET', hash_key, 'recorded_at_ms', 'event_id', 'received_at_ms')
+  local existing_number = tonumber(existing[1] or '')
+  if existing_number and not poisoned(existing_number, tonumber(existing[3] or '')) then
+    local existing_event = existing[2] or ''
     local incoming_number = tonumber(ARGV[3])
     if existing_number > incoming_number then
       return -1
@@ -195,6 +222,10 @@ local function compare_and_set(hash_key, geo_key)
   return 1
 end
 
+if skew_ms and tonumber(ARGV[3]) > tonumber(ARGV[10]) + skew_ms then
+  return -2
+end
+
 local prefix = ARGV[13]
 
 if ARGV[12] == 'pinned' then
@@ -212,6 +243,8 @@ if shadow and shadow ~= active then
 end
 return result
 """
+
+_REJECTED_EVENT_TIME = -2
 
 _OUTCOME_BY_CODE = {
     1: LocationUpdateOutcome.APPLIED,
@@ -304,10 +337,16 @@ class LiveLocationRepository:
         *,
         prefix: str = "fleetpulse",
         namespace: str | None = None,
+        max_future_skew_seconds: int | None = None,
     ) -> None:
         self._client = client
         self._pinned = namespace is not None
         self._keys = LiveLocationKeys(prefix, namespace)
+        self._policy = (
+            configured_policy()
+            if max_future_skew_seconds is None
+            else EventTimePolicy(max_future_skew_seconds=max_future_skew_seconds)
+        )
 
     @property
     def keys(self) -> LiveLocationKeys:
@@ -376,6 +415,7 @@ class LiveLocationRepository:
             "pinned" if self._pinned else "route",
             self._keys.prefix,
             self._keys.namespace or "",
+            str(self._policy.max_future_skew_ms),
         ]
         try:
             result = await cast(
@@ -396,6 +436,12 @@ class LiveLocationRepository:
             )
             raise LiveLocationStoreError("live-location update failed") from exc
 
+        if result is not None and int(result) == _REJECTED_EVENT_TIME:
+            EVENT_TIME_REJECTIONS.labels("redis", EventTimeViolation.FUTURE_TIMESTAMP.value).inc()
+            raise LiveLocationRejectedError(
+                "recorded_at is more than "
+                f"{self._policy.max_future_skew_seconds} s after received_at"
+            )
         try:
             outcome = _OUTCOME_BY_CODE[int(result)]
         except (KeyError, TypeError, ValueError) as exc:
@@ -677,3 +723,175 @@ class LiveLocationRepository:
                 await pipeline.execute()
         except (RedisError, OSError, TimeoutError) as exc:
             raise LiveLocationStoreError("live-location delete failed") from exc
+
+
+# Remediation of one poisoned entry in one namespace. Re-checks, atomically,
+# that the stored entry is *still* poisoned (same rule as UPDATE_SCRIPT), so a
+# valid observation written concurrently is never overwritten or deleted.
+#
+# KEYS[1] = location hash, KEYS[2] = GEO index.
+# ARGV[1] = max_future_skew_ms, ARGV[2] = vehicle_id (GEO member),
+# ARGV[3] = "replace" | "delete", ARGV[4..14] = replacement fields in the
+# order of _REPAIR_FIELDS (only for "replace").
+# Returns 1 = replaced, 2 = removed, 0 = skipped (absent or no longer poisoned).
+REPAIR_SCRIPT = """
+local skew_ms = tonumber(ARGV[1])
+local stored = redis.call('HMGET', KEYS[1], 'recorded_at_ms', 'received_at_ms')
+local recorded_ms = tonumber(stored[1] or '')
+if not recorded_ms then return 0 end
+local received_ms = tonumber(stored[2] or '')
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local poisoned = (received_ms and recorded_ms > received_ms + skew_ms)
+  or recorded_ms > now_ms + skew_ms
+if not poisoned then return 0 end
+if ARGV[3] == 'delete' then
+  redis.call('DEL', KEYS[1])
+  redis.call('ZREM', KEYS[2], ARGV[2])
+  return 2
+end
+redis.call('DEL', KEYS[1])
+redis.call('HSET', KEYS[1],
+  'vehicle_id', ARGV[4], 'event_id', ARGV[5], 'latitude', ARGV[6],
+  'longitude', ARGV[7], 'speed_kmh', ARGV[8], 'heading', ARGV[9],
+  'recorded_at', ARGV[10], 'recorded_at_ms', ARGV[11], 'received_at', ARGV[12],
+  'received_at_ms', ARGV[13], 'shipment_id', ARGV[14])
+redis.call('GEOADD', KEYS[2], ARGV[7], ARGV[6], ARGV[2])
+return 1
+"""
+
+_REPAIR_FIELDS = (
+    "vehicle_id",
+    "event_id",
+    "latitude",
+    "longitude",
+    "speed_kmh",
+    "heading",
+    "recorded_at",
+    "recorded_at_ms",
+    "received_at",
+    "received_at_ms",
+    "shipment_id",
+)
+
+
+class RepairOutcome(StrEnum):
+    REPLACED = "replaced"
+    REMOVED = "removed"
+    SKIPPED = "skipped"
+
+
+_REPAIR_OUTCOMES = {1: RepairOutcome.REPLACED, 2: RepairOutcome.REMOVED, 0: RepairOutcome.SKIPPED}
+
+
+class PoisonedLocationRepair:
+    """Find and repair future-dated live-location entries, one namespace at a time.
+
+    Used only by event-time remediation. Detection here is a cheap pre-filter;
+    :data:`REPAIR_SCRIPT` re-checks atomically before changing anything.
+    """
+
+    def __init__(self, client: Redis, *, prefix: str, max_future_skew_seconds: int) -> None:
+        self._client = client
+        self._prefix = prefix
+        self._skew_ms = max_future_skew_seconds * 1000
+
+    def keys(self, namespace: str | None) -> LiveLocationKeys:
+        return LiveLocationKeys(self._prefix, namespace)
+
+    def is_poisoned(self, recorded_ms: int, received_ms: int | None, now_ms: int) -> bool:
+        if received_ms is not None and recorded_ms > received_ms + self._skew_ms:
+            return True
+        return recorded_ms > now_ms + self._skew_ms
+
+    async def scan_poisoned(
+        self, namespace: str | None, *, batch_size: int = SCAN_BATCH_SIZE
+    ) -> AsyncIterator[list[UUID]]:
+        """Yield batches of vehicle ids whose entry in ``namespace`` looks poisoned.
+
+        ``ZSCAN`` returns every member present for the whole iteration, even
+        while live writes continue; at most one batch is held in memory.
+        """
+        keys = self.keys(namespace)
+        cursor = 0
+        try:
+            while True:
+                cursor, entries = await cast(
+                    Awaitable[tuple[int, list[tuple[Any, float]]]],
+                    self._client.zscan(keys.geo, cursor=cursor, count=batch_size),
+                )
+                members = [str(member) for member, _score in entries]
+                if members:
+                    async with self._client.pipeline(transaction=False) as pipeline:
+                        for member in members:
+                            pipeline.hmget(
+                                f"{keys.base}:location:{member}",
+                                ["recorded_at_ms", "received_at_ms"],
+                            )
+                        rows = await cast(Awaitable[list[Any]], pipeline.execute())
+                    now_ms = int(time.time() * 1000)
+                    found: list[UUID] = []
+                    for member, row in zip(members, rows, strict=True):
+                        recorded = _int_or_none(row[0])
+                        if recorded is None:
+                            continue
+                        if self.is_poisoned(recorded, _int_or_none(row[1]), now_ms):
+                            try:
+                                found.append(UUID(member))
+                            except ValueError:
+                                continue
+                    if found:
+                        yield found
+                if int(cursor) == 0:
+                    return
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Poisoned-entry scan failed (%s)", type(exc).__name__)
+            raise LiveLocationStoreError("poisoned-entry scan failed") from exc
+
+    async def repair(
+        self,
+        vehicle_id: UUID,
+        namespace: str | None,
+        replacement: LiveLocationWrite | None,
+    ) -> RepairOutcome:
+        """Replace (or, without valid telemetry, remove) a still-poisoned entry."""
+        keys = self.keys(namespace)
+        arguments: list[str] = [str(self._skew_ms), str(vehicle_id)]
+        if replacement is None:
+            arguments.append("delete")
+        else:
+            if abs(replacement.latitude) > GEO_MAX_LATITUDE:
+                # Redis cannot index it; removing the poisoned entry is the
+                # only safe repair (same rule as LiveLocationRejectedError).
+                arguments.append("delete")
+            else:
+                fields = serialize_location(replacement)
+                arguments.append("replace")
+                arguments.extend(fields[name] for name in _REPAIR_FIELDS)
+        try:
+            result = await cast(
+                Awaitable[Any],
+                self._client.eval(
+                    REPAIR_SCRIPT, 2, keys.location(vehicle_id), keys.geo, *arguments
+                ),
+            )
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning(
+                "Poisoned-entry repair failed for vehicle %s (%s)",
+                vehicle_id,
+                type(exc).__name__,
+            )
+            raise LiveLocationStoreError("poisoned-entry repair failed") from exc
+        try:
+            return _REPAIR_OUTCOMES[int(result)]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LiveLocationStoreError("unknown poisoned-entry repair result") from exc
+
+
+def _int_or_none(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(cast(Any, value))
+    except (TypeError, ValueError):
+        return None

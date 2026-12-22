@@ -6,7 +6,7 @@ Run with the Compose services and a migrated database::
     alembic upgrade head
     pytest -m postgres_redis tests/integration/test_gps_replay.py
 
-Each test seeds durable telemetry at a far-future timestamp, replays it through
+Each test seeds durable telemetry at a fixed past timestamp, replays it through
 the real worker into an isolated Redis key namespace and verifies the
 projection with the real repository. ``LiveLocationRepository.apply`` is
 wrapped (it still runs the real Lua compare-and-set) so a test can see exactly
@@ -46,7 +46,7 @@ from tests.integration.db_helpers import (
 
 pytestmark = pytest.mark.postgres_redis
 
-BASE = datetime(2099, 1, 1, 12, 0, tzinfo=UTC)
+BASE = datetime(2001, 1, 1, 12, 0, tzinfo=UTC)
 
 # Captured before any test patches the class, so repeated runs in one test
 # never nest instrumentation.
@@ -362,7 +362,8 @@ async def test_unfiltered_time_window_is_inclusive_and_excludes_outside_rows(
     first_vehicle = await create_vehicle_record(db_session_factory)
     second_vehicle = await create_vehicle_record(db_session_factory)
     # A random day keeps the window free of rows from other tests or runs.
-    window = BASE + timedelta(days=1 + uuid4().int % 20000)
+    # Stays in the past (2001 + up to ~24.6 years): future rows are invalid.
+    window = BASE + timedelta(days=1 + uuid4().int % 9000)
     event_ids = ordered_event_ids(6)
     offsets = [-1, 0, 1, 2, 3, 4]  # seconds relative to the window start
     await seed_rows(
@@ -721,7 +722,8 @@ async def test_event_redis_cannot_store_is_skipped_and_reported(
     """Latitude 89 is valid GPS data but outside the Redis GEO range."""
     vehicle_id = await create_vehicle_record(db_session_factory)
     polar_vehicle_id = await create_vehicle_record(db_session_factory)
-    window = BASE + timedelta(days=1 + uuid4().int % 20000)
+    # Stays in the past (2001 + up to ~24.6 years): future rows are invalid.
+    window = BASE + timedelta(days=1 + uuid4().int % 9000)
     event_ids = ordered_event_ids(4)
     await seed_rows(
         [

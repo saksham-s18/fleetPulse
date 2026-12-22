@@ -19,13 +19,29 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.models.gps_telemetry import GpsTelemetry
 from app.models.vehicle import Vehicle
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
+from app.services.event_time import configured_policy, valid_telemetry_clause
 
 
 class GpsTelemetryRepository:
-    """Idempotent inserts and history queries for ``gps_telemetry``."""
+    """Idempotent inserts and history queries for ``gps_telemetry``.
 
-    def __init__(self, session: AsyncSession) -> None:
+    Every reader that decides "latest", feeds a projection or drives an alert
+    ignores rows whose ``recorded_at`` is beyond ``received_at`` plus the
+    configured skew (legacy rows written before event-time validation). History
+    pages deliberately still show them until remediation quarantines them, so
+    nothing disappears silently.
+    """
+
+    def __init__(
+        self, session: AsyncSession, *, max_future_skew_seconds: int | None = None
+    ) -> None:
         self._session = session
+        skew = (
+            configured_policy().max_future_skew_seconds
+            if max_future_skew_seconds is None
+            else max_future_skew_seconds
+        )
+        self._valid = valid_telemetry_clause(skew)
 
     async def insert_if_absent(self, event: GpsEvent) -> GpsTelemetryOutcome:
         """Insert ``event`` unless its ``event_id`` already exists.
@@ -123,7 +139,7 @@ class GpsTelemetryRepository:
         if (after_recorded_at is None) != (after_event_id is None):
             raise ValueError("after_recorded_at and after_event_id must be given together")
 
-        filters: list[ColumnElement[bool]] = []
+        filters: list[ColumnElement[bool]] = [self._valid]
         if vehicle_id is not None:
             filters.append(GpsTelemetry.vehicle_id == vehicle_id)
         if shipment_id is not None:
@@ -197,7 +213,9 @@ class GpsTelemetryRepository:
             select(func.count())
             .select_from(Vehicle)
             .where(
-                select(GpsTelemetry.event_id).where(GpsTelemetry.vehicle_id == Vehicle.id).exists()
+                select(GpsTelemetry.event_id)
+                .where(GpsTelemetry.vehicle_id == Vehicle.id, self._valid)
+                .exists()
             )
         )
         return int(result.scalar_one())
@@ -215,7 +233,9 @@ class GpsTelemetryRepository:
     async def has_telemetry(self, vehicle_id: UUID) -> bool:
         """Whether ``vehicle_id`` has any durable observation."""
         result = await self._session.execute(
-            select(GpsTelemetry.event_id).where(GpsTelemetry.vehicle_id == vehicle_id).limit(1)
+            select(GpsTelemetry.event_id)
+            .where(GpsTelemetry.vehicle_id == vehicle_id, self._valid)
+            .limit(1)
         )
         return result.first() is not None
 
@@ -233,6 +253,7 @@ class GpsTelemetryRepository:
                 GpsTelemetry.vehicle_id == vehicle_id,
                 GpsTelemetry.shipment_id == shipment_id,
                 GpsTelemetry.recorded_at < before,
+                self._valid,
             )
             .order_by(GpsTelemetry.recorded_at.desc())
             .limit(limit)
@@ -243,7 +264,21 @@ class GpsTelemetryRepository:
         """Whether the vehicle has a durable observation recorded after ``after``."""
         result = await self._session.execute(
             select(GpsTelemetry.event_id)
-            .where(GpsTelemetry.vehicle_id == vehicle_id, GpsTelemetry.recorded_at > after)
+            .where(
+                GpsTelemetry.vehicle_id == vehicle_id,
+                GpsTelemetry.recorded_at > after,
+                self._valid,
+            )
             .limit(1)
         )
         return result.first() is not None
+
+    async def newest_valid(self, vehicle_id: UUID) -> GpsTelemetry | None:
+        """The vehicle's newest row that obeys the event-time rule, if any."""
+        result = await self._session.execute(
+            select(GpsTelemetry)
+            .where(GpsTelemetry.vehicle_id == vehicle_id, self._valid)
+            .order_by(GpsTelemetry.recorded_at.desc(), GpsTelemetry.event_id.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()

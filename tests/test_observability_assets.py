@@ -149,9 +149,15 @@ def test_compose_mounts_exist_and_observability_is_opt_in_and_loopback_only() ->
     assert set(compose["volumes"]) >= {"fleetpulse_prometheus_data", "fleetpulse_grafana_data"}
 
 
+# The local SASL_SSL test cluster necessarily carries credentials; it is
+# checked by the stricter rule below instead (only public local-test values).
+KAFKA_SECURE = OPS / "kafka-secure"
+KAFKA_SECURE_CERTS = KAFKA_SECURE / "certs"
+
+
 @pytest.mark.parametrize(
     "path",
-    sorted(path for path in OPS.rglob("*") if path.is_file()),
+    sorted(path for path in OPS.rglob("*") if path.is_file() and KAFKA_SECURE not in path.parents),
     ids=lambda path: path.relative_to(OPS).as_posix(),
 )
 def test_ops_assets_contain_no_credentials(path: Path) -> None:
@@ -159,3 +165,49 @@ def test_ops_assets_contain_no_credentials(path: Path) -> None:
 
     for marker in ("password", "secret", "token", "api_key", "apikey", "postgresql://"):
         assert marker not in text, marker
+
+
+LOCAL_TEST_CREDENTIAL = re.compile(r"local-test-[a-z0-9]+-only")
+# password="x", password=x, user_<name>="x" (Kafka JAAS), KAFKA_SASL_PASSWORD=x
+CREDENTIAL_ASSIGNMENT = re.compile(
+    r"""(?:password|user_[a-z0-9_-]+)\s*[=:]\s*["']?([^\s"',;\]|]+)""",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted(
+        path
+        for path in KAFKA_SECURE.rglob("*")
+        if path.is_file() and KAFKA_SECURE_CERTS not in path.parents
+    ),
+    ids=lambda path: path.relative_to(OPS).as_posix(),
+)
+def test_local_kafka_cluster_only_carries_public_test_credentials(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    lowered = text.lower()
+    for marker in ("token", "api_key", "apikey", "postgresql://", "private key-----"):
+        assert marker not in lowered, marker
+    for value in CREDENTIAL_ASSIGNMENT.findall(text):
+        if value.startswith(("$", "<")):  # variable or documentation placeholder
+            continue
+        assert LOCAL_TEST_CREDENTIAL.fullmatch(value), f"unexpected credential value {value!r}"
+
+
+def test_local_kafka_cluster_credentials_are_found_and_certs_are_never_committed() -> None:
+    # Guards the guard: the scan above must actually see the test credentials.
+    values = {
+        value
+        for path in KAFKA_SECURE.glob("*")
+        if path.is_file()
+        for value in CREDENTIAL_ASSIGNMENT.findall(path.read_text(encoding="utf-8"))
+    }
+    assert {
+        "local-test-admin-only",
+        "local-test-plain-only",
+        "local-test-scram-only",
+        "local-test-scram256-only",
+    } <= values
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "ops/kafka-secure/certs/" in gitignore

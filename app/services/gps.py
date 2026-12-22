@@ -15,17 +15,30 @@ keeps ``persisted: false``.
 """
 
 import logging
+from collections.abc import Callable
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError
+from app.core.exceptions import (
+    ConflictError,
+    InvalidEventError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.models.enums import VehicleStatus
-from app.observability.metrics import GPS_INGEST
+from app.observability.metrics import EVENT_TIME_REJECTIONS, GPS_INGEST
 from app.repositories.assignment import AssignmentRepository
 from app.repositories.shipment import ShipmentRepository
 from app.repositories.vehicle import VehicleRepository
 from app.schemas.gps import GpsEvent, GpsIngestAck
+from app.services.event_time import (
+    EventTimePolicy,
+    EventTimeViolation,
+    configured_policy,
+    utc_now,
+)
 from app.services.gps_publisher import GpsEventPublisher, GpsPublishError
 
 logger = logging.getLogger(__name__)
@@ -34,9 +47,18 @@ logger = logging.getLogger(__name__)
 class GpsIngestService:
     """Validate GPS events and publish them to the ingestion pipeline."""
 
-    def __init__(self, session: AsyncSession, publisher: GpsEventPublisher) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        publisher: GpsEventPublisher,
+        *,
+        event_time_policy: EventTimePolicy | None = None,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
         self._session = session
         self._publisher = publisher
+        self._policy = event_time_policy if event_time_policy is not None else configured_policy()
+        self._clock = clock
         self._vehicles = VehicleRepository(session)
         self._shipments = ShipmentRepository(session)
         self._assignments = AssignmentRepository(session)
@@ -44,7 +66,7 @@ class GpsIngestService:
     async def ingest(self, event: GpsEvent) -> GpsIngestAck:
         try:
             ack = await self._ingest(event)
-        except (NotFoundError, ConflictError):
+        except (NotFoundError, ConflictError, InvalidEventError):
             GPS_INGEST.labels("rejected").inc()
             raise
         except ServiceUnavailableError:
@@ -54,6 +76,33 @@ class GpsIngestService:
         return ack
 
     async def _ingest(self, event: GpsEvent) -> GpsIngestAck:
+        # The receive time is the server clock, never a value from the payload.
+        # Checked first: an implausible event is invalid whoever sent it.
+        issue = self._policy.check_event(event, received_at=self._clock())
+        if issue is not None:
+            EVENT_TIME_REJECTIONS.labels("api", issue.violation.value).inc()
+            logger.info(
+                "Rejected GPS event %s for vehicle %s (%s)",
+                event.event_id,
+                event.vehicle_id,
+                issue.violation.value,
+            )
+            raise InvalidEventError(
+                issue.message,
+                details=[
+                    {
+                        "location": [
+                            "body",
+                            "recorded_at"
+                            if issue.violation is EventTimeViolation.FUTURE_TIMESTAMP
+                            else "speed_kmph",
+                        ],
+                        "message": issue.message,
+                        "type": issue.violation.value,
+                    }
+                ],
+            )
+
         vehicle = await self._vehicles.get(event.vehicle_id)
         if vehicle is None:
             raise NotFoundError("Vehicle not found.")
