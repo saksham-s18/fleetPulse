@@ -29,6 +29,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from aiokafka import AIOKafkaConsumer, TopicPartition
+from aiokafka.admin import NewTopic
 from aiokafka.errors import KafkaError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -285,6 +286,44 @@ def dead_letter(topic: str, offset: int) -> DeadLetterRecord:
     )
 
 
+# Replica order of the ISR test's partitions. KRaft elects the first live
+# in-sync replica in assignment order, so stopping node 3 (the first leader)
+# hands leadership to node 1 while two replicas are still in sync, and
+# stopping node 2 afterwards leaves node 1 leading. Leadership must not move
+# once the ISR is below min.insync.replicas: a replica elected then may carry a
+# stale high watermark, which Kafka (KAFKA-15583, 3.7+) does not advance under
+# min ISR, so it answers ListOffsets with LEADER_NOT_AVAILABLE until the ISR
+# recovers. With broker-chosen placement that happened whenever node 2 led.
+ISR_TEST_REPLICAS = [3, 1, 2]
+
+
+async def create_pinned_topic(topic: str, replicas: list[int], policy: TopicPolicy) -> None:
+    """Create a one-partition topic with an explicit replica order and ``policy``."""
+    admin = admin_client()
+    await admin.start()
+    try:
+        await admin.create_topics(
+            [
+                NewTopic(
+                    topic,
+                    num_partitions=-1,
+                    replication_factor=-1,
+                    replica_assignments={0: replicas},
+                    topic_configs={
+                        MIN_INSYNC_REPLICAS: str(policy.min_insync_replicas),
+                        RETENTION_MS: str(policy.retention_ms),
+                    },
+                )
+            ]
+        )
+    finally:
+        await admin.close()
+
+
+async def leaders(*topics: str) -> list[int]:
+    return [int((await describe_topic(t))["partitions"][0]["leader"]) for t in topics]
+
+
 async def consume_and_commit(topic: str, group: str, minimum: int) -> list[Any]:
     """Read ``topic`` from the start in ``group`` and commit what was read."""
     consumer = AIOKafkaConsumer(
@@ -333,16 +372,23 @@ async def test_rf3_min_isr2_survives_one_broker_and_refuses_with_two_down(
     dead_letters = KafkaDeadLetterPublisher(topic=dlq, **common)
     before, one_down, during, after = gps_event(), gps_event(), gps_event(), gps_event()
     try:
+        # Pre-created with a fixed replica order (ISR_TEST_REPLICAS); the
+        # publishers' topic check accepts them unchanged.
+        for name in (topic, dlq):
+            await create_pinned_topic(name, ISR_TEST_REPLICAS, policy)
         await publisher.start()
         await dead_letters.start()
         await wait_for_isr(topic, 3)
         await wait_for_isr(dlq, 3)
+        assert await leaders(topic, dlq) == [3, 3]
         await publisher.publish(before)
 
-        # One broker lost: two replicas remain in sync, writes are acknowledged.
+        # One broker lost (the leader): two replicas remain in sync, leadership
+        # fails over to node 1 and writes are acknowledged.
         await stop_broker_3()
         await wait_for_isr(topic, 2)
         await wait_for_isr(dlq, 2)
+        assert await leaders(topic, dlq) == [1, 1]
         await publisher.publish(one_down)
         await dead_letters.publish(dead_letter(topic, 1))
         assert await end_offsets(topic, 1) == {0: 2}
@@ -352,6 +398,7 @@ async def test_rf3_min_isr2_survives_one_broker_and_refuses_with_two_down(
         await stop_broker_2()
         await wait_for_isr(topic, 1)
         await wait_for_isr(dlq, 1)
+        assert await leaders(topic, dlq) == [1, 1]  # leadership did not move
         with pytest.raises(GpsPublishError, match="delivery failed"):
             await publisher.publish(during)
         with pytest.raises(DeadLetterPublishError):
