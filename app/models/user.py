@@ -135,11 +135,27 @@ class AuditEvent(Base):
         Index("ix_audit_events_actor_user_id", "actor_user_id"),
         Index("ix_audit_events_action_occurred_at", "action", "occurred_at"),
         Index("ix_audit_events_resource", "resource_type", "resource_id"),
+        Index("ix_audit_events_org_occurred_at", "organization_id", "occurred_at"),
+        # Activity history: events *about* another resource that concern this one.
+        *(
+            Index(
+                f"ix_audit_events_about_{subject}",
+                text(f"(details ->> '{subject}_id')"),
+                "occurred_at",
+                postgresql_where=text(f"(details ->> '{subject}_id') IS NOT NULL"),
+            )
+            for subject in ("vehicle", "driver", "device")
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    #: The organization the action happened in; ``NULL`` for platform events
+    #: (logins, replay, retention) and events recorded before organizations.
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=True
     )
     actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True

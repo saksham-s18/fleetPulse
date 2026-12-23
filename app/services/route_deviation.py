@@ -51,10 +51,12 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.enums import AlertSeverity, AlertType, ShipmentStatus
 from app.models.shipment import Shipment
+from app.models.vehicle import Vehicle
 from app.observability.metrics import ALERTS_CREATED, ALERTS_RESOLVED_BY_SYSTEM
 from app.repositories.alert import AlertRepository, NewAlert
 from app.repositories.gps_telemetry import GpsTelemetryRepository
@@ -157,6 +159,8 @@ class DeviationResult:
 
 
 class _BaselineCache:
+    """Baselines per vehicle and shipment; ``None`` unless one organization owns both."""
+
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
@@ -167,25 +171,36 @@ class _BaselineCache:
         self._session_factory = session_factory
         self._ttl = ttl_seconds
         self._clock = clock
-        self._entries: dict[UUID, tuple[float, RouteBaseline | None]] = {}
+        self._entries: dict[tuple[UUID, UUID], tuple[float, RouteBaseline | None]] = {}
         self._lock = asyncio.Lock()
 
-    async def get(self, shipment_id: UUID) -> RouteBaseline | None:
-        entry = self._entries.get(shipment_id)
+    async def get(self, vehicle_id: UUID, shipment_id: UUID) -> RouteBaseline | None:
+        key = (vehicle_id, shipment_id)
+        entry = self._entries.get(key)
         if entry is not None and self._clock() - entry[0] < self._ttl:
             return entry[1]
         async with self._lock:
-            entry = self._entries.get(shipment_id)
+            entry = self._entries.get(key)
             if entry is not None and self._clock() - entry[0] < self._ttl:
                 return entry[1]
             async with self._session_factory() as session:
-                shipment = await session.get(Shipment, shipment_id)
+                shipment = await session.scalar(
+                    select(Shipment)
+                    .join(
+                        Vehicle,
+                        and_(
+                            Vehicle.id == vehicle_id,
+                            Vehicle.organization_id == Shipment.organization_id,
+                        ),
+                    )
+                    .where(Shipment.id == shipment_id)
+                )
                 baseline = None if shipment is None else baseline_from_shipment(shipment)
                 if shipment is not None and baseline is not None:
                     baseline = await _with_planned_route(session, shipment, baseline)
             if len(self._entries) > 10_000:  # bounded: drop everything rather than grow forever
                 self._entries.clear()
-            self._entries[shipment_id] = (self._clock(), baseline)
+            self._entries[key] = (self._clock(), baseline)
             return baseline
 
 
@@ -207,7 +222,7 @@ class RouteDeviationEvaluator:
     async def evaluate(self, event: GpsEvent) -> DeviationResult:
         if not self._config.enabled or event.shipment_id is None:
             return DeviationResult(DeviationOutcome.SKIPPED)
-        baseline = await self._baselines.get(event.shipment_id)
+        baseline = await self._baselines.get(event.vehicle_id, event.shipment_id)
         if baseline is None:
             return DeviationResult(DeviationOutcome.SKIPPED)
 

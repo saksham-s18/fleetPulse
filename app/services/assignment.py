@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, NotFoundError
 from app.models.driver import Driver
-from app.models.enums import DriverStatus, ShipmentStatus, VehicleStatus
+from app.models.enums import DriverAvailability, DriverStatus, ShipmentStatus, VehicleStatus
 from app.models.shipment import Shipment
 from app.models.vehicle import Vehicle
 from app.models.vehicle_assignment import VehicleAssignment
@@ -18,6 +18,7 @@ from app.repositories.vehicle import VehicleRepository
 from app.schemas.assignment import AssignmentCreate, AssignmentRead
 from app.schemas.common import Page
 from app.services.audit import AuditAction, AuditService
+from app.services.driver_license import is_expired
 from app.services.pagination import build_page
 from app.services.transactions import commit_session
 
@@ -36,6 +37,9 @@ class AssignmentService:
         self._audit = AuditService(session)
 
     async def create(self, data: AssignmentCreate) -> AssignmentRead:
+        # Vehicle before driver, as everywhere. The shared locks keep both from
+        # being deactivated (or sent to maintenance) before this commits; two
+        # assignments do not block each other, the unique indexes decide.
         vehicle = await self._get_vehicle(data.vehicle_id)
         driver = await self._get_driver(data.driver_id)
         shipment = await self._get_shipment_for_update(data.shipment_id)
@@ -44,6 +48,10 @@ class AssignmentService:
             raise ConflictError("Vehicle is not active and cannot be assigned.")
         if driver.status != DriverStatus.ACTIVE:
             raise ConflictError("Driver is not active and cannot be assigned.")
+        if driver.availability != DriverAvailability.AVAILABLE:
+            raise ConflictError("Driver is not available and cannot be assigned.")
+        if is_expired(driver):
+            raise ConflictError("The driver's license has expired.")
         if shipment.status != ShipmentStatus.CREATED:
             raise ConflictError(
                 "Shipment is not eligible for assignment. "
@@ -133,7 +141,11 @@ class AssignmentService:
             AuditAction.ASSIGNMENT_END,
             resource_type="assignment",
             resource_id=assignment.id,
-            details={"shipment_id": str(assignment.shipment_id)},
+            details={
+                "vehicle_id": str(assignment.vehicle_id),
+                "driver_id": str(assignment.driver_id),
+                "shipment_id": str(assignment.shipment_id),
+            },
         )
         await commit_session(self._session)
         await self._session.refresh(assignment, attribute_names=_RELATION_ATTRIBUTES)
@@ -191,13 +203,13 @@ class AssignmentService:
         )
 
     async def _get_vehicle(self, vehicle_id: UUID) -> Vehicle:
-        vehicle = await self._vehicles.get(vehicle_id)
+        vehicle = await self._vehicles.lock_shared(vehicle_id)
         if vehicle is None:
             raise NotFoundError("Vehicle not found.")
         return vehicle
 
     async def _get_driver(self, driver_id: UUID) -> Driver:
-        driver = await self._drivers.get(driver_id)
+        driver = await self._drivers.lock_shared(driver_id)
         if driver is None:
             raise NotFoundError("Driver not found.")
         return driver

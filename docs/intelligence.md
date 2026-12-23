@@ -392,7 +392,8 @@ standard error envelope, and paginate with `page` and `page_size`.
 | `GET /trips/{id}` | `history:read` | Includes the trip's stops. |
 
 - **Roles.** `viewer` has `route:read`; `fleet_admin` has `route:write`.
-  There is no tenancy: object-level access is permission plus existence (404).
+  Objects of another organization answer 404, like unknown ones
+  (see [`organizations.md`](organizations.md)).
 - **Shipment fields.** Shipments accept `earliest_delivery_at` and
   `latest_delivery_at` on create and PATCH, and return them with
   `delivered_at`.

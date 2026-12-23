@@ -13,16 +13,38 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.database import Base
+from app.models.tenant import TenantScoped
 
 
-class DeviceCredential(Base):
+class DeviceCredential(TenantScoped, Base):
     __tablename__ = "device_credentials"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "vehicle_id"],
+            ["vehicles.organization_id", "vehicles.id"],
+            name="fk_device_credentials_org_vehicle",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "device_id"],
+            ["devices.organization_id", "devices.id"],
+            name="fk_device_credentials_org_device",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_device_credentials_device_id", "device_id"),
         Index("ix_device_credentials_vehicle_id", "vehicle_id"),
         CheckConstraint("expires_at > created_at", name="expiry_after_creation"),
         CheckConstraint("char_length(secret_hash) = 64", name="secret_hash_is_sha256"),
@@ -32,6 +54,9 @@ class DeviceCredential(Base):
     vehicle_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False
     )
+    #: The registered device it was issued to; ``NULL`` when issued for a
+    #: vehicle without a registered device (and for all older credentials).
+    device_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     key_id: Mapped[str] = mapped_column(String(16), nullable=False, unique=True)
     secret_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     label: Mapped[str | None] = mapped_column(String(100), nullable=True)

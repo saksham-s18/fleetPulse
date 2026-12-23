@@ -73,6 +73,7 @@ class GeofenceDefinition:
     """Immutable copy of the parts of a geofence the evaluator needs."""
 
     id: UUID
+    organization_id: UUID
     name: str
     shape: GeofenceShape
     vehicle_id: UUID | None
@@ -91,6 +92,7 @@ class GeofenceDefinition:
         )
         return cls(
             id=geofence.id,
+            organization_id=geofence.organization_id,
             name=geofence.name,
             shape=geofence.shape,
             vehicle_id=geofence.vehicle_id,
@@ -107,6 +109,7 @@ class GeofenceDefinition:
         )
 
     def applies_to(self, vehicle_id: UUID) -> bool:
+        """Whether it concerns the vehicle, provided the organization matches too."""
         return self.vehicle_id is None or self.vehicle_id == vehicle_id
 
     def contains(self, point: Point) -> bool:
@@ -206,18 +209,26 @@ class GeofenceEvaluator:
         result = EvaluationResult()
         if not definitions:
             return result
-        by_id = {definition.id: definition for definition in definitions}
         point: Point = (event.latitude, event.longitude)
 
         created_alert_types: list[tuple[AlertType, AlertSeverity]] = []
         async with self._session_factory() as session:
-            if await session.get(Vehicle, event.vehicle_id) is None:
+            vehicle = await session.get(Vehicle, event.vehicle_id)
+            if vehicle is None:
                 # Unknown vehicles are quarantined by the persistence worker; evaluating
                 # them here would only fail on a foreign key.
                 logger.warning("Geofence evaluation skipped: unknown vehicle %s", event.vehicle_id)
                 result.unknown_vehicle = True
                 return result
 
+            # An organization-wide geofence concerns that organization's fleet only.
+            by_id = {
+                definition.id: definition
+                for definition in definitions
+                if definition.organization_id == vehicle.organization_id
+            }
+            if not by_id:
+                return result
             states = await self._lock_states(session, event.vehicle_id, sorted(by_id))
             alerts = AlertRepository(session)
             shipment_id: UUID | None = None
@@ -267,11 +278,13 @@ class GeofenceEvaluator:
 
                 if not shipment_checked:
                     shipment_checked = True
-                    if (
-                        event.shipment_id is not None
-                        and await session.get(Shipment, event.shipment_id) is not None
-                    ):
-                        shipment_id = event.shipment_id
+                    if event.shipment_id is not None:
+                        shipment = await session.get(Shipment, event.shipment_id)
+                        if (
+                            shipment is not None
+                            and shipment.organization_id == vehicle.organization_id
+                        ):
+                            shipment_id = shipment.id
                 transition = outcome.transition
                 result.transitions += 1
                 entering = transition.alert_type is AlertType.GEOFENCE_ENTER

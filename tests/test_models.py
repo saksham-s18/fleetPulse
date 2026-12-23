@@ -12,6 +12,8 @@ def test_all_domain_tables_are_registered() -> None:
         "alerts",
         "audit_events",
         "device_credentials",
+        "devices",
+        "driver_vehicle_assignments",
         "drivers",
         "dlq_messages",
         "dlq_replays",
@@ -20,8 +22,12 @@ def test_all_domain_tables_are_registered() -> None:
         "idempotency_keys",
         "intelligence_events",
         "gps_telemetry",
+        "maintenance_records",
         "gps_telemetry_archive",
         "gps_telemetry_quarantine",
+        "organization_invitations",
+        "organization_memberships",
+        "organizations",
         "refresh_tokens",
         "replay_jobs",
         "retention_run_policies",
@@ -62,8 +68,8 @@ def test_assignment_foreign_keys_restrict_deletion() -> None:
     table = Base.metadata.tables["vehicle_assignments"]
     foreign_keys = {fk.parent.name: fk for fk in table.foreign_keys}
 
-    assert set(foreign_keys) == {"vehicle_id", "driver_id", "shipment_id"}
-    assert all(fk.ondelete == "RESTRICT" for fk in foreign_keys.values())
+    assert set(foreign_keys) == {"vehicle_id", "driver_id", "shipment_id", "organization_id"}
+    assert all(fk.ondelete == "RESTRICT" for fk in table.foreign_keys)
 
 
 def test_assignment_has_time_range_check() -> None:

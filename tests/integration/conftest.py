@@ -25,6 +25,7 @@ from tests.integration.db_helpers import SeedRows
 from tests.integration.geo_support import GeoTracker
 from tests.integration.intelligence_support import IntelTracker
 from tests.integration.replay_support import ApplyProbe, JobTracker
+from tests.integration.tenancy_support import TenancyHarness, tenancy_harness
 
 
 @pytest_asyncio.fixture
@@ -205,3 +206,12 @@ def client(gps_publisher: RecordingGpsEventPublisher) -> Iterator[TestClient]:
             yield test_client
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def tenants(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[TenancyHarness]:
+    """The authenticated application plus helpers to create organizations and members."""
+    async for harness in tenancy_harness(db_session_factory):
+        yield harness

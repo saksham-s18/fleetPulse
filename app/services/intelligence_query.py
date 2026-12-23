@@ -252,7 +252,12 @@ class IntelligenceQueryService:
         return build_page(items, total, page, page_size)
 
     async def trip(self, trip_id: UUID) -> TripDetailRead:
-        trip = await self._session.get(VehicleTrip, trip_id)
+        # Trips carry no owner: joining the vehicle applies the tenant filter.
+        trip = await self._session.scalar(
+            select(VehicleTrip)
+            .join(Vehicle, Vehicle.id == VehicleTrip.vehicle_id)
+            .where(VehicleTrip.id == trip_id)
+        )
         if trip is None:
             raise NotFoundError("Trip not found.")
         live = (

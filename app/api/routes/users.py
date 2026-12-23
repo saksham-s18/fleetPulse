@@ -7,12 +7,12 @@ from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import UserServiceDep
 from app.api.pagination import PageNumber
-from app.api.security import require_permission
+from app.api.security import platform_scope, require_permission
 from app.schemas.common import Page
 from app.schemas.user import UserCreate, UserRead, UserUpdate
 from app.security.permissions import Permission
 
-router = APIRouter(prefix="/users", tags=["users"])
+router = APIRouter(prefix="/users", tags=["users"], dependencies=[Depends(platform_scope)])
 
 _READ = [Depends(require_permission(Permission.USER_READ))]
 _MANAGE = [Depends(require_permission(Permission.USER_MANAGE))]

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query, status
 from app.api.dependencies import GpsHistoryServiceDep, VehicleServiceDep
 from app.api.pagination import PageNumber
 from app.api.security import require_permission
-from app.models.enums import VehicleStatus
+from app.models.enums import FuelType, VehicleStatus
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
 from app.schemas.gps_history import GpsHistoryQuery, GpsTelemetryRead
@@ -54,12 +54,25 @@ async def list_vehicles(
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[VehicleStatus | None, Query(alias="status")] = None,
     vehicle_type: Annotated[str | None, Query(min_length=1, max_length=50)] = None,
+    fuel_type: FuelType | None = None,
+    min_capacity_kg: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+    has_driver: Annotated[bool | None, Query(description="Has a usual driver.")] = None,
+    has_device: Annotated[bool | None, Query(description="Has a registered device.")] = None,
+    q: Annotated[
+        str | None,
+        Query(min_length=1, max_length=32, description="Part of the registration number."),
+    ] = None,
 ) -> Page[VehicleRead]:
     return await service.list(
         page=page,
         page_size=page_size,
         status=status_filter,
         vehicle_type=vehicle_type,
+        fuel_type=fuel_type,
+        min_capacity_kg=min_capacity_kg,
+        has_driver=has_driver,
+        has_device=has_device,
+        search=q,
     )
 
 

@@ -40,12 +40,14 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.database import Base
+from app.models.tenant import TenantScoped
 
 
-class Route(Base):
+class Route(TenantScoped, Base):
     __tablename__ = "routes"
     __table_args__ = (
         CheckConstraint("current_revision >= 1", name="current_revision_positive"),
+        Index("ix_routes_org_created_at", "organization_id", "created_at"),
         Index("ix_routes_is_active_created_at", "is_active", "created_at"),
     )
 

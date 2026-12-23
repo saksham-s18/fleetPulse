@@ -17,13 +17,18 @@ from app.api.routes import (
     audit,
     auth,
     device_credentials,
+    devices,
     dlq,
     drivers,
+    fleet,
     geofences,
     health,
     intelligence,
+    invitations,
     locations,
     metrics,
+    organizations,
+    platform,
     replay_jobs,
     retention,
     root,
@@ -53,11 +58,12 @@ logger = logging.getLogger(__name__)
 
 API_DESCRIPTION = (
     "FleetPulse is a real-time fleet and delivery intelligence platform. "
-    "This milestone provides REST APIs and business logic for vehicles, "
-    "drivers, shipments and historical vehicle assignments, plus read APIs "
-    "for the Redis live-location projection. GPS devices authenticate with "
-    "per-device credentials (X-Device-Token) bound to one vehicle; see the "
-    "device-credentials endpoints."
+    "It provides REST APIs for organizations and their members, vehicles, "
+    "drivers, devices, maintenance, shipments and vehicle assignments, plus read "
+    "APIs for the Redis live-location projection. All fleet data belongs to one "
+    "organization; send X-Organization-ID to choose one if you belong to several. "
+    "GPS devices authenticate with per-device credentials (X-Device-Token) "
+    "bound to one vehicle; see the devices endpoints."
 )
 
 
@@ -195,6 +201,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         window_seconds=resolved_settings.device_auth_failure_limit_window_seconds,
         fallback_replicas=resolved_settings.rate_limit_fallback_replicas,
     )
+    app.state.organization_registration_limiter = RedisFailureLimiter(
+        shared_redis,
+        name="organization_registration",
+        key_prefix=prefix,
+        attempts=resolved_settings.organization_registration_rate_limit_per_hour,
+        window_seconds=3600,
+        fallback_replicas=resolved_settings.rate_limit_fallback_replicas,
+    )
+    app.state.invitation_limiter = RedisFailureLimiter(
+        shared_redis,
+        name="invitation",
+        key_prefix=prefix,
+        attempts=resolved_settings.invitation_failure_limit_attempts,
+        window_seconds=resolved_settings.invitation_failure_limit_window_seconds,
+        fallback_replicas=resolved_settings.rate_limit_fallback_replicas,
+    )
     app.state.device_ingest_limiter = RedisRequestLimiter(
         shared_redis,
         name="device_ingest",
@@ -228,10 +250,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(auth.router, prefix="/api/v1")
     app.include_router(users.router, prefix="/api/v1")
+    app.include_router(organizations.router, prefix="/api/v1")
+    app.include_router(invitations.router, prefix="/api/v1")
+    app.include_router(platform.router, prefix="/api/v1")
     app.include_router(audit.router, prefix="/api/v1")
     app.include_router(vehicles.router, prefix="/api/v1")
     app.include_router(device_credentials.router, prefix="/api/v1")
+    app.include_router(devices.router, prefix="/api/v1")
     app.include_router(drivers.router, prefix="/api/v1")
+    app.include_router(fleet.vehicles, prefix="/api/v1")
+    app.include_router(fleet.drivers, prefix="/api/v1")
+    app.include_router(fleet.maintenance, prefix="/api/v1")
     app.include_router(shipments.router, prefix="/api/v1")
     app.include_router(assignments.router, prefix="/api/v1")
     app.include_router(locations.router, prefix="/api/v1")

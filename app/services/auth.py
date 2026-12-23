@@ -63,6 +63,25 @@ class AuthService:
         self._refresh_tokens = RefreshTokenRepository(session)
         self._audit = AuditService(session)
 
+    async def new_account(self, email: str, password: str) -> User:
+        """Add an account without any platform role (no flush, no commit).
+
+        Used where the account gets its rights from an organization membership
+        created in the same transaction.
+        """
+        validate_new_password(password, self._settings)
+        if await self._users.get_by_email(email) is not None:
+            raise ConflictError("An account with this email already exists.")
+        user = User(id=uuid4(), email=email, password_hash=hash_password(password), is_active=True)
+        self._users.add(user)
+        return user
+
+    def issue_session(self, user: User) -> TokenPair:
+        """Add a refresh session for a persisted user (no commit)."""
+        AUTH_TOKEN_EVENTS.labels("access_issued").inc()
+        AUTH_TOKEN_EVENTS.labels("refresh_issued").inc()
+        return self._issue_session(user)
+
     def _issue_session(self, user: User) -> TokenPair:
         refresh = new_refresh_token()
         expires_at = refresh_token_expiry(self._settings)

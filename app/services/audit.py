@@ -7,7 +7,8 @@ truncated to a small size, so callers cannot accidentally persist passwords,
 tokens, hashes or raw request bodies.
 """
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -15,10 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context import get_correlation_id
 from app.models.user import AuditEvent
-from app.repositories.audit import AuditRepository
+from app.repositories.audit import AuditFilters, AuditRepository
 from app.schemas.audit import AuditEventRead
 from app.schemas.common import Page
 from app.security.context import current_actor_label, current_actor_user_id
+from app.security.tenancy import acting_organization_id
 from app.services.pagination import build_page
 
 _FORBIDDEN_KEY_PARTS = (
@@ -33,6 +35,7 @@ _FORBIDDEN_KEY_PARTS = (
     "access_token",
     "api_key",
 )
+_LAST_EVENT = "last_audit_event_at"
 _MAX_DETAIL_STRING = 300
 _MAX_DETAIL_ITEMS = 50
 
@@ -92,6 +95,39 @@ class AuditAction:
     TELEMETRY_REMEDIATION_FAILED = "telemetry_remediation.failed"
     TELEMETRY_CONSTRAINT_VALIDATED = "telemetry_remediation.constraint_validated"
     AUTHZ_DENIED = "authz.denied"
+    ORGANIZATION_REGISTER = "organization.register"
+    ORGANIZATION_CREATE = "organization.create"
+    ORGANIZATION_UPDATE = "organization.update"
+    ORGANIZATION_SETTINGS = "organization.settings_update"
+    ORGANIZATION_SUSPEND = "organization.suspend"
+    ORGANIZATION_REACTIVATE = "organization.reactivate"
+    ORGANIZATION_CLOSE = "organization.close"
+    OWNERSHIP_TRANSFER = "organization.ownership_transfer"
+    MEMBER_JOIN = "member.join"
+    MEMBER_ROLE = "member.role"
+    MEMBER_ACTIVATE = "member.activate"
+    MEMBER_DEACTIVATE = "member.deactivate"
+    MEMBER_REMOVE = "member.remove"
+    MEMBER_LEAVE = "member.leave"
+    INVITATION_CREATE = "invitation.create"
+    INVITATION_RESEND = "invitation.resend"
+    INVITATION_REVOKE = "invitation.revoke"
+    DRIVER_AVAILABILITY = "driver.availability"
+    DRIVER_DEACTIVATE = "driver.deactivate"
+    VEHICLE_DEACTIVATE = "vehicle.deactivate"
+    DRIVER_VEHICLE_ASSIGN = "driver_vehicle.assign"
+    DRIVER_VEHICLE_RELEASE = "driver_vehicle.release"
+    MAINTENANCE_SCHEDULE = "maintenance.schedule"
+    MAINTENANCE_START = "maintenance.start"
+    MAINTENANCE_COMPLETE = "maintenance.complete"
+    MAINTENANCE_CANCEL = "maintenance.cancel"
+    DEVICE_REGISTER = "device.register"
+    DEVICE_UPDATE = "device.update"
+    DEVICE_BIND = "device.bind"
+    DEVICE_UNBIND = "device.unbind"
+    DEVICE_DISABLE = "device.disable"
+    DEVICE_ENABLE = "device.enable"
+    DEVICE_RETIRE = "device.retire"
     DEVICE_CREDENTIAL_ISSUE = "device_credential.issue"
     DEVICE_CREDENTIAL_ROTATE = "device_credential.rotate"
     DEVICE_CREDENTIAL_REVOKE = "device_credential.revoke"
@@ -143,12 +179,19 @@ class AuditService:
         details: dict[str, Any] | None = None,
         actor_user_id: UUID | None = None,
         actor_label: str | None = None,
+        organization_id: UUID | None = None,
     ) -> AuditEvent:
-        """Add an audit event to the current transaction (no commit here)."""
+        """Add an audit event to the current transaction (no commit here).
+
+        ``organization_id`` defaults to the organization the request acts in;
+        code that runs without one (workers, device authentication, public
+        endpoints) passes the owner of the affected resource.
+        """
         resolved_actor = actor_user_id if actor_user_id is not None else current_actor_user_id()
         resolved_label = actor_label if actor_label is not None else current_actor_label()
         event = AuditEvent(
-            occurred_at=datetime.now(UTC),
+            occurred_at=self._next_moment(),
+            organization_id=organization_id or acting_organization_id(),
             actor_user_id=resolved_actor,
             actor_label=resolved_label,
             action=action,
@@ -161,11 +204,41 @@ class AuditService:
         self._events.add(event)
         return event
 
-    async def list_page(self, *, offset: int, limit: int) -> tuple[list[AuditEvent], int]:
-        return await self._events.list_page(offset=offset, limit=limit)
+    def _next_moment(self) -> datetime:
+        """Now, but later than the transaction's previous event.
 
-    async def page(self, *, page: int, page_size: int) -> Page[AuditEventRead]:
-        events, total = await self._events.list_page(offset=(page - 1) * page_size, limit=page_size)
+        Several events of one transaction can fall into the same clock tick;
+        their order in the history must still be the order they happened in.
+        """
+        now = datetime.now(UTC)
+        previous: datetime | None = self._session.info.get(_LAST_EVENT)
+        if previous is not None and now <= previous:
+            now = previous + timedelta(microseconds=1)
+        self._session.info[_LAST_EVENT] = now
+        return now
+
+    async def list_page(self, *, offset: int, limit: int) -> tuple[list[AuditEvent], int]:
+        """Every event of the deployment (maintenance code, not an endpoint)."""
+        return await self._events.list_page(AuditFilters(), offset=offset, limit=limit)
+
+    async def page(
+        self,
+        *,
+        page: int,
+        page_size: int,
+        organization_id: UUID,
+        include_platform_events: bool = False,
+        filters: AuditFilters | None = None,
+    ) -> Page[AuditEventRead]:
+        """One organization's events; optionally with those of no organization."""
+        scoped = replace(
+            filters or AuditFilters(),
+            organization_id=organization_id,
+            include_platform_events=include_platform_events,
+        )
+        events, total = await self._events.list_page(
+            scoped, offset=(page - 1) * page_size, limit=page_size
+        )
         return build_page(
             [AuditEventRead.from_event(event) for event in events],
             total,

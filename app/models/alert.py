@@ -24,6 +24,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     func,
@@ -35,9 +36,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.infrastructure.database import Base
 from app.models.enum_column import enum_column
 from app.models.enums import AlertSeverity, AlertStatus, AlertType
+from app.models.tenant import TenantScoped
 
 
-class Alert(Base):
+class Alert(TenantScoped, Base):
     """One alert about one vehicle (optionally tied to a shipment and a geofence)."""
 
     __tablename__ = "alerts"
@@ -48,6 +50,13 @@ class Alert(Base):
             "(status = 'resolved' AND resolved_at IS NOT NULL)",
             name="status_timestamps",
         ),
+        ForeignKeyConstraint(
+            ["organization_id", "vehicle_id"],
+            ["vehicles.organization_id", "vehicles.id"],
+            name="fk_alerts_org_vehicle",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_alerts_org_created_at", "organization_id", "created_at"),
         Index("ix_alerts_status_created_at", "status", "created_at"),
         Index("ix_alerts_vehicle_id_created_at", "vehicle_id", "created_at"),
         Index("ix_alerts_type_status", "type", "status"),

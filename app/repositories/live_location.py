@@ -30,7 +30,7 @@ position.
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -49,6 +49,7 @@ from app.schemas.live_location import (
     NearbyVehicle,
 )
 from app.services.event_time import EventTimePolicy, EventTimeViolation, configured_policy
+from app.services.geometry import haversine_meters
 
 logger = logging.getLogger(__name__)
 
@@ -321,6 +322,11 @@ def deserialize_location(fields: dict[str, Any]) -> LiveLocationRecord | None:
     )
 
 
+def _chunks(members: list[str]) -> Iterator[list[str]]:
+    for start in range(0, len(members), SCAN_BATCH_SIZE):
+        yield members[start : start + SCAN_BATCH_SIZE]
+
+
 class LiveLocationRepository:
     """Atomic Redis reads and writes for live vehicle state.
 
@@ -535,6 +541,53 @@ class LiveLocationRepository:
             if records:
                 yield records
             start += len(members)
+
+    def among(self, vehicle_ids: Collection[UUID]) -> "FleetLocationIndex":
+        """The same reads restricted to ``vehicle_ids`` (one tenant's fleet)."""
+        return FleetLocationIndex(self, vehicle_ids)
+
+    async def ordered_members(
+        self, keys: LiveLocationKeys, vehicle_ids: Collection[UUID]
+    ) -> list[str]:
+        """The indexed ones of ``vehicle_ids``, in the index's own order."""
+        candidates = [str(vehicle_id) for vehicle_id in vehicle_ids]
+        scored: list[tuple[float, str]] = []
+        try:
+            for chunk in _chunks(candidates):
+                scores = await self._client.zmscore(keys.geo, chunk)
+                scored.extend(
+                    (float(score), member)
+                    for member, score in zip(chunk, scores, strict=True)
+                    if score is not None
+                )
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Live-location index read failed (%s)", type(exc).__name__)
+            raise LiveLocationStoreError("live-location index read failed") from exc
+        return [member for _, member in sorted(scored)]
+
+    async def positions(
+        self, keys: LiveLocationKeys, vehicle_ids: Collection[UUID]
+    ) -> list[tuple[str, float, float]]:
+        """``(member, latitude, longitude)`` of the indexed ones of ``vehicle_ids``."""
+        candidates = [str(vehicle_id) for vehicle_id in vehicle_ids]
+        found: list[tuple[str, float, float]] = []
+        try:
+            for chunk in _chunks(candidates):
+                positions = await self._client.geopos(keys.geo, *chunk)
+                found.extend(
+                    (member, float(position[1]), float(position[0]))
+                    for member, position in zip(chunk, positions, strict=True)
+                    if position is not None
+                )
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Geo coordinate read failed (%s)", type(exc).__name__)
+            raise LiveLocationStoreError("geo coordinate read failed") from exc
+        return found
+
+    async def fetch(
+        self, keys: LiveLocationKeys, members: Sequence[str]
+    ) -> list[LiveLocationRecord]:
+        return await self._fetch_records(keys, members)
 
     async def _index_members(self, keys: LiveLocationKeys, start: int, stop: int) -> list[str]:
         try:
@@ -773,6 +826,64 @@ _REPAIR_FIELDS = (
     "received_at_ms",
     "shipment_id",
 )
+
+
+class FleetLocationIndex:
+    """Index reads for one tenant's vehicles.
+
+    The projection is one GEO index for the whole deployment, so a search of
+    it cannot be filtered afterwards: another fleet could fill the result
+    window. These reads start from the tenant's vehicle ids (PostgreSQL knows
+    who owns what) and are O(fleet size), whatever the size of the deployment.
+    """
+
+    def __init__(self, repository: LiveLocationRepository, vehicle_ids: Collection[UUID]) -> None:
+        self._repository = repository
+        self._vehicle_ids = vehicle_ids
+        self._resolved: tuple[LiveLocationKeys, list[str]] | None = None
+
+    async def _members(self) -> tuple[LiveLocationKeys, list[str]]:
+        # Once per request: the count and the page come from the same state.
+        if self._resolved is None:
+            keys = await self._repository.resolve_keys()
+            self._resolved = (
+                keys,
+                await self._repository.ordered_members(keys, self._vehicle_ids),
+            )
+        return self._resolved
+
+    async def count_indexed(self) -> int:
+        return len((await self._members())[1])
+
+    async def page_indexed(self, *, offset: int, limit: int) -> list[LiveLocationRecord]:
+        keys, members = await self._members()
+        return await self._repository.fetch(keys, members[offset : offset + limit])
+
+    async def scan_indexed(
+        self, *, batch_size: int = SCAN_BATCH_SIZE
+    ) -> AsyncIterator[list[LiveLocationRecord]]:
+        keys, members = await self._members()
+        for start in range(0, len(members), batch_size):
+            records = await self._repository.fetch(keys, members[start : start + batch_size])
+            if records:
+                yield records
+
+    async def nearby_records(
+        self, latitude: float, longitude: float, radius_km: float, *, limit: int = 50
+    ) -> list[NearbyLocationRecord]:
+        keys = await self._repository.resolve_keys()
+        within = sorted(
+            (distance_km, member)
+            for member, lat, lon in await self._repository.positions(keys, self._vehicle_ids)
+            if (distance_km := haversine_meters((latitude, longitude), (lat, lon)) / 1000)
+            <= radius_km
+        )[:limit]
+        distances = {member: distance for distance, member in within}
+        records = await self._repository.fetch(keys, [member for _, member in within])
+        return [
+            NearbyLocationRecord(location=record, distance_km=distances[str(record.vehicle_id)])
+            for record in records
+        ]
 
 
 class RepairOutcome(StrEnum):

@@ -12,14 +12,16 @@ from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import ReplayJobServiceDep
 from app.api.pagination import PageNumber
-from app.api.security import require_permission
+from app.api.security import platform_scope, require_permission
 from app.models.enums import ReplayJobKind, ReplayJobStatus
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
 from app.schemas.replay_job import ReplayJobCreate, ReplayJobRead
 from app.security.permissions import Permission
 
-router = APIRouter(prefix="/replay-jobs", tags=["replay-jobs"])
+router = APIRouter(
+    prefix="/replay-jobs", tags=["replay-jobs"], dependencies=[Depends(platform_scope)]
+)
 
 _READ = [Depends(require_permission(Permission.REPLAY_READ))]
 _WRITE = [Depends(require_permission(Permission.REPLAY_WRITE))]

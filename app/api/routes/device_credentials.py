@@ -7,6 +7,7 @@ no-store``; the token is never returned by any other endpoint.
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from pydantic import BaseModel
 
 from app.api.dependencies import DeviceCredentialServiceDep, IdempotencyServiceDep
 from app.api.idempotency import (
@@ -24,7 +25,7 @@ from app.schemas.device_credential import (
 )
 from app.schemas.errors import ErrorResponse
 from app.security.permissions import Permission
-from app.services.idempotency import Replay, request_fingerprint
+from app.services.idempotency import IdempotencyService, Replay, request_fingerprint
 
 router = APIRouter(tags=["device-credentials"])
 
@@ -50,9 +51,42 @@ _ERRORS: dict[int | str, dict[str, object]] = {
 _ISSUE_OPERATION = "device_credential.issue"
 
 
-def _no_store(response: Response) -> None:
+def no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
+
+
+async def begin_issue(
+    idempotency: IdempotencyService,
+    request: Request,
+    payload: BaseModel,
+    idempotency_key: str | None,
+) -> UUID | None:
+    """The id for the credential to issue, or ``None`` without an Idempotency-Key.
+
+    A resend cannot be answered with the recorded outcome, because the token
+    was never stored; it is refused, naming the credential that exists.
+    """
+    if idempotency_key is None:
+        return None
+    outcome = await idempotency.begin(
+        scope=idempotency_scope(_ISSUE_OPERATION),
+        key=idempotency_key,
+        request_hash=request_fingerprint(
+            request.method, request.url.path, payload.model_dump(mode="json")
+        ),
+        resource_type="device_credential",
+        status_code=status.HTTP_201_CREATED,
+        operation=_ISSUE_OPERATION,
+    )
+    if isinstance(outcome, Replay):
+        raise IdempotentReplayUnavailableError(
+            "This request already issued a credential; its token was shown once and "
+            "is not stored. Revoke the credential and issue a new one if the token "
+            "was lost.",
+            details={"credential_id": str(outcome.resource_id)},
+        )
+    return outcome.resource_id
 
 
 @router.post(
@@ -82,27 +116,9 @@ async def issue_device_credential(
     credential that was issued: revoke it and issue again with a new key if the
     token was lost.
     """
-    _no_store(response)
-    if idempotency_key is None:
-        return await service.issue(vehicle_id, payload)
-    outcome = await idempotency.begin(
-        scope=idempotency_scope(_ISSUE_OPERATION),
-        key=idempotency_key,
-        request_hash=request_fingerprint(
-            request.method, request.url.path, payload.model_dump(mode="json")
-        ),
-        resource_type="device_credential",
-        status_code=status.HTTP_201_CREATED,
-        operation=_ISSUE_OPERATION,
-    )
-    if isinstance(outcome, Replay):
-        raise IdempotentReplayUnavailableError(
-            "This request already issued a credential; its token was shown once and "
-            "is not stored. Revoke the credential and issue a new one if the token "
-            "was lost.",
-            details={"credential_id": str(outcome.resource_id)},
-        )
-    return await service.issue(vehicle_id, payload, credential_id=outcome.resource_id)
+    no_store(response)
+    credential_id = await begin_issue(idempotency, request, payload, idempotency_key)
+    return await service.issue(vehicle_id, payload, credential_id=credential_id)
 
 
 @router.get(
@@ -147,7 +163,7 @@ async def rotate_device_credential(
     service: DeviceCredentialServiceDep,
     response: Response,
 ) -> DeviceCredentialIssued:
-    _no_store(response)
+    no_store(response)
     return await service.rotate(credential_id, payload)
 
 

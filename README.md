@@ -57,6 +57,14 @@ repository currently contains these milestones:
   intelligence event log, delay and prolonged-stop alerts, and a deterministic
   scenario simulator that drives the real API. See
   [`docs/intelligence.md`](docs/intelligence.md).
+- **Organizations (M6)** — several customers in one deployment with strict
+  isolation: organizations, memberships, invitations, five roles, settings,
+  lifecycle and an audit history each. See
+  [`docs/organizations.md`](docs/organizations.md).
+- **Fleet management (M7)** — vehicle and driver profiles, usual drivers,
+  maintenance, a device registry with provisioning, health and suspicious-use
+  reports, and activity histories. See
+  [`docs/fleet-management.md`](docs/fleet-management.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -108,11 +116,16 @@ fleetpulse/
 |   |       |-- assignments.py   # Assignment endpoints and history
 |   |       |-- audit.py         # GET /audit-events (audit:read)
 |   |       |-- auth.py          # Register, login, refresh, logout, me
+|   |       |-- devices.py       # Device registry, provisioning, health
 |   |       |-- drivers.py       # Driver endpoints
+|   |       |-- fleet.py         # Overviews, activity, pairing, maintenance
 |   |       |-- geofences.py     # Geofence CRUD, (de)activation, vehicle states
 |   |       |-- health.py        # GET /health/live, GET /health/ready
+|   |       |-- invitations.py   # Preview and accept invitations
 |   |       |-- locations.py     # GPS ingestion + live-location read endpoints
 |   |       |-- metrics.py       # GET /metrics (Prometheus)
+|   |       |-- organizations.py # Organization, members, settings, audit
+|   |       |-- platform.py      # Create, suspend, reactivate organizations
 |   |       |-- replay_jobs.py   # Create, inspect, list, cancel replay jobs
 |   |       |-- root.py          # GET /
 |   |       |-- shipments.py     # Shipment endpoints and transitions
@@ -409,6 +422,12 @@ authentication disabled. There is no "trusted network" bypass.
 
 ### Roles and permission matrix
 
+The roles in this table are **platform roles**, for the operators of the
+deployment. In fleet data they apply to the default organization only. Members of
+an organization hold one of `owner`, `admin`, `fleet_manager`, `dispatcher` or
+`analyst` instead; their matrix is in
+[`docs/organizations.md`](docs/organizations.md#roles-and-permission-matrix).
+
 Roles are bundles of permissions; a user may hold several roles and receives
 the union. Every route below also requires an authenticated caller before its
 permission is checked.
@@ -423,6 +442,8 @@ permission is checked.
 | `route:write` | – | – | ✓ | – | – | – |
 | `user:read`, `user:manage`, `audit:read` | – | – | ✓ | – | – | – |
 | `device_credential:read`, `device_credential:manage` | – | – | ✓ | – | – | – |
+| `device:read`, `organization:read` | ✓ | ✓ | ✓ | ✓ | – | – |
+| `device:write`, `driver:availability`, `organization:update`, `organization:own`, `member:read`, `member:manage`, `platform:organizations` | – | – | ✓ | – | – | – |
 | `replay:read`, `replay:write` | – | – | – | ✓ | – | – |
 | `gps:ingest` | – | – | ✓¹ | – | ✓¹ | own vehicle only |
 
@@ -464,11 +485,15 @@ Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 | `POST /users`, `PATCH /users/{id}` | `user:manage` |
 | `GET /users`, `GET /users/{id}` | `user:read` |
 | `GET /audit-events` | `audit:read` |
+| `/organizations`, `/invitations`, `/platform/organizations` | see [`docs/organizations.md`](docs/organizations.md#api) |
+| `/devices`, `/maintenance`, vehicle and driver overviews, activity and pairing | see [`docs/fleet-management.md`](docs/fleet-management.md) |
 | `GET /metrics` | optional `METRICS_AUTH_TOKEN` (see below) |
 
 Public routes are limited to `/`, `/health/live`, `/health/ready`,
 `/api/v1/auth/register` (only when explicitly enabled), `/api/v1/auth/login`,
-`/api/v1/auth/refresh`, and the OpenAPI/docs routes when `APP_ENV=development`.
+`/api/v1/auth/refresh`, `/api/v1/organizations/register` (only when explicitly
+enabled), `/api/v1/invitations/preview` and `/api/v1/invitations/register` (both
+need an invitation token), and the OpenAPI/docs routes when `APP_ENV=development`.
 `/api/v1/auth/logout` and `/api/v1/auth/me` require a valid bearer token.
 `/metrics` stays compatible with an unauthenticated Prometheus scrape by
 default; setting `METRICS_AUTH_TOKEN` switches it to bearer authentication
@@ -538,7 +563,9 @@ id, outcome and sanitized metadata. The following actions are covered: login
 success/failure, refresh success/failure/replay, logout, user creation, role or
 status changes, deactivation, vehicle/driver/shipment/assignment mutations,
 geofence create/update/activate/deactivate/delete, alert acknowledge/resolve,
-replay create/cancel, and authorization denials.
+replay create/cancel, organization, member and invitation changes, device,
+driver-pairing and maintenance changes, and authorization denials.
+`GET /audit-events` returns the events of the organization the caller acts in.
 
 Audit rows are written in the same transaction as the business mutation where
 possible. Sanitization removes credentials, tokens, hashes and sensitive
@@ -746,6 +773,11 @@ The baseline revision `05a337c43e7f` creates the four core tables. Alembic
 imports `app.models`, whose `__init__.py` is the central registration point, so
 new model modules must be imported there before autogenerating a migration.
 
+Revisions `e1a5c7d93f20` (organizations) and `f2b6d8e04a31` (fleet management)
+move existing data into a default organization without rewriting it. Read
+[Migration and operations](docs/organizations.md#migration-and-operations) before
+applying them to a running deployment.
+
 ## Domain models
 
 | Entity              | Key fields and constraints                                                        |
@@ -754,6 +786,13 @@ new model modules must be imported there before autogenerating a migration.
 | `Driver`            | UUID id, unique license number, unique optional phone, status check               |
 | `Shipment`          | UUID id, unique reference, JSONB origin/destination, status check                 |
 | `VehicleAssignment` | UUID id, vehicle/driver/shipment foreign keys, assigned/ended timestamps           |
+| `Organization`      | UUID id, unique slug, status, settings; owns every row above                       |
+| `OrganizationMembership`, `OrganizationInvitation` | One role per user and organization; token digest only |
+| `Device`            | Serial number unique per organization, at most one vehicle, status                 |
+| `DriverVehicleAssignment` | Usual driver of a vehicle over time, one open row per vehicle and per driver |
+| `MaintenanceRecord` | Kind, status and times, one in progress per vehicle                                |
+
+"Unique" means unique within an organization.
 
 Database-level guarantees:
 
@@ -1052,13 +1091,13 @@ All business endpoints are versioned under `/api/v1`. List endpoints accept
 | Method | Path                                      | Purpose                                      |
 | ------ | ----------------------------------------- | -------------------------------------------- |
 | POST   | `/api/v1/vehicles`                        | Create a vehicle                             |
-| GET    | `/api/v1/vehicles`                        | List vehicles; filter `status`, `vehicle_type` |
+| GET    | `/api/v1/vehicles`                        | List vehicles; filters in [`docs/fleet-management.md`](docs/fleet-management.md) |
 | GET    | `/api/v1/vehicles/{vehicle_id}`           | Get a vehicle                                |
 | GET    | `/api/v1/vehicles/{vehicle_id}/locations/history` | Vehicle GPS history from PostgreSQL |
 | PATCH  | `/api/v1/vehicles/{vehicle_id}`           | Update a vehicle                             |
 | PATCH  | `/api/v1/vehicles/{vehicle_id}/status`    | Change vehicle status                        |
 | POST   | `/api/v1/drivers`                         | Create a driver                              |
-| GET    | `/api/v1/drivers`                         | List drivers; filter `status`                |
+| GET    | `/api/v1/drivers`                         | List drivers; filters in [`docs/fleet-management.md`](docs/fleet-management.md) |
 | GET    | `/api/v1/drivers/{driver_id}`             | Get a driver                                 |
 | PATCH  | `/api/v1/drivers/{driver_id}`             | Update a driver                              |
 | PATCH  | `/api/v1/drivers/{driver_id}/status`      | Change driver status                         |
@@ -1092,7 +1131,8 @@ Shipment status transitions are explicit:
 
 Assignment rules:
 
-- The vehicle and driver must exist and be `active`.
+- The vehicle and driver must exist and be `active`; the driver must be
+  `available` and their license not expired.
 - The shipment must be in `created` status.
 - A vehicle, driver and shipment may each have at most one active assignment.
   PostgreSQL partial unique indexes are the final protection for concurrent
@@ -1123,7 +1163,10 @@ exception details:
 | Status | Code               | Typical cause                              |
 | ------ | ------------------ | ------------------------------------------ |
 | 400    | `bad_request`      | Empty PATCH payload, data constraint or malformed `Idempotency-Key` |
-| 404    | `not_found`        | Unknown entity or route                    |
+| 400    | `organization_required` | The caller belongs to several organizations; send `X-Organization-ID` |
+| 403    | `organization_inactive` | The organization is suspended or closed |
+| 404    | `not_found`        | Unknown entity or route, or an entity of another organization |
+| 404    | `invitation_invalid` | Unknown, used, revoked or expired invitation token |
 | 409    | `conflict`         | Duplicate value, active assignment or invalid transition |
 | 409    | `event_in_flight`  | The same GPS `event_id` is still being published (`Retry-After`) |
 | 409    | `idempotency_resource_gone` / `idempotency_replay_unavailable` | Idempotent replay cannot return the original result |
@@ -2575,7 +2618,8 @@ isolation are still part of the deployment:
 
 ## Live-location read API (Milestone 6.3)
 
-Three read endpoints expose the Redis projection. They never query
+Three read endpoints expose the Redis projection, limited to the vehicles of the
+organization the caller acts in (their ids come from PostgreSQL). They never query
 PostgreSQL for location data and never expose Redis keys, commands or
 connection details.
 
@@ -2607,10 +2651,11 @@ List responses use `items`, `page`, `page_size`, `total` and `total_pages`.
 `REDIS_LOCATION_MAX_PAGE_SIZE` (default `100`, hard API maximum `500`). Ordering
 is deterministic for a fixed dataset: members come from the existing
 `{prefix}:live:geo` sorted set in rank order (geohash score, then member). The
-unfiltered path reads only the requested page of hashes, in one pipeline, and
-uses `ZCARD` for `total`. Filtering by `is_stale` streams the whole GEO index in
-bounded batches because freshness lives in the hash; that path is `O(N)` and
-its `total` is the exact number of matches at scan time.
+unfiltered path reads the positions of the organization's vehicles in the index
+and then only the requested page of hashes. Filtering by `is_stale` reads the
+hashes of all of them in bounded batches, because freshness lives in the hash;
+its `total` is the exact number of matches at scan time. Both grow with the size
+of that fleet.
 
 The projection is live, not a snapshot. A GPS update can move a vehicle in the
 GEO rank or change the index size between page requests, so a client paginating

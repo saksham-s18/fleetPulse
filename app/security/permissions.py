@@ -1,8 +1,18 @@
 """Role and permission definitions used by every authorization check.
 
 Authorization is expressed as explicit permissions, never as scattered
-role-name comparisons. Roles are bundles of permissions; a user may hold any
-number of roles and receives the union of their permissions.
+role-name comparisons. Roles are bundles of permissions.
+
+There are two kinds of role:
+
+- a **platform role** (:class:`Role`, stored on the user) belongs to whoever
+  operates this deployment. A user may hold several and receives the union.
+  They grant deployment-wide operations (users, replay, dead letters, retention,
+  organization lifecycle) and access to the *default* organization's fleet;
+  they grant nothing inside any other organization;
+- an **organization role** (:class:`OrganizationRole`, stored on the
+  membership) is what a customer's users hold: exactly one per organization,
+  valid only inside that organization.
 """
 
 from collections.abc import Iterable
@@ -16,6 +26,16 @@ class Role(StrEnum):
     ALERT_OPERATOR = "alert_operator"
     FLEET_ADMIN = "fleet_admin"
     REPLAY_OPERATOR = "replay_operator"
+
+
+class OrganizationRole(StrEnum):
+    """Role a member holds inside one organization."""
+
+    OWNER = "owner"
+    ADMIN = "admin"
+    FLEET_MANAGER = "fleet_manager"
+    DISPATCHER = "dispatcher"
+    ANALYST = "analyst"
 
 
 class Permission(StrEnum):
@@ -52,6 +72,18 @@ class Permission(StrEnum):
     GPS_INGEST = "gps:ingest"
     DEVICE_CREDENTIAL_READ = "device_credential:read"
     DEVICE_CREDENTIAL_MANAGE = "device_credential:manage"
+    DEVICE_READ = "device:read"
+    DEVICE_WRITE = "device:write"
+    #: Availability only (available, on leave ...), not the driver's profile.
+    DRIVER_AVAILABILITY_WRITE = "driver:availability"
+    ORGANIZATION_READ = "organization:read"
+    ORGANIZATION_UPDATE = "organization:update"
+    #: Close the organization and transfer its ownership.
+    ORGANIZATION_OWN = "organization:own"
+    MEMBER_READ = "member:read"
+    MEMBER_MANAGE = "member:manage"
+    #: Create, list, suspend and reactivate organizations of this deployment.
+    PLATFORM_ORGANIZATIONS = "platform:organizations"
 
 
 VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
@@ -65,6 +97,8 @@ VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
         Permission.GEOFENCE_READ,
         Permission.ROUTE_READ,
         Permission.ALERT_READ,
+        Permission.DEVICE_READ,
+        Permission.ORGANIZATION_READ,
     }
 )
 
@@ -91,6 +125,14 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         # Retention deletes history: only administrators may see or run it.
         Permission.RETENTION_READ,
         Permission.RETENTION_EXECUTE,
+        Permission.DEVICE_WRITE,
+        Permission.DRIVER_AVAILABILITY_WRITE,
+        # In the default organization a fleet_admin acts as an owner.
+        Permission.ORGANIZATION_UPDATE,
+        Permission.ORGANIZATION_OWN,
+        Permission.MEMBER_READ,
+        Permission.MEMBER_MANAGE,
+        Permission.PLATFORM_ORGANIZATIONS,
     },
     Role.REPLAY_OPERATOR: VIEWER_PERMISSIONS
     | {
@@ -100,6 +142,58 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         Permission.DLQ_INSPECT_PAYLOAD,
         Permission.DLQ_REPLAY,
     },
+}
+
+#: Deployment-wide operations: never part of an organization role.
+PLATFORM_ONLY_PERMISSIONS: frozenset[Permission] = frozenset(
+    {
+        Permission.USER_READ,
+        Permission.USER_MANAGE,
+        Permission.REPLAY_READ,
+        Permission.REPLAY_WRITE,
+        Permission.DLQ_READ,
+        Permission.DLQ_INSPECT_PAYLOAD,
+        Permission.DLQ_REPLAY,
+        Permission.DLQ_MANAGE,
+        Permission.RETENTION_READ,
+        Permission.RETENTION_EXECUTE,
+        Permission.PLATFORM_ORGANIZATIONS,
+        # Members never report positions: devices do, with their own credential.
+        Permission.GPS_INGEST,
+    }
+)
+
+_ANALYST = VIEWER_PERMISSIONS
+_DISPATCHER = _ANALYST | {
+    Permission.SHIPMENT_WRITE,
+    Permission.ASSIGNMENT_WRITE,
+    Permission.ROUTE_WRITE,
+    Permission.ALERT_ACKNOWLEDGE,
+    Permission.ALERT_RESOLVE,
+    Permission.DRIVER_AVAILABILITY_WRITE,
+}
+_FLEET_MANAGER = _DISPATCHER | {
+    Permission.VEHICLE_WRITE,
+    Permission.DRIVER_WRITE,
+    Permission.GEOFENCE_WRITE,
+    Permission.DEVICE_WRITE,
+    Permission.DEVICE_CREDENTIAL_READ,
+    Permission.DEVICE_CREDENTIAL_MANAGE,
+    Permission.MEMBER_READ,
+}
+_ADMIN = _FLEET_MANAGER | {
+    Permission.ORGANIZATION_UPDATE,
+    Permission.MEMBER_MANAGE,
+    Permission.AUDIT_READ,
+}
+
+#: Each role includes everything the role below it may do.
+ORGANIZATION_ROLE_PERMISSIONS: dict[OrganizationRole, frozenset[Permission]] = {
+    OrganizationRole.ANALYST: _ANALYST,
+    OrganizationRole.DISPATCHER: _DISPATCHER,
+    OrganizationRole.FLEET_MANAGER: _FLEET_MANAGER,
+    OrganizationRole.ADMIN: _ADMIN,
+    OrganizationRole.OWNER: _ADMIN | {Permission.ORGANIZATION_OWN},
 }
 
 #: Permissions available to a trusted machine client authenticated with the
@@ -120,3 +214,18 @@ def permissions_for_roles(roles: Iterable[Role]) -> frozenset[Permission]:
     for role in roles:
         granted.update(ROLE_PERMISSIONS[role])
     return frozenset(granted)
+
+
+def can_manage_role(actor: OrganizationRole, target: OrganizationRole) -> bool:
+    """Whether ``actor`` may grant, change or take away ``target``.
+
+    Owners manage every role. Admins manage the operational roles only, so an
+    admin can neither create nor remove another admin or an owner. Nobody else
+    manages members.
+    """
+    if actor is OrganizationRole.OWNER:
+        return True
+    return actor is OrganizationRole.ADMIN and target not in {
+        OrganizationRole.OWNER,
+        OrganizationRole.ADMIN,
+    }

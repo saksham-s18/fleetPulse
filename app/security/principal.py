@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from app.security.permissions import Permission, Role
+from app.models.enums import OrganizationStatus
+from app.security.permissions import OrganizationRole, Permission, Role
+from app.security.tenancy import DEFAULT_ORGANIZATION_ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +18,11 @@ class Principal:
     so role changes take effect without waiting for existing access tokens to
     expire. A device principal carries the vehicle its credential is bound to
     and the credential's public key id; it never carries the secret.
+
+    ``permissions`` are the ones that hold in ``organization_id``, plus the
+    deployment-wide ones of the user's platform roles. ``organization_id`` is
+    ``None`` when a user has not selected one of several organizations or
+    belongs to none; such a principal holds no tenant permission.
     """
 
     user_id: UUID | None
@@ -25,10 +32,23 @@ class Principal:
     is_service: bool = False
     device_vehicle_id: UUID | None = None
     device_key_id: str | None = None
+    organization_id: UUID | None = None
+    organization_role: OrganizationRole | None = None
+    #: ``None`` when access does not come from a membership (platform roles in
+    #: the default organization, services, devices, development mode).
+    membership_id: UUID | None = None
+    organization_status: OrganizationStatus = OrganizationStatus.ACTIVE
+    #: The user must choose an organization before using tenant endpoints.
+    organization_choice_required: bool = False
 
     @property
     def is_device(self) -> bool:
         return self.device_vehicle_id is not None
+
+    @property
+    def is_platform(self) -> bool:
+        """Holds a platform role (or runs without authentication in development)."""
+        return bool(self.roles) or not self.is_authenticated
 
     @property
     def is_authenticated(self) -> bool:
@@ -57,6 +77,8 @@ class Principal:
             roles=(),
             permissions=permissions,
             is_service=False,
+            organization_id=DEFAULT_ORGANIZATION_ID,
+            organization_role=OrganizationRole.OWNER,
         )
 
     @classmethod
@@ -66,6 +88,7 @@ class Principal:
         *,
         vehicle_id: UUID,
         key_id: str,
+        organization_id: UUID = DEFAULT_ORGANIZATION_ID,
     ) -> Principal:
         return cls(
             user_id=None,
@@ -74,6 +97,7 @@ class Principal:
             permissions=permissions,
             device_vehicle_id=vehicle_id,
             device_key_id=key_id,
+            organization_id=organization_id,
         )
 
     @classmethod
@@ -84,4 +108,5 @@ class Principal:
             roles=(),
             permissions=permissions,
             is_service=True,
+            organization_id=DEFAULT_ORGANIZATION_ID,
         )

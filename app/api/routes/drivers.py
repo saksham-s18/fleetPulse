@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query, status
 from app.api.dependencies import DriverServiceDep
 from app.api.pagination import PageNumber
 from app.api.security import require_permission
-from app.models.enums import DriverStatus
+from app.models.enums import DriverAvailability, DriverStatus, LicenseStatus
 from app.schemas.common import Page
 from app.schemas.driver import (
     DriverCreate,
@@ -46,11 +46,23 @@ async def list_drivers(
     page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[DriverStatus | None, Query(alias="status")] = None,
+    availability: DriverAvailability | None = None,
+    license_status: Annotated[
+        LicenseStatus | None,
+        Query(description="`expiring` within the organization's `license_expiry_warning_days`."),
+    ] = None,
+    q: Annotated[
+        str | None,
+        Query(min_length=1, max_length=100, description="Part of name, license number or email."),
+    ] = None,
 ) -> Page[DriverRead]:
     return await service.list(
         page=page,
         page_size=page_size,
         status=status_filter,
+        availability=availability,
+        license_status=license_status,
+        search=q,
     )
 
 

@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, Depends, Query, status
 
 from app.api.dependencies import RetentionServiceDep
-from app.api.security import require_permission
+from app.api.security import platform_scope, require_permission
 from app.models.enums import RetentionPolicyName, RetentionRunStatus
 from app.schemas.dlq import CursorPage
 from app.schemas.errors import ErrorResponse
@@ -26,7 +26,7 @@ from app.schemas.retention import (
 )
 from app.security.permissions import Permission
 
-router = APIRouter(prefix="/retention", tags=["retention"])
+router = APIRouter(prefix="/retention", tags=["retention"], dependencies=[Depends(platform_scope)])
 
 _READ = [Depends(require_permission(Permission.RETENTION_READ))]
 _EXECUTE = [Depends(require_permission(Permission.RETENTION_EXECUTE))]

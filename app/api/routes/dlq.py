@@ -13,7 +13,7 @@ from fastapi import APIRouter, Body, Depends, Header, Query, Response, status
 from pydantic import AwareDatetime
 
 from app.api.dependencies import DlqInspectionServiceDep, DlqReplayServiceDep
-from app.api.security import require_permission
+from app.api.security import platform_scope, require_permission
 from app.models.enums import (
     DlqFailureCategory,
     DlqMessageStatus,
@@ -37,7 +37,7 @@ from app.schemas.dlq import (
 from app.schemas.errors import ErrorResponse
 from app.security.permissions import Permission
 
-router = APIRouter(prefix="/dlq", tags=["dlq"])
+router = APIRouter(prefix="/dlq", tags=["dlq"], dependencies=[Depends(platform_scope)])
 
 _READ = [Depends(require_permission(Permission.DLQ_READ))]
 _INSPECT = [Depends(require_permission(Permission.DLQ_INSPECT_PAYLOAD))]

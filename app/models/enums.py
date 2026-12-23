@@ -256,6 +256,77 @@ class DelayStatus(StrEnum):
     UNKNOWN = "unknown"
 
 
+class FuelType(StrEnum):
+    DIESEL = "diesel"
+    PETROL = "petrol"
+    ELECTRIC = "electric"
+    HYBRID = "hybrid"
+    CNG = "cng"
+    LPG = "lpg"
+    HYDROGEN = "hydrogen"
+
+
+class DriverAvailability(StrEnum):
+    """Whether an active driver can currently be given work."""
+
+    AVAILABLE = "available"
+    OFF_DUTY = "off_duty"
+    ON_LEAVE = "on_leave"
+
+
+class LicenseStatus(StrEnum):
+    """Derived from the licence's expiry date; never stored."""
+
+    UNKNOWN = "unknown"
+    VALID = "valid"
+    EXPIRING = "expiring"
+    EXPIRED = "expired"
+
+
+class DeviceStatus(StrEnum):
+    ACTIVE = "active"
+    #: Temporarily out of use: credentials are revoked, the binding is kept.
+    DISABLED = "disabled"
+    #: Permanently out of use.
+    RETIRED = "retired"
+
+
+class MaintenanceKind(StrEnum):
+    INSPECTION = "inspection"
+    SERVICE = "service"
+    REPAIR = "repair"
+    OTHER = "other"
+
+
+class MaintenanceStatus(StrEnum):
+    SCHEDULED = "scheduled"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+class OrganizationStatus(StrEnum):
+    """Organization lifecycle. Only an active organization can be used."""
+
+    ACTIVE = "active"
+    #: Blocked by the platform operator; data is kept.
+    SUSPENDED = "suspended"
+    #: Ended by its owner; data is kept, the platform operator can reactivate.
+    CLOSED = "closed"
+
+
+class MembershipStatus(StrEnum):
+    ACTIVE = "active"
+    DEACTIVATED = "deactivated"
+
+
+class InvitationStatus(StrEnum):
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+
+
 def enum_values(enum_type: type[Enum]) -> list[str]:
     """Return the persisted string values for an enum type."""
     return [str(member.value) for member in enum_type]

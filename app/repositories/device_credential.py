@@ -7,6 +7,8 @@ from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.device_credential import DeviceCredential
+from app.models.enums import OrganizationStatus
+from app.models.organization import Organization
 from app.models.vehicle import Vehicle
 
 
@@ -28,9 +30,18 @@ class DeviceCredentialRepository:
             statement = statement.with_for_update().execution_options(populate_existing=True)
         return (await self._session.execute(statement)).scalar_one_or_none()
 
-    async def get_by_key_id(self, key_id: str) -> DeviceCredential | None:
-        statement = select(DeviceCredential).where(DeviceCredential.key_id == key_id)
-        return (await self._session.execute(statement)).scalar_one_or_none()
+    async def get_for_authentication(
+        self, key_id: str
+    ) -> tuple[DeviceCredential, OrganizationStatus] | None:
+        """The credential with its organization's status, in one round trip."""
+        row = (
+            await self._session.execute(
+                select(DeviceCredential, Organization.status)
+                .join(Organization, Organization.id == DeviceCredential.organization_id)
+                .where(DeviceCredential.key_id == key_id)
+            )
+        ).one_or_none()
+        return None if row is None else (row[0], row[1])
 
     async def lock_vehicle(self, vehicle_id: UUID) -> Vehicle | None:
         """Lock the vehicle row: serialises issue/rotate for one vehicle."""
@@ -42,6 +53,38 @@ class DeviceCredentialRepository:
             select(DeviceCredential)
             .where(DeviceCredential.vehicle_id == vehicle_id)
             .order_by(DeviceCredential.created_at.desc(), DeviceCredential.id)
+        )
+        return list(rows.scalars())
+
+    async def list_for_device(self, device_id: UUID) -> list[DeviceCredential]:
+        rows = await self._session.execute(
+            select(DeviceCredential)
+            .where(DeviceCredential.device_id == device_id)
+            .order_by(DeviceCredential.created_at.desc(), DeviceCredential.id)
+        )
+        return list(rows.scalars())
+
+    async def lock_usable_for_device(
+        self, device_id: UUID, now: datetime
+    ) -> list[DeviceCredential]:
+        rows = await self._session.execute(
+            select(DeviceCredential)
+            .where(
+                DeviceCredential.device_id == device_id,
+                DeviceCredential.revoked_at.is_(None),
+                DeviceCredential.expires_at > now,
+            )
+            .order_by(DeviceCredential.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return list(rows.scalars())
+
+    async def by_key_ids(self, key_ids: list[str]) -> list[DeviceCredential]:
+        if not key_ids:
+            return []
+        rows = await self._session.execute(
+            select(DeviceCredential).where(DeviceCredential.key_id.in_(key_ids))
         )
         return list(rows.scalars())
 

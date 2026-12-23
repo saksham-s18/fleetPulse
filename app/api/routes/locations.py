@@ -10,6 +10,7 @@ from app.api.dependencies import (
     GpsDuplicateGuardDep,
     GpsIngestServiceDep,
     IngestAuthorizerDep,
+    LiveFleetDep,
     LiveLocationServiceDep,
 )
 from app.api.pagination import PageNumber
@@ -160,6 +161,7 @@ async def ingest_location(
 )
 async def find_nearby_locations(
     service: LiveLocationServiceDep,
+    fleet: LiveFleetDep,
     latitude: Annotated[
         float,
         Query(
@@ -205,6 +207,7 @@ async def find_nearby_locations(
         unit=unit,
         limit=limit,
         exclude_stale=exclude_stale,
+        fleet=fleet,
     )
 
 
@@ -225,6 +228,7 @@ async def find_nearby_locations(
 )
 async def list_locations(
     service: LiveLocationServiceDep,
+    fleet: LiveFleetDep,
     page: PageNumber = 1,
     page_size: Annotated[
         int,
@@ -249,6 +253,7 @@ async def list_locations(
         page_size=page_size,
         is_stale=is_stale,
         vehicle_id=vehicle_id,
+        fleet=fleet,
     )
 
 
@@ -268,9 +273,11 @@ async def list_locations(
 async def get_vehicle_location(
     vehicle_id: UUID,
     service: LiveLocationServiceDep,
+    fleet: LiveFleetDep,
 ) -> LiveLocationRead:
     """Return the latest live location for one vehicle."""
-    location = await service.get_vehicle_location(vehicle_id)
+    visible = fleet is None or vehicle_id in fleet
+    location = await service.get_vehicle_location(vehicle_id) if visible else None
     if location is None:
         raise NotFoundError("No live location found for this vehicle.")
     return location
