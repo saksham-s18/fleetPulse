@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models.enums import VehicleStatus
+from app.models.enums import FuelType, VehicleStatus
 from app.schemas.common import RequestModel
 
 
@@ -23,6 +23,11 @@ class VehicleCreate(RequestModel):
     vehicle_type: str = Field(min_length=1, max_length=50)
     status: VehicleStatus = VehicleStatus.ACTIVE
     device_id: str | None = Field(default=None, max_length=100)
+    capacity_kg: float | None = Field(
+        default=None, ge=0, le=1_000_000, allow_inf_nan=False, description="Maximum payload."
+    )
+    capacity_volume_m3: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
+    fuel_type: FuelType | None = None
 
     _normalise_device_id = field_validator("device_id", mode="before")(_blank_to_none)
 
@@ -34,6 +39,11 @@ class VehicleUpdate(RequestModel):
     vehicle_type: str | None = Field(default=None, min_length=1, max_length=50)
     status: VehicleStatus | None = None
     device_id: str | None = Field(default=None, max_length=100)
+    capacity_kg: float | None = Field(
+        default=None, ge=0, le=1_000_000, allow_inf_nan=False, description="Maximum payload."
+    )
+    capacity_volume_m3: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
+    fuel_type: FuelType | None = None
 
     _normalise_device_id = field_validator("device_id", mode="before")(_blank_to_none)
 
@@ -54,5 +64,8 @@ class VehicleRead(BaseModel):
     vehicle_type: str
     status: VehicleStatus
     device_id: str | None
+    capacity_kg: float | None = None
+    capacity_volume_m3: float | None = None
+    fuel_type: FuelType | None = None
     created_at: datetime
     updated_at: datetime

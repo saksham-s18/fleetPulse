@@ -21,6 +21,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.alert import Alert, AlertTransition
 from app.models.enums import AlertSeverity, AlertStatus, AlertType
+from app.models.vehicle import Vehicle
 
 SYSTEM_ACTOR = "system"
 
@@ -91,6 +92,11 @@ class AlertRepository:
                 type=new.type,
                 severity=new.severity,
                 status=AlertStatus.OPEN,
+                # Workers have no tenant context: the alert belongs to the
+                # organization of the vehicle it is about.
+                organization_id=select(Vehicle.organization_id)
+                .where(Vehicle.id == new.vehicle_id)
+                .scalar_subquery(),
                 vehicle_id=new.vehicle_id,
                 shipment_id=new.shipment_id,
                 geofence_id=new.geofence_id,

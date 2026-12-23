@@ -17,6 +17,17 @@ _CONSTRAINT_MESSAGES: dict[str, str] = {
     "uq_dlq_messages_origin": "This dead-letter record is already registered.",
     "uq_dlq_replays_active_message": "An active replay already exists for this message.",
     "uq_dlq_replays_idempotency": "This idempotency key was already used for this message.",
+    "uq_organizations_slug": "An organization with this slug already exists.",
+    "uq_organization_memberships_member": "This user is already a member of the organization.",
+    "uq_organization_invitations_pending_email": (
+        "A pending invitation for this email already exists."
+    ),
+    "uq_devices_serial_number": "A device with this serial number already exists.",
+    "uq_devices_vehicle_id": "The vehicle already has a device.",
+    "uq_driver_vehicle_assignments_active_vehicle": "The vehicle already has a driver.",
+    "uq_driver_vehicle_assignments_active_driver": "The driver already has a vehicle.",
+    "uq_maintenance_records_in_progress_vehicle": "The vehicle is already in maintenance.",
+    "uq_users_email": "An account with this email already exists.",
     "uq_retention_runs_active": "A retention run is already queued or running.",
 }
 

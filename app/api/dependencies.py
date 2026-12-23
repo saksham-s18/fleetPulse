@@ -1,24 +1,31 @@
 """FastAPI dependencies for request-scoped sessions and services."""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.security import CurrentPrincipalDep, session_factory
 from app.core.config import Settings, get_settings
 from app.infrastructure.database import get_db_session
 from app.infrastructure.kafka_dlq import KafkaDlqPayloadReader
 from app.repositories.live_location import LiveLocationRepository
+from app.repositories.vehicle import VehicleRepository
 from app.security.rate_limit import FailureLimiter, RequestLimiter
+from app.security.tenancy import DEFAULT_ORGANIZATION_ID
 from app.services.alert import AlertService
 from app.services.assignment import AssignmentService
 from app.services.audit import AuditService
 from app.services.auth import AuthService
 from app.services.device_credentials import DeviceCredentialService, IngestAuthorizer
+from app.services.devices import DeviceService
 from app.services.dlq_inspection import DlqInspectionService
 from app.services.dlq_replay import DlqReplayService
 from app.services.driver import DriverService
+from app.services.driver_pairing import DriverPairingService
+from app.services.fleet_overview import FleetOverviewService
 from app.services.geofence import GeofenceService
 from app.services.gps import GpsIngestService
 from app.services.gps_dedupe import GpsDuplicateGuard
@@ -26,13 +33,19 @@ from app.services.gps_history import GpsHistoryService
 from app.services.gps_publisher import GpsEventPublisher
 from app.services.idempotency import IdempotencyService
 from app.services.intelligence_query import IntelligenceQueryService
+from app.services.invitations import InvitationService
 from app.services.live_location import LiveLocationService
+from app.services.maintenance import MaintenanceService
+from app.services.organizations import OrganizationService
 from app.services.replay_jobs import ReplayJobService
 from app.services.retention import RetentionService
 from app.services.route import RouteService
 from app.services.shipment import ShipmentService
 from app.services.users import UserService
 from app.services.vehicle import VehicleService
+
+#: Vehicle ids, or ``None`` for no restriction.
+LiveFleet = frozenset[UUID] | None
 
 SessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 
@@ -97,6 +110,46 @@ def get_user_service(
 
 def get_audit_service(session: SessionDep) -> AuditService:
     return AuditService(session)
+
+
+def get_organization_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> OrganizationService:
+    return OrganizationService(session, settings)
+
+
+def get_invitation_service(session: SessionDep) -> InvitationService:
+    return InvitationService(session)
+
+
+def get_organization_registration_limiter(request: Request) -> FailureLimiter:
+    limiter: FailureLimiter = request.app.state.organization_registration_limiter
+    return limiter
+
+
+def get_invitation_limiter(request: Request) -> FailureLimiter:
+    limiter: FailureLimiter = request.app.state.invitation_limiter
+    return limiter
+
+
+def get_device_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> DeviceService:
+    return DeviceService(session, settings)
+
+
+def get_driver_pairing_service(session: SessionDep) -> DriverPairingService:
+    return DriverPairingService(session)
+
+
+def get_maintenance_service(session: SessionDep) -> MaintenanceService:
+    return MaintenanceService(session)
+
+
+def get_fleet_overview_service(session: SessionDep) -> FleetOverviewService:
+    return FleetOverviewService(session)
 
 
 def get_vehicle_service(session: SessionDep) -> VehicleService:
@@ -212,6 +265,21 @@ def get_redis_client(request: Request) -> Redis:
     return client
 
 
+async def get_live_fleet(
+    request: Request, principal: CurrentPrincipalDep, vehicle_id: UUID | None = None
+) -> LiveFleet:
+    """Which vehicles of the shared Redis projection the caller may see.
+
+    Only without authentication (development) and without a selected
+    organization is the projection read as a whole, without PostgreSQL. A
+    request about one ``vehicle_id`` (path or query) checks only that vehicle.
+    """
+    if not principal.is_authenticated and principal.organization_id == DEFAULT_ORGANIZATION_ID:
+        return None
+    async with session_factory(request)() as session:
+        return await VehicleRepository(session).ids(only=vehicle_id)
+
+
 def get_live_location_service(
     client: Annotated[Redis, Depends(get_redis_client)],
 ) -> LiveLocationService:
@@ -228,6 +296,10 @@ def get_live_location_service(
 
 
 VehicleServiceDep = Annotated[VehicleService, Depends(get_vehicle_service)]
+DeviceServiceDep = Annotated[DeviceService, Depends(get_device_service)]
+DriverPairingServiceDep = Annotated[DriverPairingService, Depends(get_driver_pairing_service)]
+MaintenanceServiceDep = Annotated[MaintenanceService, Depends(get_maintenance_service)]
+FleetOverviewServiceDep = Annotated[FleetOverviewService, Depends(get_fleet_overview_service)]
 DriverServiceDep = Annotated[DriverService, Depends(get_driver_service)]
 ShipmentServiceDep = Annotated[ShipmentService, Depends(get_shipment_service)]
 AssignmentServiceDep = Annotated[AssignmentService, Depends(get_assignment_service)]
@@ -242,8 +314,15 @@ DlqReplayServiceDep = Annotated[DlqReplayService, Depends(get_dlq_replay_service
 GpsEventPublisherDep = Annotated[GpsEventPublisher, Depends(get_gps_publisher)]
 GpsIngestServiceDep = Annotated[GpsIngestService, Depends(get_gps_ingest_service)]
 RedisClientDep = Annotated[Redis, Depends(get_redis_client)]
+LiveFleetDep = Annotated[LiveFleet, Depends(get_live_fleet)]
 LiveLocationServiceDep = Annotated[LiveLocationService, Depends(get_live_location_service)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+OrganizationServiceDep = Annotated[OrganizationService, Depends(get_organization_service)]
+InvitationServiceDep = Annotated[InvitationService, Depends(get_invitation_service)]
+OrganizationRegistrationLimiterDep = Annotated[
+    FailureLimiter, Depends(get_organization_registration_limiter)
+]
+InvitationLimiterDep = Annotated[FailureLimiter, Depends(get_invitation_limiter)]
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
 AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]
 DeviceCredentialServiceDep = Annotated[

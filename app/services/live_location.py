@@ -11,11 +11,16 @@ keeps Kafka retry/DLQ decisions in the consumer pipeline.
 """
 
 import logging
+from collections.abc import Collection
 from datetime import UTC, datetime
 from uuid import UUID
 
 from app.core.exceptions import InvalidQueryError, ServiceUnavailableError
-from app.repositories.live_location import LiveLocationRepository, LiveLocationStoreError
+from app.repositories.live_location import (
+    FleetLocationIndex,
+    LiveLocationRepository,
+    LiveLocationStoreError,
+)
 from app.schemas.gps import GpsEvent
 from app.schemas.live_location import (
     DistanceUnit,
@@ -190,6 +195,7 @@ class LiveLocationService:
         is_stale: bool | None = None,
         vehicle_id: UUID | None = None,
         now: datetime | None = None,
+        fleet: Collection[UUID] | None = None,
     ) -> LiveLocationPage:
         """Return one page of live locations in deterministic GEO rank order.
 
@@ -198,6 +204,8 @@ class LiveLocationService:
         whole index is streamed in bounded batches because freshness lives in
         the hash, not in an index; that path is ``O(N)`` but never loads the
         dataset at once. Neither path is a snapshot across requests.
+
+        ``fleet`` restricts everything, totals included, to those vehicles.
         """
         if page < 1:
             raise InvalidQueryError("page must be at least 1.")
@@ -207,9 +215,12 @@ class LiveLocationService:
         current = self._current_time(now)
         offset = (page - 1) * page_size
 
+        index = self._repository if fleet is None else self._repository.among(fleet)
+
         if vehicle_id is not None:
+            visible = fleet is None or vehicle_id in fleet
             try:
-                record = await self._repository.latest(vehicle_id)
+                record = await self._repository.latest(vehicle_id) if visible else None
             except LiveLocationStoreError as exc:
                 logger.warning(
                     "Live-location list read unavailable for vehicle %s (%s)",
@@ -232,8 +243,8 @@ class LiveLocationService:
 
         if is_stale is None:
             try:
-                total = await self._repository.count_indexed()
-                records = await self._repository.page_indexed(
+                total = await index.count_indexed()
+                records = await index.page_indexed(
                     offset=offset,
                     limit=page_size,
                 )
@@ -257,6 +268,7 @@ class LiveLocationService:
 
         try:
             filtered_items, filtered_total = await self._filtered_page(
+                index,
                 current=current,
                 offset=offset,
                 page_size=page_size,
@@ -278,6 +290,7 @@ class LiveLocationService:
 
     async def _filtered_page(
         self,
+        index: LiveLocationRepository | FleetLocationIndex,
         *,
         current: datetime,
         offset: int,
@@ -287,7 +300,7 @@ class LiveLocationService:
         """Stream the index once, counting matches and collecting one page."""
         items: list[LiveLocationRead] = []
         matched = 0
-        async for batch in self._repository.scan_indexed():
+        async for batch in index.scan_indexed():
             for record in batch:
                 location = self._decorate(record, current)
                 if location.stale is not is_stale:
@@ -307,12 +320,14 @@ class LiveLocationService:
         limit: int = 50,
         exclude_stale: bool = False,
         now: datetime | None = None,
+        fleet: Collection[UUID] | None = None,
     ) -> NearbySearchResponse:
         """Return vehicles within ``radius`` in the caller's unit.
 
         Staleness exclusion is applied to a bounded candidate window: when it
         is enabled, up to three times ``limit`` nearest vehicles are read so
         stale entries can be dropped without scanning the whole GEO index.
+        ``fleet`` restricts the search to those vehicles.
         """
         if not -90 <= latitude <= 90:
             raise InvalidQueryError("latitude must be between -90 and 90.")
@@ -334,7 +349,8 @@ class LiveLocationService:
             candidate_limit = min(self._max_nearby_limit, limit * 3)
 
         try:
-            records = await self._repository.nearby_records(
+            index = self._repository if fleet is None else self._repository.among(fleet)
+            records = await index.nearby_records(
                 latitude,
                 longitude,
                 radius_km,

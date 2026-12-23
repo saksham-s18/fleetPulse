@@ -13,11 +13,19 @@ from app.models.enums import (
     AlertSeverity,
     AlertStatus,
     AlertType,
+    DeviceStatus,
     DlqFailureCategory,
     DlqMessageStatus,
     DlqReplayStatus,
+    DriverAvailability,
     DriverStatus,
+    FuelType,
     GeofenceShape,
+    InvitationStatus,
+    MaintenanceKind,
+    MaintenanceStatus,
+    MembershipStatus,
+    OrganizationStatus,
     ReplayJobKind,
     ReplayJobStatus,
     RetentionPolicyName,
@@ -28,6 +36,7 @@ from app.models.enums import (
     VehicleStatus,
     ZoneState,
 )
+from app.models.fleet import Device, DriverVehicleAssignment, MaintenanceRecord
 from app.models.geofence import Geofence, GeofenceVehicleState
 from app.models.gps_telemetry import GpsTelemetry
 from app.models.idempotency import IdempotencyKey
@@ -37,6 +46,11 @@ from app.models.intelligence import (
     VehicleMovement,
     VehicleStop,
     VehicleTrip,
+)
+from app.models.organization import (
+    Organization,
+    OrganizationInvitation,
+    OrganizationMembership,
 )
 from app.models.replay_job import ReplayJob
 from app.models.retention import GpsTelemetryArchive, RetentionRun, RetentionRunPolicy
@@ -55,14 +69,19 @@ __all__ = [
     "AlertType",
     "AuditEvent",
     "Base",
+    "Device",
     "DeviceCredential",
+    "DeviceStatus",
     "DlqFailureCategory",
     "DlqMessage",
     "DlqMessageStatus",
     "DlqReplay",
     "DlqReplayStatus",
     "Driver",
+    "DriverAvailability",
     "DriverStatus",
+    "DriverVehicleAssignment",
+    "FuelType",
     "Geofence",
     "GeofenceShape",
     "GeofenceVehicleState",
@@ -71,6 +90,15 @@ __all__ = [
     "GpsTelemetryQuarantine",
     "IdempotencyKey",
     "IntelligenceEvent",
+    "InvitationStatus",
+    "MaintenanceKind",
+    "MaintenanceRecord",
+    "MaintenanceStatus",
+    "MembershipStatus",
+    "Organization",
+    "OrganizationInvitation",
+    "OrganizationMembership",
+    "OrganizationStatus",
     "RefreshToken",
     "ReplayJob",
     "ReplayJobKind",

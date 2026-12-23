@@ -88,6 +88,16 @@ class AssignmentRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_active_for_driver(self, driver_id: UUID) -> VehicleAssignment | None:
+        """Return the driver's current assignment, if any (at most one, as above)."""
+        result = await self._session.execute(
+            select(VehicleAssignment).where(
+                VehicleAssignment.driver_id == driver_id,
+                VehicleAssignment.ended_at.is_(None),
+            )
+        )
+        return result.scalar_one_or_none()
+
     async def has_active_for_vehicle(self, vehicle_id: UUID) -> bool:
         return await self._has_active(VehicleAssignment.vehicle_id, vehicle_id)
 

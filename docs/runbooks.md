@@ -281,6 +281,31 @@ blocked migration fails quickly instead of queueing behind long transactions.
 
 ---
 
+## Runbook: Lost or stolen device
+
+1. `POST /api/v1/devices/{id}/disable` with a reason. Its credentials are revoked
+   in the same transaction; the next report gets `401`.
+2. `GET /api/v1/vehicles/{vehicle_id}/device-credentials`: revoke credentials that
+   have no `device_id` as well. They predate the device registry and disabling a
+   device does not touch them.
+3. `GET /api/v1/devices/{id}/activity` and `GET /api/v1/devices/suspicious-activity`
+   show attempts to use the revoked credential.
+4. Found again: `enable`, then issue a new credential. Gone for good: `retire`, and
+   provision a replacement for the vehicle.
+
+## Runbook: Stop an organization's access
+
+1. `POST /api/v1/platform/organizations/{id}/suspend` with a reason. Members get
+   `403 organization_inactive` and devices `401` from their next request; data is
+   kept.
+2. Positions already accepted into Kafka are still processed.
+3. `POST /api/v1/platform/organizations/{id}/reactivate` restores access with the
+   same members and credentials. Devices whose credentials expired meanwhile need
+   new ones.
+
+An organization whose owner lost access: issue
+`POST /api/v1/platform/organizations/{id}/owner-invitation` for the new owner.
+
 ## Runbook: ETA calculation failing
 
 Signals: `FleetPulseIntelligenceNotEvaluating`, `FleetPulseEtaAccuracyDegraded`,

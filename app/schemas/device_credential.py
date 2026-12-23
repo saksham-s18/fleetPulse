@@ -51,6 +51,7 @@ class DeviceCredentialRevoke(RequestModel):
 class DeviceCredentialRead(BaseModel):
     id: UUID
     vehicle_id: UUID
+    device_id: UUID | None = None
     key_id: str
     label: str | None
     status: DeviceCredentialStatus
@@ -67,6 +68,7 @@ class DeviceCredentialRead(BaseModel):
         return cls(
             id=credential.id,
             vehicle_id=credential.vehicle_id,
+            device_id=credential.device_id,
             key_id=credential.key_id,
             label=credential.label,
             status=credential_status(credential, now),

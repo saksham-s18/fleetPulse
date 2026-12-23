@@ -12,6 +12,7 @@ from app.schemas.common import RequestModel
 class AuditEventRead(RequestModel):
     id: UUID
     occurred_at: AwareDatetime
+    organization_id: UUID | None = None
     actor_user_id: UUID | None
     actor_label: str | None
     action: str
@@ -26,6 +27,7 @@ class AuditEventRead(RequestModel):
         return cls(
             id=event.id,
             occurred_at=event.occurred_at,
+            organization_id=event.organization_id,
             actor_user_id=event.actor_user_id,
             actor_label=event.actor_label,
             action=event.action,

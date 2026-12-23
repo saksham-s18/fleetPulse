@@ -44,6 +44,19 @@ class AuthorizationError(FleetPulseError):
     code = "forbidden"
 
 
+class OrganizationRequiredError(FleetPulseError):
+    """The user belongs to several organizations and named none of them."""
+
+    status_code = 400
+    code = "organization_required"
+
+
+class OrganizationInactiveError(AuthorizationError):
+    """The organization is suspended or closed."""
+
+    code = "organization_inactive"
+
+
 class RateLimitedError(FleetPulseError):
     """Too many failed authentication attempts; retry later."""
 

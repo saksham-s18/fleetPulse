@@ -6,6 +6,7 @@ from fastapi import Header
 
 from app.core.exceptions import ConflictError
 from app.security.context import current_actor_label
+from app.security.tenancy import DEFAULT_ORGANIZATION_ID, acting_organization_id
 from app.services.idempotency import HEADER, MAX_KEY_LENGTH
 
 IDEMPOTENCY_REPLAYED_HEADER = "Idempotent-Replayed"
@@ -38,5 +39,8 @@ class IdempotentReplayUnavailableError(ConflictError):
 
 
 def idempotency_scope(operation: str) -> str:
-    """Keys are private to the caller: one caller's key never matches another's."""
+    """Keys are private to the caller and to the organization the caller acts in."""
+    organization_id = acting_organization_id()
+    if organization_id not in (None, DEFAULT_ORGANIZATION_ID):
+        operation = f"{organization_id}:{operation}"
     return f"{current_actor_label() or 'anonymous'}:{operation}"

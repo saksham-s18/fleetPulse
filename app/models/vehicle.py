@@ -6,21 +6,45 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Enum, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    Float,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.infrastructure.database import Base
-from app.models.enums import VehicleStatus, enum_values
+from app.models.enum_column import enum_column
+from app.models.enums import FuelType, VehicleStatus, enum_values
+from app.models.tenant import TenantScoped
 
 if TYPE_CHECKING:
     from app.models.vehicle_assignment import VehicleAssignment
 
 
-class Vehicle(Base):
+class Vehicle(TenantScoped, Base):
     """A fleet vehicle that can be assigned to shipments."""
 
     __tablename__ = "vehicles"
+    __table_args__ = (
+        # Unique per organization: a global constraint would tell one tenant
+        # which registrations another one has.
+        UniqueConstraint(
+            "organization_id", "registration_number", name="uq_vehicles_registration_number"
+        ),
+        UniqueConstraint("organization_id", "device_id", name="uq_vehicles_device_id"),
+        # Target of the composite foreign keys that keep references inside one tenant.
+        UniqueConstraint("organization_id", "id", name="uq_vehicles_org_id"),
+        Index("ix_vehicles_org_created_at", "organization_id", "created_at"),
+        CheckConstraint("capacity_kg >= 0", name="capacity_kg_non_negative"),
+        CheckConstraint("capacity_volume_m3 >= 0", name="capacity_volume_non_negative"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -29,7 +53,6 @@ class Vehicle(Base):
     )
     registration_number: Mapped[str] = mapped_column(
         String(32),
-        unique=True,
         nullable=False,
     )
     vehicle_type: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -49,8 +72,13 @@ class Vehicle(Base):
     )
     device_id: Mapped[str | None] = mapped_column(
         String(100),
-        unique=True,
         nullable=True,
+    )
+    #: Maximum payload.
+    capacity_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    capacity_volume_m3: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fuel_type: Mapped[FuelType | None] = mapped_column(
+        enum_column(FuelType, "fuel_type"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -66,5 +94,7 @@ class Vehicle(Base):
 
     assignments: Mapped[list[VehicleAssignment]] = relationship(
         back_populates="vehicle",
+        primaryjoin="Vehicle.id == VehicleAssignment.vehicle_id",
+        foreign_keys="VehicleAssignment.vehicle_id",
         passive_deletes=True,
     )

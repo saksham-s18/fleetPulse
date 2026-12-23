@@ -6,18 +6,27 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.infrastructure.database import Base
 from app.models.enums import ShipmentStatus, enum_values
+from app.models.tenant import TenantScoped
 
 if TYPE_CHECKING:
     from app.models.vehicle_assignment import VehicleAssignment
 
 
-class Shipment(Base):
+class Shipment(TenantScoped, Base):
     """A delivery request that can be assigned to a vehicle and driver."""
 
     __tablename__ = "shipments"
@@ -27,6 +36,9 @@ class Shipment(Base):
             "OR earliest_delivery_at <= latest_delivery_at",
             name="delivery_window_order",
         ),
+        UniqueConstraint("organization_id", "reference", name="uq_shipments_reference"),
+        UniqueConstraint("organization_id", "id", name="uq_shipments_org_id"),
+        Index("ix_shipments_org_created_at", "organization_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -36,7 +48,6 @@ class Shipment(Base):
     )
     reference: Mapped[str] = mapped_column(
         String(64),
-        unique=True,
         nullable=False,
     )
     origin: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -88,5 +99,7 @@ class Shipment(Base):
 
     assignments: Mapped[list[VehicleAssignment]] = relationship(
         back_populates="shipment",
+        primaryjoin="Shipment.id == VehicleAssignment.shipment_id",
+        foreign_keys="VehicleAssignment.shipment_id",
         passive_deletes=True,
     )

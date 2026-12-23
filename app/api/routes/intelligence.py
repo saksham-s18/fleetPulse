@@ -4,10 +4,11 @@ Intelligence is computed by the evaluation worker and the alert monitor's
 sweep; these endpoints only read it (and assign route plans to shipments), so
 they never sit on the GPS ingestion path.
 
-Authorization: FleetPulse has no per-tenant or per-user ownership of fleet
-objects; access is decided by role permission and the object's existence
-(an unknown id answers 404). Positions need ``location:read``; trip and stop
-history ``history:read``, like GPS history.
+Authorization: access is decided by role permission and by the organization
+the caller acts in. Every read goes through a vehicle or shipment of that
+organization, so an id of another one answers 404 like an unknown id. Positions
+need ``location:read``; trip and stop history ``history:read``, like GPS
+history.
 """
 
 from datetime import datetime

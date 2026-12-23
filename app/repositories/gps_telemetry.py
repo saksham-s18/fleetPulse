@@ -273,11 +273,25 @@ class GpsTelemetryRepository:
         )
         return result.first() is not None
 
-    async def newest_valid(self, vehicle_id: UUID) -> GpsTelemetry | None:
+    async def last_received_at(self, vehicle_id: UUID, *, since: datetime) -> datetime | None:
+        """When the vehicle's last observation arrived, ignoring those before ``since``."""
+        value: datetime | None = await self._session.scalar(
+            select(func.max(GpsTelemetry.received_at)).where(
+                GpsTelemetry.vehicle_id == vehicle_id, GpsTelemetry.received_at >= since
+            )
+        )
+        return value
+
+    async def newest_valid(
+        self, vehicle_id: UUID, *, received_since: datetime | None = None
+    ) -> GpsTelemetry | None:
         """The vehicle's newest row that obeys the event-time rule, if any."""
+        filters: list[ColumnElement[bool]] = [GpsTelemetry.vehicle_id == vehicle_id, self._valid]
+        if received_since is not None:
+            filters.append(GpsTelemetry.received_at >= received_since)
         result = await self._session.execute(
             select(GpsTelemetry)
-            .where(GpsTelemetry.vehicle_id == vehicle_id, self._valid)
+            .where(*filters)
             .order_by(GpsTelemetry.recorded_at.desc(), GpsTelemetry.event_id.desc())
             .limit(1)
         )

@@ -377,6 +377,15 @@ class Settings(BaseSettings):
     # Public self-registration only ever creates a viewer. Administrators
     # provision users (and grant roles) through the user-management API.
     auth_allow_public_registration: bool = False
+
+    # Organizations. Self-registration creates an organization together with
+    # its owner account; while it is off only a platform operator can create
+    # organizations. Both budgets are per client address, across replicas.
+    organization_self_registration_enabled: bool = False
+    organization_registration_rate_limit_per_hour: int = Field(default=10, ge=1, le=10_000)
+    #: Failed invitation look-ups (unknown, used or expired token).
+    invitation_failure_limit_attempts: int = Field(default=10, ge=1, le=1000)
+    invitation_failure_limit_window_seconds: float = Field(default=60.0, gt=0, le=3600)
     # Optional automated bootstrap: when both values are set and the users
     # table is empty, the application creates one fleet_admin at startup.
     auth_bootstrap_admin_email: str | None = None

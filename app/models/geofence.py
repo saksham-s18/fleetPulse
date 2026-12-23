@@ -23,6 +23,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -35,10 +36,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.infrastructure.database import Base
 from app.models.enum_column import enum_column
 from app.models.enums import GeofenceShape, ZoneState
+from app.models.tenant import TenantScoped
 
 
-class Geofence(Base):
-    """A circular or polygonal area, fleet-wide or bound to one vehicle."""
+class Geofence(TenantScoped, Base):
+    """A circular or polygonal area for one organization's fleet, or one of its vehicles."""
 
     __tablename__ = "geofences"
     __table_args__ = (
@@ -65,6 +67,13 @@ class Geofence(Base):
             "AND min_longitude >= -180 AND max_longitude <= 180",
             name="bounding_box_valid",
         ),
+        ForeignKeyConstraint(
+            ["organization_id", "vehicle_id"],
+            ["vehicles.organization_id", "vehicles.id"],
+            name="fk_geofences_org_vehicle",
+            ondelete="CASCADE",
+        ),
+        Index("ix_geofences_org_created_at", "organization_id", "created_at"),
         Index("ix_geofences_vehicle_id", "vehicle_id"),
         # The evaluator loads "active and (fleet-wide or this vehicle)".
         Index("ix_geofences_active_vehicle", "is_active", "vehicle_id"),
@@ -91,7 +100,7 @@ class Geofence(Base):
     min_longitude: Mapped[float] = mapped_column(Float, nullable=False)
     max_longitude: Mapped[float] = mapped_column(Float, nullable=False)
 
-    #: ``NULL`` applies the geofence to every vehicle.
+    #: ``NULL`` applies the geofence to every vehicle of the organization.
     vehicle_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=True
     )
