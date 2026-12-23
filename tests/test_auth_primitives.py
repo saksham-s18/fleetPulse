@@ -239,6 +239,8 @@ def test_production_accepts_an_explicit_strong_secret() -> None:
         auth_enabled=True,
         allowed_hosts="api.example.com",
         auth_jwt_secret=SECRET,
+        # Kafka transport security is covered in tests/test_kafka_security.py.
+        kafka_allow_plaintext=True,
     )
     assert settings.auth_enabled is True
 

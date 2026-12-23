@@ -44,10 +44,12 @@ from app.infrastructure.kafka_dlq import (
     KafkaDlqPayloadReader,
     KafkaDlqReplayPublisher,
 )
+from app.infrastructure.kafka_security import kafka_security_problem
 from app.services.dlq_replay_runner import (
     DlqReplayRunner,
     GpsTelemetryCompletionVerifier,
 )
+from app.services.event_time import policy_from_settings
 from app.workers.runtime import (
     WorkerObservability,
     install_shutdown_handlers,
@@ -90,6 +92,7 @@ def build_runner(
         payload_reader=KafkaDlqPayloadReader(
             bootstrap_servers=settings.kafka_bootstrap_servers,
             timeout_seconds=settings.kafka_consumer_poll_timeout_seconds * 10,
+            security=settings.kafka_security(),
         ),
         verifier=GpsTelemetryCompletionVerifier(),
         worker_id=worker_id,
@@ -101,6 +104,7 @@ def build_runner(
         confirmation_timeout_seconds=settings.dlq_replay_confirmation_timeout_seconds,
         retention_days=settings.dlq_payload_retention_days,
         should_stop=should_stop,
+        event_time_policy=policy_from_settings(settings),
     )
 
 
@@ -182,6 +186,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     publisher = KafkaDlqReplayPublisher(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         delivery_timeout_seconds=replay_delivery_timeout(settings),
+        security=settings.kafka_security(),
     )
     worker_id = args.worker_id or new_worker_id(ROLE)
     stop_event = asyncio.Event()
@@ -284,6 +289,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not settings.kafka_enabled:
         logger.error("KAFKA_ENABLED=false: the DLQ replay worker requires Kafka")
+        return EXIT_FAILED
+    if (problem := kafka_security_problem(settings)) is not None:
+        logger.error("%s", problem)
         return EXIT_FAILED
     if args.worker_id is not None:
         try:

@@ -58,7 +58,7 @@ quote-style = "double"
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["app", "simulator", "tests"]
+files = ["app", "simulator", "tests", "loadtest"]
 show_error_codes = true
 pretty = true
 
@@ -87,7 +87,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-addopts = "-ra --strict-markers --strict-config -m 'not integration and not kafka and not redis and not postgres_redis and not kafka_redis and not kafka_postgres_redis'"
+addopts = "-ra --strict-markers --strict-config -m 'not integration and not kafka and not redis and not postgres_redis and not kafka_redis and not kafka_postgres_redis and not kafka_secure'"
 testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "strict"
@@ -99,4 +99,5 @@ markers = [
     "postgres_redis: requires PostgreSQL and Redis (docker compose up -d postgres redis)",
     "kafka_redis: end-to-end Kafka consumer to Redis tests; need Kafka, migrated PostgreSQL and Redis (docker compose up -d kafka postgres redis)",
     "kafka_postgres_redis: cross-component durability tests (commit-before-offset, redelivery repair); need Kafka, migrated PostgreSQL and Redis",
+    "kafka_secure: Kafka security/durability tests against the SASL_SSL broker (docker compose --profile kafka-secure up -d --wait kafka-secure; docker compose --profile kafka-secure run --rm kafka-secure-init); some also need migrated PostgreSQL and Redis",
 ]

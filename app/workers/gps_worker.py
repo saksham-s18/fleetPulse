@@ -31,10 +31,13 @@ from app.infrastructure.kafka_consumer import (
     KafkaDeadLetterPublisher,
     KafkaGpsConsumer,
 )
+from app.infrastructure.kafka_security import kafka_security_problem
+from app.infrastructure.kafka_topics import dlq_topic_policy, gps_topic_policy
 from app.infrastructure.redis import RedisClient, RedisUnavailableError
 from app.repositories.live_location import LiveLocationRepository
 from app.services.dlq_registry import DlqMessageRegistry
 from app.services.durable_gps_handler import DurableGpsEventHandler
+from app.services.event_time import policy_from_settings
 from app.services.gps_consumer import (
     GpsConsumerError,
     GpsConsumerService,
@@ -117,6 +120,8 @@ def build_worker(settings: Settings) -> WorkerResources:
         if settings.dlq_registry_enabled
         else None
     )
+    # One security posture for the consumer, the DLQ producer and topic admin.
+    security = settings.kafka_security()
     dead_letters = KafkaDeadLetterPublisher(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         topic=settings.kafka_gps_dlq_topic,
@@ -126,12 +131,15 @@ def build_worker(settings: Settings) -> WorkerResources:
         registry=registry,
         consumer_name=ROLE,
         consumer_group=settings.kafka_consumer_group_id,
+        security=security,
+        topic_policy=dlq_topic_policy(settings),
     )
     redis_client = RedisClient(settings)
     live_location = LiveLocationService(
         LiveLocationRepository(
             redis_client.client,
             prefix=settings.redis_key_prefix,
+            max_future_skew_seconds=settings.gps_max_future_skew_seconds,
         ),
         stale_after_seconds=settings.redis_location_stale_after_seconds,
     )
@@ -147,6 +155,7 @@ def build_worker(settings: Settings) -> WorkerResources:
         max_attempts=settings.kafka_max_processing_attempts,
         retry_delay_seconds=settings.kafka_retry_delay_seconds,
         consumer_group=settings.kafka_consumer_group_id,
+        event_time_policy=policy_from_settings(settings),
     )
     consumer = KafkaGpsConsumer(
         bootstrap_servers=settings.kafka_bootstrap_servers,
@@ -156,6 +165,8 @@ def build_worker(settings: Settings) -> WorkerResources:
         replication_factor=settings.kafka_gps_replication_factor,
         poll_timeout_seconds=settings.kafka_consumer_poll_timeout_seconds,
         service=service,
+        security=security,
+        topic_policy=gps_topic_policy(settings),
     )
     return WorkerResources(
         consumer=consumer,
@@ -244,6 +255,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     if not settings.redis_enabled:
         logger.error("REDIS_ENABLED=false: the GPS consumer worker requires Redis")
+        return 1
+    if (problem := kafka_security_problem(settings)) is not None:
+        logger.error("%s", problem)
         return 1
 
     try:

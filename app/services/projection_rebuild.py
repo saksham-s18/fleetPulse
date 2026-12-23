@@ -252,7 +252,7 @@ class RebuildExecutor:
         result = await self._projection.verify(self.namespace, has_telemetry)
         logger.info(
             "Rebuild job %s verification: expected>=%d shadow=%d active=%d checked=%d "
-            "missing=%d orphaned=%d regressed=%d",
+            "missing=%d orphaned=%d regressed=%d poisoned=%d",
             self._ctx.job_id,
             expected,
             result.shadow_members,
@@ -261,6 +261,7 @@ class RebuildExecutor:
             result.missing,
             result.orphaned,
             result.regressed,
+            result.poisoned,
         )
         if result.shadow_members < expected:
             raise RebuildError(

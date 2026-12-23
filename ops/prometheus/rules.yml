@@ -91,6 +91,14 @@ groups:
         annotations:
           summary: "More than 5% of API requests fail with a 5xx status"
 
+      - alert: FleetPulseRateLimitFallback
+        expr: sum by (limiter) (increase(fleetpulse_rate_limit_backend_fallbacks_total[5m])) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Rate limiter {{ $labels.limiter }} has used per-process budgets for 10 minutes"
+          description: "Redis is unreachable from the API. Limits are bounded by RATE_LIMIT_FALLBACK_REPLICAS but no longer shared, and the GPS duplicate guard is off. See docs/runbooks.md (Runbook: Redis unavailable)."
+
       - alert: FleetPulseAlertMonitorFailing
         expr: sum(increase(fleetpulse_alert_monitor_cycles_total{result="error"}[10m])) > 2
         labels: { severity: warning }
@@ -124,3 +132,76 @@ groups:
         annotations:
           summary: "Retention policy {{ $labels.policy }} has not completed for 3 days"
           description: "Check that the retention worker runs and that no replay job keeps deferring telemetry retention (status 'deferred')."
+
+  - name: fleetpulse-intelligence
+    rules:
+      - alert: FleetPulseIntelligenceNotEvaluating
+        # The evaluation worker consumes GPS but the engine applies nothing.
+        expr: |
+          (sum(increase(fleetpulse_consumer_messages_total{consumer="evaluation", outcome="processed"}[15m])) > 100)
+          and on ()
+          (sum(increase(fleetpulse_intelligence_evaluations_total{outcome="applied"}[15m])) or vector(0)) == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "GPS is consumed but no shipment intelligence is computed"
+          description: "Check INTELLIGENCE_ENABLED on the evaluation worker and its logs. See docs/runbooks.md (Runbook: ETA calculation failing)."
+
+      - alert: FleetPulseIntelligenceEvaluationSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(fleetpulse_intelligence_evaluation_seconds_bucket[10m]))) > 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Intelligence evaluation p95 is above 500 ms"
+          description: "Slow evaluations become evaluation consumer lag. Look for row-lock contention and database latency. See docs/runbooks.md (Runbook: Intelligence consumer lag)."
+
+      - alert: FleetPulseImplausibleGpsSpike
+        expr: |
+          sum(rate(fleetpulse_intelligence_evaluations_total{outcome="implausible"}[15m]))
+          / clamp_min(sum(rate(fleetpulse_intelligence_evaluations_total[15m])), 1e-9) > 0.05
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of GPS fixes are rejected as impossible jumps"
+          description: "Devices are reporting teleporting positions (bad fixes, clock problems or spoofing). See docs/runbooks.md (Runbook: Stale or implausible GPS)."
+
+      - alert: FleetPulseTripDetectionSilent
+        expr: |
+          (sum(increase(fleetpulse_intelligence_evaluations_total{outcome="applied"}[2h])) > 5000)
+          and on ()
+          (sum(increase(fleetpulse_intelligence_events_total{type=~"vehicle.trip_.*"}[2h])) or vector(0)) == 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Thousands of fixes, but no trip started or completed in two hours"
+          description: "Trip detection may be misconfigured (INTELLIGENCE_MOVING_SPEED_KMPH, INTELLIGENCE_STATIONARY_RADIUS_METERS). See docs/runbooks.md (Runbook: Trip detection malfunction)."
+
+      - alert: FleetPulseDeviationAlertStorm
+        expr: sum(increase(fleetpulse_alerts_created_total{type="ROUTE_DEVIATION"}[15m])) > 50
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 50 route deviation alerts in 15 minutes"
+          description: "Usually a route plan problem (wrong revision assigned, coarse geometry) or a threshold that is too tight. See docs/runbooks.md (Runbook: Excessive deviation alerts)."
+
+      - alert: FleetPulseSevereDelaysSurging
+        expr: sum(increase(fleetpulse_intelligence_delay_transitions_total{status="severely_delayed"}[30m])) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 20 shipments became severely delayed in 30 minutes"
+          description: "A real disruption, stale GPS turning into passed deadlines, or wrong delivery windows. See docs/runbooks.md (Runbook: Alert generation failure / delay surge)."
+
+      - alert: FleetPulseIntelligenceSweepContended
+        expr: sum(increase(fleetpulse_intelligence_sweep_shipments_total{result="skipped_locked"}[30m])) > 100
+        for: 30m
+        labels: { severity: info }
+        annotations:
+          summary: "The intelligence sweep keeps skipping locked shipments"
+          description: "The evaluation worker holds shipment rows for long transactions; quiet shipments are re-evaluated late. See docs/runbooks.md (Runbook: Intelligence consumer lag)."
+
+      - alert: FleetPulseEtaAccuracyDegraded
+        expr: histogram_quantile(0.9, sum by (le) (rate(fleetpulse_intelligence_eta_error_seconds_bucket[6h]))) > 3600
+        for: 1h
+        labels: { severity: info }
+        annotations:
+          summary: "90% of delivered shipments' last ETA is off by more than an hour"
+          description: "Review planning speed and route plans (straight-line fallbacks under-estimate road distance). See docs/runbooks.md (Runbook: ETA calculation failing)."

@@ -1,4 +1,4 @@
-"""Standalone evaluation worker: geofences and route deviation.
+"""Standalone evaluation worker: geofences, route deviation and shipment intelligence.
 
 Run it with::
 
@@ -37,14 +37,19 @@ from app.infrastructure.database import (
     ensure_database_ready,
 )
 from app.infrastructure.kafka_consumer import KafkaDeadLetterPublisher, KafkaGpsConsumer
+from app.infrastructure.kafka_security import kafka_security_problem
+from app.infrastructure.kafka_topics import dlq_topic_policy, gps_topic_policy
 from app.services.dlq_registry import DlqMessageRegistry
 from app.services.evaluation_handler import EvaluationGpsEventHandler
+from app.services.event_time import policy_from_settings
 from app.services.geofence_evaluation import GeofenceEvaluator
 from app.services.gps_consumer import (
     GpsConsumerError,
     GpsConsumerService,
     NoopEventDeduplicator,
 )
+from app.services.intelligence.config import IntelligenceConfig
+from app.services.intelligence.engine import IntelligenceEngine
 from app.services.route_deviation import RouteDeviationConfig, RouteDeviationEvaluator
 from app.workers.runtime import WorkerObservability, install_shutdown_handlers
 
@@ -85,8 +90,13 @@ def build_worker(settings: Settings) -> EvaluationResources:
         cache_ttl_seconds=settings.evaluation_cache_ttl_seconds,
     )
     handler = EvaluationGpsEventHandler(
-        GeofenceEvaluator(session_factory, cache_ttl_seconds=settings.evaluation_cache_ttl_seconds),
+        GeofenceEvaluator(
+            session_factory,
+            cache_ttl_seconds=settings.evaluation_cache_ttl_seconds,
+            max_future_skew_seconds=settings.gps_max_future_skew_seconds,
+        ),
         deviations,
+        IntelligenceEngine(session_factory, IntelligenceConfig.from_settings(settings)),
     )
     registry = (
         DlqMessageRegistry(
@@ -96,6 +106,8 @@ def build_worker(settings: Settings) -> EvaluationResources:
         if settings.dlq_registry_enabled
         else None
     )
+    # One security posture for the consumer, the DLQ producer and topic admin.
+    security = settings.kafka_security()
     dead_letters = KafkaDeadLetterPublisher(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         topic=settings.kafka_evaluation_dlq_topic,
@@ -105,6 +117,8 @@ def build_worker(settings: Settings) -> EvaluationResources:
         registry=registry,
         consumer_name=ROLE,
         consumer_group=settings.kafka_evaluation_consumer_group_id,
+        security=security,
+        topic_policy=dlq_topic_policy(settings),
     )
     service = GpsConsumerService(
         handler=handler,
@@ -116,6 +130,7 @@ def build_worker(settings: Settings) -> EvaluationResources:
         retry_delay_seconds=settings.kafka_retry_delay_seconds,
         consumer_name=ROLE,
         consumer_group=settings.kafka_evaluation_consumer_group_id,
+        event_time_policy=policy_from_settings(settings),
     )
     consumer = KafkaGpsConsumer(
         bootstrap_servers=settings.kafka_bootstrap_servers,
@@ -125,6 +140,8 @@ def build_worker(settings: Settings) -> EvaluationResources:
         replication_factor=settings.kafka_gps_replication_factor,
         poll_timeout_seconds=settings.kafka_consumer_poll_timeout_seconds,
         service=service,
+        security=security,
+        topic_policy=gps_topic_policy(settings),
         client_id=CLIENT_ID,
         consumer_name=ROLE,
     )
@@ -214,6 +231,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not settings.kafka_enabled:
         logger.error("KAFKA_ENABLED=false: the evaluation worker requires Kafka")
+        return EXIT_FAILED
+    if (problem := kafka_security_problem(settings)) is not None:
+        logger.error("%s", problem)
         return EXIT_FAILED
     try:
         return asyncio.run(_run(args, settings))

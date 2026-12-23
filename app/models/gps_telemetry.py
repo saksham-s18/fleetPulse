@@ -49,6 +49,14 @@ class GpsTelemetry(Base):
             "heading IS NULL OR (heading >= 0 AND heading <= 360)",
             name="heading_range",
         ),
+        # Event-time integrity ceiling (app.services.event_time). The migration
+        # adds it NOT VALID so legacy rows stay until remediation quarantines
+        # them; ``--validate-constraint`` then validates it. The configured
+        # skew (default 300 s) is enforced by the application, never above this.
+        CheckConstraint(
+            "recorded_at <= received_at + interval '1 hour'",
+            name="recorded_at_not_future",
+        ),
         # Newest-first vehicle history. PostgreSQL can also scan this index
         # backwards, but the explicit DESC ordering documents the access path.
         Index(

@@ -34,6 +34,8 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, OffsetAndMetadata, Topi
 from aiokafka.errors import CommitFailedError, IllegalStateError, KafkaError
 
 from app.infrastructure.kafka import ensure_topic
+from app.infrastructure.kafka_security import PLAINTEXT, KafkaSecurity
+from app.infrastructure.kafka_topics import UNMANAGED, TopicPolicy
 from app.observability.metrics import CONSUMER_LAG, DLQ_REGISTRY_DEGRADED
 from app.observability.tracing import (
     SpanKind,
@@ -74,6 +76,8 @@ class KafkaGpsConsumer:
         client_id: str = DEFAULT_CLIENT_ID,
         consumer_name: str = "gps",
         lag_interval_seconds: float = DEFAULT_LAG_INTERVAL_SECONDS,
+        security: KafkaSecurity | None = None,
+        topic_policy: TopicPolicy | None = None,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -104,9 +108,12 @@ class KafkaGpsConsumer:
         self._closed = False
         self._consumer_started = False
         self._assignment: frozenset[TopicPartition] = frozenset()
+        self._security = security or PLAINTEXT
+        self._topic_policy = topic_policy or UNMANAGED
         self._consumer = AIOKafkaConsumer(
             topic,
             bootstrap_servers=bootstrap_servers,
+            **self._security.client_kwargs(),
             client_id=client_id,
             group_id=group_id,
             enable_auto_commit=False,
@@ -135,9 +142,11 @@ class KafkaGpsConsumer:
                 topic=self._topic,
                 partitions=self._partitions,
                 replication_factor=self._replication_factor,
+                security=self._security,
+                policy=self._topic_policy,
             )
         except (TimeoutError, KafkaError, OSError) as exc:
-            raise GpsConsumerError("GPS topic could not be created") from exc
+            raise GpsConsumerError("GPS topic could not be created or verified") from exc
 
         try:
             await self._consumer.start()
@@ -329,6 +338,8 @@ class KafkaDeadLetterPublisher:
         registry: DlqRegistrar | None = None,
         consumer_name: str = "gps",
         consumer_group: str | None = None,
+        security: KafkaSecurity | None = None,
+        topic_policy: TopicPolicy | None = None,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -354,9 +365,12 @@ class KafkaDeadLetterPublisher:
         self._started = False
         self._closed = False
         self._producer_started = False
+        self._security = security or PLAINTEXT
+        self._topic_policy = topic_policy or UNMANAGED
         self._producer = AIOKafkaProducer(
             bootstrap_servers=bootstrap_servers,
             client_id="fleetpulse-gps-dlq-producer",
+            **self._security.client_kwargs(),
             acks="all",
             enable_idempotence=True,
             request_timeout_ms=int(delivery_timeout_seconds * 1000),
@@ -377,9 +391,13 @@ class KafkaDeadLetterPublisher:
                 topic=self._topic,
                 partitions=self._partitions,
                 replication_factor=self._replication_factor,
+                security=self._security,
+                policy=self._topic_policy,
             )
         except (TimeoutError, KafkaError, OSError) as exc:
-            raise DeadLetterPublishError("dead-letter topic could not be created") from exc
+            raise DeadLetterPublishError(
+                "dead-letter topic could not be created or verified"
+            ) from exc
 
         try:
             await self._producer.start()
@@ -529,6 +547,9 @@ class KafkaDeadLetterPublisher:
             ),
             "replay_id": str(record.replay_id) if record.replay_id else None,
             "trace_parent": record.trace_parent,
+            "original_ingested_at": (
+                record.ingested_at.isoformat() if record.ingested_at is not None else None
+            ),
             "payload": payload,
             "payload_encoding": payload_encoding,
             "error": {

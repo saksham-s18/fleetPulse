@@ -1,5 +1,6 @@
 """Shipment business logic and status transitions."""
 
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -10,8 +11,14 @@ from app.models.enums import ShipmentStatus
 from app.models.shipment import Shipment
 from app.repositories.shipment import ShipmentRepository
 from app.schemas.common import Location, Page
-from app.schemas.shipment import ShipmentCreate, ShipmentRead, ShipmentUpdate
+from app.schemas.shipment import (
+    ShipmentCreate,
+    ShipmentRead,
+    ShipmentUpdate,
+    validate_delivery_window,
+)
 from app.services.audit import AuditAction, AuditService
+from app.services.intelligence.lifecycle import close_shipment_intelligence
 from app.services.pagination import build_page
 from app.services.shipment_transitions import validate_transition
 from app.services.transactions import commit_session
@@ -34,6 +41,8 @@ class ShipmentService:
             destination=_location_dict(data.destination),
             status=ShipmentStatus.CREATED,
             expected_delivery_at=data.expected_delivery_at,
+            earliest_delivery_at=data.earliest_delivery_at,
+            latest_delivery_at=data.latest_delivery_at,
         )
         self._shipments.add(shipment)
         self._audit.record(
@@ -83,6 +92,19 @@ class ShipmentService:
         if "destination" in changes and data.destination is not None:
             changes["destination"] = _location_dict(data.destination)
 
+        window = {
+            name: changes.get(name, getattr(shipment, name))
+            for name in ("earliest_delivery_at", "expected_delivery_at", "latest_delivery_at")
+        }
+        try:
+            validate_delivery_window(
+                window["earliest_delivery_at"],
+                window["expected_delivery_at"],
+                window["latest_delivery_at"],
+            )
+        except ValueError as exc:
+            raise BadRequestError(str(exc)) from exc
+
         for field, value in changes.items():
             setattr(shipment, field, value)
 
@@ -107,6 +129,16 @@ class ShipmentService:
 
         validate_transition(shipment.status, status)
         shipment.status = status
+        if status is ShipmentStatus.DELIVERED:
+            shipment.delivered_at = datetime.now(UTC)
+        if status in (ShipmentStatus.DELIVERED, ShipmentStatus.CANCELLED):
+            # Same transaction: the delay status and alerts close with the shipment.
+            await close_shipment_intelligence(
+                self._session,
+                shipment,
+                now=datetime.now(UTC),
+                correlation_id=f"shipment-status:{shipment.id}:{status.value}",
+            )
         self._audit.record(
             AuditAction.SHIPMENT_STATUS,
             resource_type="shipment",

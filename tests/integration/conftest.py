@@ -23,6 +23,7 @@ from app.schemas.live_location import LiveLocationWrite, LocationUpdateOutcome
 from tests.gps_publisher_fakes import RecordingGpsEventPublisher
 from tests.integration.db_helpers import SeedRows
 from tests.integration.geo_support import GeoTracker
+from tests.integration.intelligence_support import IntelTracker
 from tests.integration.replay_support import ApplyProbe, JobTracker
 
 
@@ -143,6 +144,18 @@ async def geo(
 ) -> AsyncIterator[GeoTracker]:
     """Create vehicles/geofences for a test and delete their alerts and geofences afterwards."""
     tracker = GeoTracker(db_session_factory)
+    try:
+        yield tracker
+    finally:
+        await tracker.cleanup()
+
+
+@pytest_asyncio.fixture
+async def intel(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[IntelTracker]:
+    """Create intelligence test data and delete it (and everything derived) afterwards."""
+    tracker = IntelTracker(db_session_factory)
     try:
         yield tracker
     finally:

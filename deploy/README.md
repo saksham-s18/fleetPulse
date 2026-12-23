@@ -45,8 +45,8 @@ docker build -t fleetpulse:<tag> .
 | --- | --- | --- | --- |
 | `api` | `uvicorn app.main:app --port 8000` | PostgreSQL, Kafka (producer), Redis | Stateless, N replicas, PDB |
 | `gps-worker` | `python -m app.workers.gps_worker` | Kafka group `fleetpulse-gps-processors`, PostgreSQL, Redis | Kafka consumer group, KEDA-eligible |
-| `evaluation-worker` | `python -m app.workers.evaluation_worker` | Kafka group `fleetpulse-evaluation`, PostgreSQL | Kafka consumer group, KEDA-eligible |
-| `alert-monitor` | `python -m app.workers.alert_monitor` | PostgreSQL | **Singleton** (0/1 replica, `Recreate`) |
+| `evaluation-worker` | `python -m app.workers.evaluation_worker` (geofences, route deviation, shipment intelligence) | Kafka group `fleetpulse-evaluation`, PostgreSQL | Kafka consumer group, KEDA-eligible |
+| `alert-monitor` | `python -m app.workers.alert_monitor` (inactivity, intelligence sweep) | PostgreSQL | **Singleton** (0/1 replica, `Recreate`) |
 | `replay-worker` | `python -m app.workers.replay_worker` | PostgreSQL, Redis | Lease-based job runner, N replicas safe |
 | `dlq-replay-worker` | `python -m app.workers.dlq_replay_worker` | PostgreSQL, Kafka (producer) | Lease-based job runner, N replicas safe |
 | `retention-worker` | `python -m app.workers.retention_worker` | PostgreSQL | **Singleton**, disabled by default |
@@ -164,9 +164,25 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
 * Tracing (`tracing.enabled`, default false) sets `TRACING_ENABLED`,
   `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER_RATIO`, and a per-component
   `OTEL_SERVICE_NAME` (`fleetpulse-api`, `fleetpulse-gps-worker`, ...).
+* Shipment intelligence: `config.INTELLIGENCE_ENABLED` (evaluation worker)
+  and `config.INTELLIGENCE_SWEEP_ENABLED` (alert monitor) default to
+  `"true"`. Set both to `"false"` to roll the code out dark, after the
+  migration. Tuning thresholds default in the application. Add
+  `INTELLIGENCE_*` overrides under `config` so that every pod sees the same
+  values. See [`docs/intelligence.md`](../docs/intelligence.md).
 * Retention: `retention.enabled` -> `RETENTION_ENABLED` (default false);
   `retention.config` takes `RETENTION_*` overrides; `retentionWorker.enabled`
   (default false) deploys the worker.
+* Device identity: per-device credentials are application data (rows in
+  `device_credentials`, issued through the API by a `fleet_admin`), not chart
+  secrets; nothing device-specific belongs in Helm values or Kubernetes
+  Secrets. `config.GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS` is `"false"` by
+  default and `"true"` in the staging and production values, where only
+  devices may report GPS (the `INTERNAL_SERVICE_TOKEN` then keeps only
+  `vehicle:read`). Enrol every device before switching it on for an existing
+  fleet, or its GPS is refused with `403`. Device rate limits, the failed-auth
+  budget and the duplicate guard live in Redis, so they are shared by all API
+  replicas; if Redis is unreachable they fall back to per-pod budgets.
 
 ### Probes
 
@@ -196,6 +212,123 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
 * Container: `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`,
   `readOnlyRootFilesystem: true`, `privileged: false`; `/tmp` is a 64 Mi `emptyDir`.
 * These settings satisfy the Pod Security Standards `restricted` profile.
+
+### Client addresses behind an ingress (required before go-live)
+
+The API is started with `--no-proxy-headers` and trusts no proxy by default.
+
+- **Set `config.TRUSTED_PROXY_CIDRS` to the source range of your ingress
+  controller or load balancer.** You can find it from:
+  - the ingress controller pods' CIDR
+  - the load balancer's subnet
+  - your CNI documentation
+
+  The chart deliberately ships no value, because the right range depends on
+  your cluster.
+- `*`, `0.0.0.0/0` and `::/0` are refused at start-up.
+- **If it is left empty,** every client appears to come from the ingress
+  address. Login and device-auth failure limits are then shared by all
+  clients, so one attacker can lock everyone out for the window.
+- **If it is set too wide,** clients can forge `X-Forwarded-For` and evade
+  per-IP limits.
+
+Verify it after deploying. Log in from two different networks, then check
+that the audit events record two different `ip` values.
+
+### Rate-limit fallback sizing
+
+The chart sets `RATE_LIMIT_FALLBACK_REPLICAS` to `api.replicaCount` plus the
+rolling-update `maxSurge`, with percentages rounded up. Each API pod
+enforces `limit / RATE_LIMIT_FALLBACK_REPLICAS` while Redis is unreachable.
+
+If KEDA or an HPA can scale the API above that number, set
+`config.RATE_LIMIT_FALLBACK_REPLICAS` to the autoscaler's maximum.
+
+See `docs/runbooks.md` for the Redis outage procedure.
+
+### Kafka security
+
+`kafka.security` configures every Kafka client of the API, `gps-worker`,
+`evaluation-worker` and `dlq-replay-worker`. Other components (alert monitor,
+replay worker, retention worker, migrations) receive no Kafka credentials or
+certificates.
+
+* Non-secret settings (protocol, mechanism, literal username, TLS options) go
+  to the ConfigMap. The SASL password, an optional username key and an
+  optional client-key password come **only** from Secrets
+  (`kafka.security.sasl.existingSecret`, `tls.keyPasswordSecret`) through
+  `secretKeyRef`; a missing key stops the pod with `CreateContainerConfigError`.
+  `KAFKA_SASL_PASSWORD` and `KAFKA_SSL_KEY_PASSWORD` are rejected in `config:`.
+* TLS material (`kafka.security.tls.existingSecret`: CA, optional client
+  certificate and key) is mounted read-only (mode 0440) at
+  `/etc/fleetpulse/kafka-tls`.
+* Render-time validation mirrors the application: PLAINTEXT is refused in
+  staging/production unless `kafka.security.allowPlaintext: true`; SASL needs a
+  mechanism, a Secret and a username; PLAIN over SASL_PLAINTEXT, a disabled
+  hostname check in staging/production, settings for a protocol that ignores
+  them, `minInsyncReplicas > gpsReplicationFactor` and too-short retention all
+  fail the render.
+* staging/production values use `SASL_SSL` + `SCRAM-SHA-512` with Secret
+  `fleetpulse-kafka-user` (key `password`) and CA Secret
+  `fleetpulse-kafka-cluster-ca` (key `ca.crt`), port 9093, replication 3 and
+  `minInsyncReplicas: 2`. Both use `topicConfigMode: verify`: runtime pods only
+  describe their topics and stop on any difference.
+* **Topic provisioning** (`kafka.topicProvisioning.enabled`, on in staging and
+  production): a pre-install/pre-upgrade hook Job (after migrations) runs
+  `python -m app.workers.kafka_topic_admin apply` as a separate topic-admin
+  principal (Secret `fleetpulse-kafka-topic-admin`, user
+  `fleetpulse-topic-admin`; it must differ from the runtime user). It creates
+  missing topics and applies safe changes. A data-loss change (shorter
+  retention, lower `min.insync.replicas`) fails the Job with exit 3 and stops
+  the release before any Deployment changes, unless the topic is listed in
+  `kafka.topicProvisioning.approveDataLoss` for that one upgrade. Run
+  `kafka_topic_admin plan` first to see what would change. Like the migrations
+  Job, it loads the application Secret (settings validation needs
+  `AUTH_JWT_SECRET`) but uses only Kafka.
+* **ACLs**: `python -m app.workers.kafka_topic_admin acls --role <role>
+  --principal User:<name> [--format strimzi]` prints the exact least-privilege
+  ACLs per role (api, gps-worker, evaluation-worker, dlq-replay-worker,
+  topic-admin, keda); see the README, "Least-privilege ACLs".
+* **One principal per component**: `api`, `gpsWorker`, `evaluationWorker` and
+  `dlqReplayWorker` accept `kafkaSasl` (username or usernameKey, existingSecret,
+  passwordKey). The component then authenticates as its own principal and holds
+  only its role's ACLs; without it, it uses `kafka.security.sasl`. Staging and
+  production values use `fleetpulse-api`, `fleetpulse-gps-worker`,
+  `fleetpulse-evaluation-worker`, `fleetpulse-dlq-replay-worker` (one Secret
+  each, key `password`) plus `fleetpulse-keda` for KEDA and
+  `fleetpulse-topic-admin` for provisioning. `kafka.security.sasl`
+  (`fleetpulse-kafka-user`) remains the fallback identity. With Strimzi, the `KafkaUser` Secret and the
+  `<cluster>-cluster-ca-cert` Secret live in the Kafka namespace: copy them into
+  the release namespace (External Secrets, a reflector, or your secret manager).
+
+#### Kafka credential and certificate rotation
+
+The application reads the password and TLS files **when a Kafka client is
+created**, i.e. at process start. Rotated values are not picked up by running
+pods, so every rotation ends with a rollout. Set
+`kafka.security.rotationToken` to a new value (e.g. the date) and `helm
+upgrade`: the pod annotation `fleetpulse.io/kafka-credentials-rotation`
+changes and every Kafka component rolls. Without a release change, `kubectl
+rollout restart deployment -l app.kubernetes.io/instance=<release>` works too.
+
+* **SASL password (SCRAM).** Zero-downtime rotation uses a second user:
+  1. create user B with the same ACLs; 2. update the Secret with B's username
+  (`usernameKey`, or change `kafka.security.sasl.username`) and password;
+  3. roll the pods (rotation token); 4. once no client authenticates as A
+  (broker metrics or logs), delete A. Changing A's password in place breaks
+  running pods' **re-authentication** and new connections until they roll, so
+  only do that inside a maintenance window. Strimzi `KafkaUser` regenerates its
+  Secret when the password changes, after which step 3 is required.
+* **Broker CA.** Publish a bundle containing the old and the new CA in the CA
+  Secret, roll the pods, then switch the brokers to certificates from the new
+  CA, then remove the old CA from the bundle and roll again. Never remove the
+  old CA before the brokers stop serving its certificates.
+* **Client certificate (mTLS).** Issue the new certificate from a CA the
+  brokers already trust, update the TLS Secret, roll the pods. Keep the old
+  certificate valid until the rollout completes.
+* Verify after each step: pods Ready, `fleetpulse_kafka_topic_checks_total`
+  incrementing with `created`/`unchanged`, no `KafkaConnectionError` or
+  `SaslAuthenticationFailed` in the logs, consumer lag draining.
 
 ### Prometheus scraping
 
@@ -292,8 +425,25 @@ window, because each scale event rebalances the group. `pollingInterval`
 metric every HPA sync period, ~15 s, and applies `behavior`): `pollingInterval`
 only matters with `keda.useCachedMetrics: true` (lag cached per interval, less
 broker load), and `cooldownPeriod` only for scale-to-zero. KEDA 2.21's
-admission webhook prints warnings saying exactly that; they are harmless. For SASL/TLS brokers set
-`keda.authenticationRef` to a `TriggerAuthentication`. `keda.bootstrapServers`
+admission webhook prints warnings saying exactly that; they are harmless.
+
+SASL/TLS brokers: when `kafka.security.protocol` is not `PLAINTEXT` and
+`keda.authenticationRef` is empty, the chart renders a `TriggerAuthentication`
+(`<release>-kafka-keda`) that reads the same Secrets as the workers (SASL
+password, optional username key, CA, client certificate/key) and adds `sasl`
+(`scram_sha512`, `scram_sha256` or `plaintext` for PLAIN) and `tls: enable` to
+the trigger. KEDA reads a username only from a Secret, so a literal
+`kafka.security.sasl.username` is written to `<release>-kafka-keda-username`
+(the username is not secret). Give KEDA its own least-privilege principal with
+`keda.sasl.existingSecret` + `keda.sasl.username` (role `keda`: Describe on the
+topic and both groups); otherwise it reuses `kafka.security.sasl`. KEDA's own
+TLS settings (minimum version) are KEDA's defaults, not the application's; it
+verifies the certificate and hostname. Verified against KEDA 2.21.1 in Kind by
+`deploy/kind/scripts/verify-keda-sasl.sh`. Set
+`keda.authenticationRef` to use your own `TriggerAuthentication` instead. The
+KEDA operator connects from its own namespace: allow that in the brokers'
+NetworkPolicies and ACLs (Describe on the topic and consumer groups).
+`keda.bootstrapServers`
 overrides the broker address KEDA's operator uses (it runs in its own
 namespace; use a fully-qualified name).
 
@@ -312,6 +462,9 @@ driven by PostgreSQL job rows, not Kafka lag; scale them manually with
 | API replicas | 1 | 2 (spread) | 3 (spread, PDB) |
 | KEDA | off | off | values ready (min 2 / max 6 with 6 partitions); enable when KEDA is installed |
 | Egress policies | off | on | on (example CIDRs: replace) |
+| Kafka security | PLAINTEXT | SASL_SSL / SCRAM-SHA-512 (port 9093) | SASL_SSL / SCRAM-SHA-512 (port 9093) |
+| Kafka replication / min ISR | 1 / 1 | 3 / 2 | 3 / 2 |
+| Topic config mode | reconcile | reconcile | verify |
 
 Replace every `example` host and CIDR in the staging/production files before
 use, and keep `kafka.gpsPartitions` equal to the real topic partition count.
@@ -391,6 +544,10 @@ helm template fleetpulse deploy/helm/fleetpulse -f <values file> [--set keda.ena
   | kubeconform -strict -summary -kubernetes-version 1.33.0 \
       -schema-location default \
       -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+# Unsafe values (PLAINTEXT in production, missing Secrets, min ISR > RF, ...)
+# must fail to render. `helm lint` reports template `fail` calls only as [INFO]
+# and still passes, so CI renders instead:
+bash deploy/helm/check-render-failures.sh [helm-binary]
 # The partition guard:
 helm template x deploy/helm/fleetpulse --set keda.enabled=true --set gpsWorker.keda.maxReplicaCount=4
 # -> Error: gpsWorker.keda.maxReplicaCount (4) exceeds kafka.gpsPartitions (3) ...

@@ -30,7 +30,7 @@ from tests.integration.db_helpers import (
 
 pytestmark = pytest.mark.integration
 
-BASE = datetime(2099, 2, 1, 12, 0, tzinfo=UTC)
+BASE = datetime(2001, 2, 1, 12, 0, tzinfo=UTC)
 
 
 async def list_batch(

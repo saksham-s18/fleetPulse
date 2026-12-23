@@ -75,6 +75,20 @@ class Alert(Base):
             unique=True,
             postgresql_where=text("type = 'ROUTE_DEVIATION' AND status <> 'resolved'"),
         ),
+        # One unresolved delay alert per shipment (severity follows the delay).
+        Index(
+            "uq_alerts_unresolved_shipment_delay",
+            "shipment_id",
+            unique=True,
+            postgresql_where=text("type = 'SHIPMENT_DELAY' AND status <> 'resolved'"),
+        ),
+        # One unresolved prolonged-stop alert per vehicle.
+        Index(
+            "uq_alerts_unresolved_prolonged_stop",
+            "vehicle_id",
+            unique=True,
+            postgresql_where=text("type = 'PROLONGED_STOP' AND status <> 'resolved'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

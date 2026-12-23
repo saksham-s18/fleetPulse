@@ -10,6 +10,7 @@ Nothing here ever deletes the active or the registered shadow namespace.
 """
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -19,6 +20,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.repositories.live_location import LiveLocationKeys, validate_namespace
+from app.services.event_time import configured_policy
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +28,7 @@ _SCAN_COUNT = 500
 _DELETE_BATCH = 500
 _VERIFY_BATCH = 200
 _SAMPLE_LIMIT = 10
-_FIELDS = ["recorded_at_ms", "event_id"]
+_FIELDS = ["recorded_at_ms", "event_id", "received_at_ms"]
 
 
 class ProjectionError(Exception):
@@ -90,6 +92,9 @@ class VerificationResult:
     missing: int = 0
     orphaned: int = 0
     regressed: int = 0
+    #: Active entries that violate the event-time rule. They are not a
+    #: reference a rebuilt projection must match, so they never fail it.
+    poisoned: int = 0
     samples: list[str] = field(default_factory=list)
 
     @property
@@ -100,9 +105,20 @@ class VerificationResult:
 class ProjectionRepository:
     """Pointer and namespace operations for one key prefix."""
 
-    def __init__(self, client: Redis, *, prefix: str = "fleetpulse") -> None:
+    def __init__(
+        self,
+        client: Redis,
+        *,
+        prefix: str = "fleetpulse",
+        max_future_skew_seconds: int | None = None,
+    ) -> None:
         self._client = client
         self._keys = LiveLocationKeys(prefix)
+        self._skew_ms = 1000 * (
+            configured_policy().max_future_skew_seconds
+            if max_future_skew_seconds is None
+            else max_future_skew_seconds
+        )
 
     @property
     def prefix(self) -> str:
@@ -273,11 +289,17 @@ class ProjectionRepository:
         except (RedisError, OSError, TimeoutError) as exc:
             raise ProjectionError("verification read failed") from exc
 
+        now_ms = int(time.time() * 1000)
         for index, member in enumerate(members):
             active_row, shadow_row = rows[2 * index], rows[2 * index + 1]
             if active_row[0] is None:
                 continue  # the active hash vanished meanwhile; nothing to compare
             result.checked += 1
+            if self._is_poisoned(active_row, now_ms):
+                # A future-dated entry (legacy, written before event-time
+                # validation) is exactly what a rebuild should replace.
+                result.poisoned += 1
+                continue
             if shadow_row[0] is None:
                 if has_telemetry is not None and not await has_telemetry(UUID(member)):
                     result.orphaned += 1
@@ -290,6 +312,20 @@ class ProjectionRepository:
             ):
                 result.regressed += 1
                 self._sample(result, f"regressed:{member}")
+
+    def _is_poisoned(self, row: list[Any], now_ms: int) -> bool:
+        """Same rule as the live-location Lua guard (``UPDATE_SCRIPT``)."""
+        try:
+            recorded_ms = int(row[0])
+        except (TypeError, ValueError):
+            return False
+        try:
+            received_ms: int | None = int(row[2])
+        except (TypeError, ValueError, IndexError):
+            received_ms = None
+        if received_ms is not None and recorded_ms > received_ms + self._skew_ms:
+            return True
+        return recorded_ms > now_ms + self._skew_ms
 
     @staticmethod
     def _sample(result: VerificationResult, entry: str) -> None:

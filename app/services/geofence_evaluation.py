@@ -29,6 +29,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import DateTime, String, Uuid, literal, select
@@ -47,6 +48,7 @@ from app.observability.metrics import (
 from app.repositories.alert import AlertRepository, NewAlert
 from app.repositories.geofence import GeofenceRepository
 from app.schemas.gps import GpsEvent
+from app.services.event_time import configured_policy, utc_now
 from app.services.geofence_state import (
     EPOCH,
     NIL_EVENT_ID,
@@ -54,6 +56,7 @@ from app.services.geofence_state import (
     SkipReason,
     ZoneSnapshot,
     advance,
+    heal_future_snapshot,
 )
 from app.services.geometry import (
     Point,
@@ -182,9 +185,17 @@ class GeofenceEvaluator:
         *,
         cache_ttl_seconds: float = 5.0,
         cache: GeofenceCache | None = None,
+        max_future_skew_seconds: int | None = None,
+        now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._session_factory = session_factory
         self._cache = cache or GeofenceCache(session_factory, ttl_seconds=cache_ttl_seconds)
+        self._max_future_skew = timedelta(
+            seconds=configured_policy().max_future_skew_seconds
+            if max_future_skew_seconds is None
+            else max_future_skew_seconds
+        )
+        self._now = now
 
     @property
     def cache(self) -> GeofenceCache:
@@ -212,23 +223,40 @@ class GeofenceEvaluator:
             shipment_id: UUID | None = None
             shipment_checked = False
 
+            now = self._now()
             for state in states:
                 definition = by_id[state.geofence_id]
+                snapshot = ZoneSnapshot(
+                    zone_state=state.zone_state,
+                    pending_state=state.pending_state,
+                    pending_since=state.pending_since,
+                    last_recorded_at=state.last_recorded_at,
+                    last_event_id=state.last_event_id,
+                    state_changed_at=state.state_changed_at,
+                )
+                healed = heal_future_snapshot(
+                    snapshot, now=now, max_future_skew=self._max_future_skew
+                )
+                if healed is not None:
+                    # Legacy state poisoned by a future-dated event: recover
+                    # instead of skipping every valid event as out of order.
+                    GEOFENCE_EVALUATIONS.labels("healed").inc()
+                    logger.warning(
+                        "Repaired future-dated geofence state (geofence %s, vehicle %s)",
+                        state.geofence_id,
+                        event.vehicle_id,
+                    )
+                    snapshot = healed
                 outcome = advance(
-                    ZoneSnapshot(
-                        zone_state=state.zone_state,
-                        pending_state=state.pending_state,
-                        pending_since=state.pending_since,
-                        last_recorded_at=state.last_recorded_at,
-                        last_event_id=state.last_event_id,
-                        state_changed_at=state.state_changed_at,
-                    ),
+                    snapshot,
                     inside=definition.contains(point),
                     recorded_at=event.recorded_at,
                     event_id=event.event_id,
                     dwell_seconds=definition.dwell_seconds,
                 )
                 if outcome.skipped is not None:
+                    if healed is not None:
+                        self._store(state, Advance(healed))
                     self._count_skip(result, outcome.skipped)
                     continue
                 result.evaluated += 1

@@ -80,11 +80,28 @@ class InvalidQueryError(FleetPulseError):
     code = "validation_error"
 
 
+class InvalidEventError(FleetPulseError):
+    """A schema-valid event violates a runtime integrity rule (event time, speed).
+
+    Mapped to the same ``422 validation_error`` envelope as schema failures,
+    with the violated rule in ``details``.
+    """
+
+    status_code = 422
+    code = "validation_error"
+
+
 class ConflictError(FleetPulseError):
     """The request conflicts with current state or a uniqueness constraint."""
 
     status_code = 409
     code = "conflict"
+
+
+class EventInFlightError(ConflictError):
+    """The same GPS event is still being published by an earlier request."""
+
+    code = "event_in_flight"
 
 
 class ServiceUnavailableError(FleetPulseError):

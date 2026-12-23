@@ -23,6 +23,8 @@ from app.models import (
     Alert,
     AlertTransition,
     AuditEvent,
+    Route,
+    RouteRevision,
     User,
     UserRole,
     Vehicle,
@@ -605,3 +607,59 @@ async def test_user_service_rejects_duplicate_email(auth_api: AuthHarness) -> No
                     roles=[Role.VIEWER],
                 )
             )
+
+
+async def test_route_plans_and_intelligence_follow_rbac_and_are_audited(
+    auth_api: AuthHarness,
+) -> None:
+    viewer_email = f"{auth_api.prefix}-route-viewer@example.test"
+    await _create_user(auth_api.factory, email=viewer_email, roles=[Role.VIEWER])
+    viewer = auth_api.bearer(await auth_api.token(viewer_email))
+    admin = auth_api.bearer(await auth_api.token(auth_api.admin_email))
+    body = {
+        "name": unique("rbac-route"),
+        "stops": [
+            {"latitude": -50.0, "longitude": 10.0},
+            {"latitude": -50.0, "longitude": 10.2},
+        ],
+    }
+
+    assert (await auth_api.client.get("/api/v1/routes")).status_code == 401
+    denied = await auth_api.client.post("/api/v1/routes", json=body, headers=viewer)
+    assert denied.status_code == 403
+    created = await auth_api.client.post("/api/v1/routes", json=body, headers=admin)
+    assert created.status_code == 201, created.text
+    route_id = UUID(created.json()["id"])
+    try:
+        assert (
+            await auth_api.client.get(f"/api/v1/routes/{route_id}", headers=viewer)
+        ).status_code == 200
+        revise = await auth_api.client.post(
+            f"/api/v1/routes/{route_id}/revisions",
+            json={"stops": body["stops"]},
+            headers=viewer,
+        )
+        assert revise.status_code == 403
+        unknown_shipment = uuid4()
+        assign = await auth_api.client.put(
+            f"/api/v1/shipments/{unknown_shipment}/route",
+            json={"route_id": str(route_id)},
+            headers=viewer,
+        )
+        assert assign.status_code == 403
+        intelligence = await auth_api.client.get(
+            f"/api/v1/shipments/{unknown_shipment}/intelligence", headers=viewer
+        )
+        assert intelligence.status_code == 404  # permitted, the object does not exist
+
+        audited = await _audit_events(auth_api.factory, AuditAction.ROUTE_CREATE)
+        me = await auth_api.client.get("/api/v1/auth/me", headers=admin)
+        assert any(
+            event.resource_id == str(route_id) and event.actor_user_id == UUID(me.json()["id"])
+            for event in audited
+        )
+    finally:
+        async with auth_api.factory() as session:
+            await session.execute(delete(RouteRevision).where(RouteRevision.route_id == route_id))
+            await session.execute(delete(Route).where(Route.id == route_id))
+            await session.commit()

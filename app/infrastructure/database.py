@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import Settings
+from app.observability.metrics import DB_POOL
 
 logger = logging.getLogger(__name__)
 
@@ -37,21 +38,44 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
-def create_engine(settings: Settings) -> AsyncEngine:
+def create_engine(settings: Settings, *, api: bool = False) -> AsyncEngine:
     """Create the application's async engine.
 
     Creating an engine does not open a database connection. The engine should
     be created once per application process and disposed during shutdown.
+
+    ``api=True`` applies the request-path session limits
+    (``API_DB_STATEMENT_TIMEOUT_MS``, ``API_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS``)
+    to every connection; workers keep the server defaults because their batch
+    statements are bounded by their own ``SET LOCAL`` timeouts.
     """
-    return create_async_engine(
+    connect_args: dict[str, object] = {"timeout": settings.db_connect_timeout_seconds}
+    if api:
+        connect_args["server_settings"] = api_server_settings(settings)
+    engine = create_async_engine(
         settings.database_url.get_secret_value(),
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout_seconds,
         pool_recycle=POOL_RECYCLE_SECONDS,
         pool_pre_ping=True,
-        connect_args={"timeout": settings.db_connect_timeout_seconds},
+        connect_args=connect_args,
     )
+    # Exposed as fleetpulse_db_pool_connections{component="api"|"worker"}.
+    DB_POOL.track(
+        "api" if api else "worker",
+        engine.pool,
+        settings.db_pool_size + settings.db_max_overflow,
+    )
+    return engine
+
+
+def api_server_settings(settings: Settings) -> dict[str, str]:
+    """PostgreSQL session parameters for API connections (0 = server default)."""
+    return {
+        "statement_timeout": str(settings.api_db_statement_timeout_ms),
+        "idle_in_transaction_session_timeout": str(settings.api_db_idle_in_transaction_timeout_ms),
+    }
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

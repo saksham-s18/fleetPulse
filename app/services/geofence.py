@@ -82,11 +82,13 @@ class GeofenceService:
             raise NotFoundError("Geofence not found.")
         return geofence
 
-    async def create(self, data: GeofenceCreate) -> GeofenceRead:
+    async def create(
+        self, data: GeofenceCreate, *, geofence_id: UUID | None = None
+    ) -> GeofenceRead:
         if data.vehicle_id is not None:
             await self._require_vehicle(data.vehicle_id)
         geofence = Geofence(
-            id=uuid4(),
+            id=geofence_id or uuid4(),
             name=data.name,
             description=data.description,
             vehicle_id=data.vehicle_id,

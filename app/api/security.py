@@ -15,18 +15,21 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.exceptions import AuthenticationError, AuthorizationError
+from app.core.exceptions import AuthenticationError, AuthorizationError, RateLimitedError
 from app.observability.metrics import AUTHENTICATION_ATTEMPTS, AUTHORIZATION_DECISIONS
 from app.repositories.user import UserRepository
 from app.security.context import actor_scope
+from app.security.device_tokens import parse_device_token
 from app.security.permissions import (
     SERVICE_PERMISSIONS,
     Permission,
     permissions_for_roles,
 )
 from app.security.principal import Principal
+from app.security.rate_limit import FailureLimiter
 from app.security.tokens import TokenError, decode_access_token
 from app.services.audit import AuditAction, AuditService
+from app.services.device_credentials import INVALID_DEVICE_CREDENTIAL, DeviceCredentialService
 from app.services.transactions import commit_session
 
 bearer_scheme = HTTPBearer(auto_error=False, description="JWT access token")
@@ -36,8 +39,15 @@ service_token_scheme = APIKeyHeader(
     description="Internal machine-to-machine token",
 )
 
+device_token_scheme = APIKeyHeader(
+    name="X-Device-Token",
+    auto_error=False,
+    description="Per-device credential (fpd_<key id>.<secret>); GPS ingestion only",
+)
+
 BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)]
 ServiceToken = Annotated[str | None, Depends(service_token_scheme)]
+DeviceToken = Annotated[str | None, Depends(device_token_scheme)]
 
 ALL_PERMISSIONS = frozenset(Permission)
 
@@ -54,6 +64,7 @@ async def get_current_principal(
     request: Request,
     credentials: BearerCredentials,
     service_token: ServiceToken,
+    device_token: DeviceToken,
 ) -> AsyncIterator[Principal]:
     """Resolve the caller, or raise ``AuthenticationError``.
 
@@ -70,7 +81,14 @@ async def get_current_principal(
             yield principal
         return
 
-    if credentials is not None:
+    if device_token is not None:
+        if credentials is not None or service_token is not None:
+            # A device credential is never combined with another identity:
+            # the result would be ambiguous about whose vehicle is reported.
+            AUTHENTICATION_ATTEMPTS.labels("device", "ambiguous_credentials").inc()
+            raise AuthenticationError("Provide exactly one credential.")
+        principal = await _authenticate_device(request, device_token)
+    elif credentials is not None:
         try:
             claims = decode_access_token(credentials.credentials, settings)
         except TokenError:
@@ -109,6 +127,43 @@ async def get_current_principal(
 
 
 CurrentPrincipalDep = Annotated[Principal, Depends(get_current_principal)]
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client is not None else "unknown"
+
+
+async def _authenticate_device(request: Request, raw_token: str) -> Principal:
+    """Verify a device token; failures are rate limited across replicas."""
+    limiter: FailureLimiter = request.app.state.device_auth_limiter
+    parsed = parse_device_token(raw_token.strip())
+    # Failures are counted per (key id, client address): the key id is public,
+    # so keying on it alone would let anyone lock a real device out. The
+    # 256-bit secret is not guessable; this budget bounds load and audit noise.
+    address = _client_address(request)
+    limiter_key = f"key:{parsed.key_id}|addr:{address}" if parsed is not None else f"addr:{address}"
+    retry_after = await limiter.retry_after(limiter_key)
+    if retry_after is not None:
+        AUTHENTICATION_ATTEMPTS.labels("device", "rate_limited").inc()
+        raise RateLimitedError(
+            "Too many failed device authentications. Try again later.",
+            retry_after=retry_after,
+        )
+    if parsed is None:
+        await limiter.record_failure(limiter_key)
+        AUTHENTICATION_ATTEMPTS.labels("device", "malformed").inc()
+        raise AuthenticationError(INVALID_DEVICE_CREDENTIAL)
+    async with _session_factory(request)() as session:
+        try:
+            principal = await DeviceCredentialService(session, app_settings(request)).authenticate(
+                parsed
+            )
+        except AuthenticationError:
+            await limiter.record_failure(limiter_key)
+            AUTHENTICATION_ATTEMPTS.labels("device", "invalid_token").inc()
+            raise
+    AUTHENTICATION_ATTEMPTS.labels("device", "success").inc()
+    return principal
 
 
 def _session_factory(request: Request) -> async_sessionmaker[AsyncSession]:

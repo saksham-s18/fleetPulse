@@ -18,7 +18,9 @@ from aiokafka.errors import KafkaError, TopicAlreadyExistsError
 from app.core.context import correlation_scope
 from app.infrastructure.kafka import KafkaGpsEventPublisher
 from app.schemas.gps import GpsEvent
+from app.services.event_time import parse_ingested_at
 from app.services.gps_publisher import GpsPublishError
+from tests.kafka_admin_fake import FakeAdmin
 
 
 def make_event(**overrides: object) -> GpsEvent:
@@ -73,44 +75,12 @@ class FakeProducer:
         self.sent.append({"topic": topic, "value": value, "key": key, "headers": headers})
 
 
-class FakeAdmin:
-    """Pretend to administer topics on an imaginary broker."""
-
-    instances: ClassVar[list["FakeAdmin"]] = []
-    existing_topics: ClassVar[set[str]] = set()
-    create_error: ClassVar[BaseException | None] = None
-
-    def __init__(self, **kwargs: object) -> None:
-        self.kwargs = kwargs
-        self.started = False
-        self.closed = False
-        self.created: list[object] = []
-        FakeAdmin.instances.append(self)
-
-    async def start(self) -> None:
-        self.started = True
-
-    async def close(self) -> None:
-        self.closed = True
-
-    async def list_topics(self) -> list[str]:
-        return sorted(FakeAdmin.existing_topics)
-
-    async def create_topics(self, new_topics: list[object], **kwargs: object) -> None:
-        del kwargs
-        if FakeAdmin.create_error is not None:
-            raise FakeAdmin.create_error
-        self.created.extend(new_topics)
-
-
 @pytest.fixture(autouse=True)
 def fake_kafka(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     FakeProducer.instances.clear()
-    FakeAdmin.instances.clear()
-    FakeAdmin.existing_topics = set()
-    FakeAdmin.create_error = None
+    FakeAdmin.reset()
     monkeypatch.setattr("app.infrastructure.kafka.AIOKafkaProducer", FakeProducer)
-    monkeypatch.setattr("app.infrastructure.kafka.AIOKafkaAdminClient", FakeAdmin)
+    monkeypatch.setattr("app.infrastructure.kafka_topics.AIOKafkaAdminClient", FakeAdmin)
     return SimpleNamespace(producer=FakeProducer, admin=FakeAdmin)
 
 
@@ -175,7 +145,7 @@ async def test_start_creates_topic_with_configured_shape(fake_kafka: SimpleNames
 
 @pytest.mark.asyncio
 async def test_start_skips_topic_creation_when_topic_exists(fake_kafka: SimpleNamespace) -> None:
-    FakeAdmin.existing_topics.add("gps.events")
+    FakeAdmin.existing_topics["gps.events"] = (3, 1)
 
     publisher = make_publisher()
     await publisher.start()
@@ -288,21 +258,34 @@ async def test_publish_carries_the_bound_correlation_id_as_a_header(
         await publisher.publish(event)
 
     sent = fake_kafka.producer.instances[0].sent[0]
-    assert sent["headers"] == [("x-correlation-id", b"req-42")]
+    assert sent["headers"][0] == ("x-correlation-id", b"req-42")
+    assert [name for name, _ in sent["headers"]] == [
+        "x-correlation-id",
+        "x-fleetpulse-ingested-at",
+    ]
     # The event contract is untouched: the id is a header, not a payload field.
     assert "correlation" not in json.loads(sent["value"])
 
 
 @pytest.mark.asyncio
-async def test_publish_without_a_correlation_id_sends_no_headers(
+async def test_publish_without_a_correlation_id_sends_only_the_ingestion_time(
     fake_kafka: SimpleNamespace,
 ) -> None:
     publisher = make_publisher()
     await publisher.start()
 
+    before = datetime.now(UTC)
     await publisher.publish(make_event())
+    after = datetime.now(UTC)
 
-    assert fake_kafka.producer.instances[0].sent[0]["headers"] is None
+    headers = fake_kafka.producer.instances[0].sent[0]["headers"]
+    assert [name for name, _ in headers] == ["x-fleetpulse-ingested-at"]
+    # The trusted server ingestion time (app.services.event_time): UTC, aware,
+    # taken by the API at publication, never from the payload.
+    stamped = parse_ingested_at(headers[0][1])
+    assert stamped is not None
+    assert before <= stamped <= after
+    assert "ingested" not in json.loads(fake_kafka.producer.instances[0].sent[0]["value"])
 
 
 @pytest.mark.asyncio

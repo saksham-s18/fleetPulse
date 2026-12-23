@@ -230,3 +230,32 @@ def distance_to_segment_meters(point: Point, start: Point, end: Point) -> float:
     if along_track > angular_start_end:  # beyond the end
         return haversine_meters(point, end)
     return abs(cross_track) * EARTH_RADIUS_METERS
+
+
+def project_to_segment(point: Point, start: Point, end: Point) -> tuple[float, float]:
+    """Project ``point`` onto the great-circle segment ``start``-``end``.
+
+    Returns ``(distance_meters, along_meters)``: the shortest distance from the
+    point to the segment (the same value as :func:`distance_to_segment_meters`)
+    and how far along the segment, from ``start``, the closest point lies
+    (``0`` behind the start, the segment length beyond the end).
+    """
+    length = haversine_meters(start, end)
+    if length == 0.0:
+        return haversine_meters(point, start), 0.0
+    angular_start_point = haversine_meters(start, point) / EARTH_RADIUS_METERS
+    bearing_delta = _bearing(start, point) - _bearing(start, end)
+    if math.cos(bearing_delta) < 0:
+        return angular_start_point * EARTH_RADIUS_METERS, 0.0
+    cross_track = math.asin(
+        max(-1.0, min(1.0, math.sin(angular_start_point) * math.sin(bearing_delta)))
+    )
+    cos_cross = math.cos(cross_track)
+    along_track = (
+        math.acos(max(-1.0, min(1.0, math.cos(angular_start_point) / cos_cross)))
+        if cos_cross > _EPSILON
+        else 0.0
+    ) * EARTH_RADIUS_METERS
+    if along_track > length:
+        return haversine_meters(point, end), length
+    return abs(cross_track) * EARTH_RADIUS_METERS, along_track

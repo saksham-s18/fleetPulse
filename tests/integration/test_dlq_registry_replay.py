@@ -155,6 +155,7 @@ class RecordingReplayPublisher:
         correlation_id: str | None,
         dlq_message_id: UUID | None = None,
         replay_id: UUID | None = None,
+        ingested_at: datetime | None = None,
     ) -> ReplayReceipt:
         if self.error is not None:
             raise self.error
@@ -166,6 +167,7 @@ class RecordingReplayPublisher:
                 "correlation_id": correlation_id,
                 "dlq_message_id": dlq_message_id,
                 "replay_id": replay_id,
+                "ingested_at": ingested_at,
             }
         )
         return ReplayReceipt(topic=topic, partition=0, offset=99, timestamp_ms=1)
@@ -739,6 +741,9 @@ async def test_worker_republishes_the_original_payload_with_vehicle_key(
             # Lineage travels as headers, so a renewed failure links back.
             "dlq_message_id": message.id,
             "replay_id": replay.id,
+            # No original ingestion time was registered (older row): the
+            # trusted reference is the server-side first quarantine time.
+            "ingested_at": message.quarantined_at,
         }
     ]
     assert publisher.calls[0]["correlation_id"]
@@ -1425,3 +1430,102 @@ async def test_api_discard_requires_manage(dlq_api: ApiHarness) -> None:
     )
     assert admin.status_code == 200, admin.text
     assert admin.json()["status"] == "discarded"
+
+
+# ---------------------------------------------------------------------------
+# Event-time integrity (Milestone 1)
+# ---------------------------------------------------------------------------
+def _payload_at(recorded_at: datetime, *, speed: float = 42.0) -> bytes:
+    document = json.loads(_payload())
+    document["recorded_at"] = recorded_at.isoformat()
+    document["speed_kmph"] = speed
+    return json.dumps(document).encode("utf-8")
+
+
+async def _replay_row(factory: async_sessionmaker[AsyncSession], replay_id: UUID) -> DlqReplay:
+    async with factory() as session:
+        row = await session.get(DlqReplay, replay_id)
+    assert row is not None
+    return row
+
+
+async def test_replay_validates_against_the_original_receive_time_not_the_replay_time(
+    db_session_factory: async_sessionmaker[AsyncSession], dlq_group: str
+) -> None:
+    """Two hours ahead of when it was received: still invalid days later."""
+    # NOW + 2 h is already in the past for the real clock, so validating
+    # against the replay time would wrongly accept it.
+    _, replay = await _requested_replay(
+        db_session_factory,
+        group=dlq_group,
+        offset=1,
+        payload=_payload_at(NOW + timedelta(hours=2)),
+    )
+    publisher = RecordingReplayPublisher()
+
+    await _runner(db_session_factory, publisher).run_next()
+
+    row = await _replay_row(db_session_factory, replay.id)
+    assert row.status is DlqReplayStatus.FAILED
+    assert row.error_code == "invalid_event_time"
+    assert publisher.calls == []
+
+
+async def test_replay_uses_the_registered_ingestion_time_and_rejects_speed(
+    db_session_factory: async_sessionmaker[AsyncSession], dlq_group: str
+) -> None:
+    ingested = NOW - timedelta(hours=1)
+    future_message, future = await _requested_replay(
+        db_session_factory, group=dlq_group, offset=1, payload=_payload_at(NOW)
+    )
+    fast_message, fast = await _requested_replay(
+        db_session_factory,
+        group=dlq_group,
+        offset=2,
+        payload=_payload_at(NOW - timedelta(hours=2), speed=400.5),
+    )
+    valid_message, valid = await _requested_replay(
+        db_session_factory,
+        group=dlq_group,
+        offset=3,
+        payload=_payload_at(ingested + timedelta(seconds=300)),
+    )
+    async with db_session_factory() as session:
+        await session.execute(
+            update(DlqMessage)
+            .where(DlqMessage.id.in_([future_message.id, fast_message.id, valid_message.id]))
+            .values(original_ingested_at=ingested)
+        )
+        await session.commit()
+    publisher = RecordingReplayPublisher()
+    runner = _runner(db_session_factory, publisher)
+
+    for _ in range(3):
+        await runner.run_next()
+
+    assert (await _replay_row(db_session_factory, future.id)).error_code == "invalid_event_time"
+    assert (await _replay_row(db_session_factory, fast.id)).error_code == "invalid_speed"
+    assert (await _replay_row(db_session_factory, valid.id)).status is DlqReplayStatus.PUBLISHED
+    # Only the boundary-valid event was republished, carrying the original
+    # trusted ingestion time so the consumer validates it identically.
+    assert [call["replay_id"] for call in publisher.calls] == [valid.id]
+    assert publisher.calls[0]["ingested_at"] == ingested
+
+
+async def test_registry_keeps_the_earliest_trusted_ingestion_time(
+    db_session_factory: async_sessionmaker[AsyncSession], dlq_group: str
+) -> None:
+    publisher, _ = _publisher(db_session_factory, group=dlq_group)
+    await publisher.start()
+    first = replace(
+        _record(offset=9, error_type="invalid_event_time"), ingested_at=NOW - timedelta(minutes=5)
+    )
+
+    await publisher.publish(first)
+    await publisher.publish(replace(first, ingested_at=NOW))  # a later redelivery
+    await publisher.publish(replace(first, ingested_at=None))  # an older producer
+
+    [row] = await _messages(db_session_factory, dlq_group)
+    assert row.original_ingested_at == NOW - timedelta(minutes=5)
+    assert row.failure_category is DlqFailureCategory.SCHEMA_VALIDATION
+    assert row.error_type == "invalid_event_time"

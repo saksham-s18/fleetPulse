@@ -149,9 +149,15 @@ def test_compose_mounts_exist_and_observability_is_opt_in_and_loopback_only() ->
     assert set(compose["volumes"]) >= {"fleetpulse_prometheus_data", "fleetpulse_grafana_data"}
 
 
+# The local SASL_SSL test cluster necessarily carries credentials; it is
+# checked by the stricter rule below instead (only public local-test values).
+KAFKA_SECURE = OPS / "kafka-secure"
+KAFKA_SECURE_CERTS = KAFKA_SECURE / "certs"
+
+
 @pytest.mark.parametrize(
     "path",
-    sorted(path for path in OPS.rglob("*") if path.is_file()),
+    sorted(path for path in OPS.rglob("*") if path.is_file() and KAFKA_SECURE not in path.parents),
     ids=lambda path: path.relative_to(OPS).as_posix(),
 )
 def test_ops_assets_contain_no_credentials(path: Path) -> None:
@@ -159,3 +165,127 @@ def test_ops_assets_contain_no_credentials(path: Path) -> None:
 
     for marker in ("password", "secret", "token", "api_key", "apikey", "postgresql://"):
         assert marker not in text, marker
+
+
+LOCAL_TEST_CREDENTIAL = re.compile(r"local-test-[a-z0-9]+-only")
+# password="x", password=x, user_<name>="x" (Kafka JAAS), KAFKA_SASL_PASSWORD=x
+CREDENTIAL_ASSIGNMENT = re.compile(
+    r"""(?:password|user_[a-z0-9_-]+)\s*[=:]\s*["']?([^\s"',;\]|]+)""",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted(
+        path
+        for path in KAFKA_SECURE.rglob("*")
+        if path.is_file() and KAFKA_SECURE_CERTS not in path.parents
+    ),
+    ids=lambda path: path.relative_to(OPS).as_posix(),
+)
+def test_local_kafka_cluster_only_carries_public_test_credentials(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    lowered = text.lower()
+    for marker in ("token", "api_key", "apikey", "postgresql://", "private key-----"):
+        assert marker not in lowered, marker
+    for value in CREDENTIAL_ASSIGNMENT.findall(text):
+        if value.startswith(("$", "<")):  # variable or documentation placeholder
+            continue
+        assert LOCAL_TEST_CREDENTIAL.fullmatch(value), f"unexpected credential value {value!r}"
+
+
+def test_local_kafka_cluster_credentials_are_found_and_certs_are_never_committed() -> None:
+    # Guards the guard: the scan above must actually see the test credentials.
+    values = {
+        value
+        for path in KAFKA_SECURE.glob("*")
+        if path.is_file()
+        for value in CREDENTIAL_ASSIGNMENT.findall(path.read_text(encoding="utf-8"))
+    }
+    assert {
+        "local-test-admin-only",
+        "local-test-plain-only",
+        "local-test-scram-only",
+        "local-test-scram256-only",
+    } <= values
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "ops/kafka-secure/certs/" in gitignore
+
+
+# Label values that the code can emit, for the labels whose values are a closed
+# set. A selector on any other value can never match, so the panel stays empty
+# or the alert can never fire.
+def _emitted_label_values() -> dict[tuple[str, str], set[str]]:
+    from app.models.enums import AlertSeverity, AlertType, DelayStatus
+    from app.services.gps_consumer import GpsConsumeOutcome
+    from app.services.intelligence.engine import IntelligenceOutcome
+    from app.services.intelligence.events import EventType
+
+    consumers = {"gps", "evaluation", "replay", "dlq-replay"}
+    return {
+        ("fleetpulse_consumer_messages_total", "outcome"): {o.value for o in GpsConsumeOutcome}
+        | {"error"},
+        ("fleetpulse_consumer_messages_total", "consumer"): consumers,
+        ("fleetpulse_kafka_consumer_lag", "consumer"): consumers,
+        ("fleetpulse_intelligence_evaluations_total", "outcome"): {
+            o.value for o in IntelligenceOutcome
+        },
+        ("fleetpulse_intelligence_events_total", "type"): {t.value for t in EventType},
+        ("fleetpulse_intelligence_delay_transitions_total", "status"): {
+            s.value for s in DelayStatus
+        },
+        ("fleetpulse_intelligence_sweep_shipments_total", "result"): {
+            "changed",
+            "unchanged",
+            "skipped_locked",
+        },
+        ("fleetpulse_alerts_created_total", "type"): {t.value for t in AlertType},
+        ("fleetpulse_alerts_created_total", "severity"): {s.value for s in AlertSeverity},
+        ("fleetpulse_alerts_auto_resolved_total", "type"): {t.value for t in AlertType},
+    }
+
+
+SELECTOR = re.compile(r"\b(fleetpulse_[a-z0-9_]+)\{([^}]*)\}")
+MATCHER = re.compile(r'([a-z_]+)\s*(=~|!~|!=|=)\s*"([^"]*)"')
+
+
+def _selectors() -> list[tuple[str, str, str, str]]:
+    documents = [
+        json.loads(DASHBOARD.read_text(encoding="utf-8")),
+        load_yaml(OPS / "prometheus" / "rules.yml"),
+    ]
+    found = []
+    for document in documents:
+        for query in expressions(document):
+            for metric, body in SELECTOR.findall(query):
+                for label, operator, value in MATCHER.findall(body):
+                    found.append((base_metric(metric), label, operator, value))
+    return found
+
+
+def test_label_selectors_only_use_values_the_code_emits() -> None:
+    emitted = _emitted_label_values()
+    checked = 0
+    for metric, label, operator, value in _selectors():
+        known = emitted.get((metric, label))
+        if known is None or operator.startswith("!"):
+            continue
+        checked += 1
+        if operator == "=":
+            assert value in known, (metric, label, value, sorted(known))
+        else:
+            pattern = re.compile(value)
+            assert any(pattern.fullmatch(v) for v in known), (metric, label, value)
+            # Every alternative of a plain alternation must exist on its own.
+            if re.fullmatch(r"[A-Za-z0-9_.\-|]+", value):
+                for alternative in value.split("|"):
+                    assert alternative in known, (metric, label, alternative)
+    assert checked >= 10
+
+
+def test_the_consumer_names_in_the_label_table_are_the_worker_roles() -> None:
+    from app.workers import dlq_replay_worker, evaluation_worker, gps_worker, replay_worker
+
+    roles = {m.ROLE for m in (gps_worker, evaluation_worker, replay_worker, dlq_replay_worker)}
+    assert _emitted_label_values()[("fleetpulse_consumer_messages_total", "consumer")] == roles

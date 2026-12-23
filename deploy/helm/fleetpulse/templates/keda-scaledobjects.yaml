@@ -16,6 +16,76 @@ not measured by consumer lag (see deploy/README.md).
 {{- if .Values.keda.enabled }}
 {{- $k := .Values.keda }}
 {{- $partitions := int .Values.kafka.gpsPartitions }}
+{{- $sec := .Values.kafka.security }}
+{{- $protocol := upper (toString $sec.protocol) }}
+{{- $sasl := hasPrefix "SASL_" $protocol }}
+{{- $tls := has $protocol (list "SSL" "SASL_SSL") }}
+{{- $authName := $k.authenticationRef }}
+{{- $ksasl := $sec.sasl }}
+{{- if $k.sasl.existingSecret }}
+{{- $ksasl = $k.sasl }}
+{{- if not (or $k.sasl.username $k.sasl.usernameKey) }}
+{{- fail "keda.sasl.username or keda.sasl.usernameKey is required with keda.sasl.existingSecret" }}
+{{- end }}
+{{- end }}
+{{- if and (not $authName) (or $sasl $tls) }}
+{{- $authName = printf "%s-kafka-keda" (include "fleetpulse.fullname" .) }}
+{{- if and $sasl $ksasl.username }}
+---
+# The SASL username is not a secret, but KEDA reads it only from a Secret.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $authName }}-username
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  username: {{ $ksasl.username | quote }}
+{{- end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ $authName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.labels" . | nindent 4 }}
+spec:
+  secretTargetRef:
+    {{- if $sasl }}
+    - parameter: username
+      {{- if $ksasl.username }}
+      name: {{ $authName }}-username
+      key: username
+      {{- else }}
+      name: {{ $ksasl.existingSecret }}
+      key: {{ $ksasl.usernameKey }}
+      {{- end }}
+    - parameter: password
+      name: {{ $ksasl.existingSecret }}
+      key: {{ $ksasl.passwordKey | default "password" }}
+    {{- end }}
+    {{- if and $tls $sec.tls.existingSecret $sec.tls.caKey }}
+    - parameter: ca
+      name: {{ $sec.tls.existingSecret }}
+      key: {{ $sec.tls.caKey }}
+    {{- end }}
+    {{- if and $tls $sec.tls.certKey }}
+    - parameter: cert
+      name: {{ $sec.tls.existingSecret }}
+      key: {{ $sec.tls.certKey }}
+    - parameter: key
+      name: {{ $sec.tls.existingSecret }}
+      key: {{ $sec.tls.keyKey }}
+    {{- end }}
+    {{- if and $tls $sec.tls.keyPasswordSecret }}
+    - parameter: keyPassword
+      name: {{ $sec.tls.keyPasswordSecret }}
+      key: {{ $sec.tls.keyPasswordKey }}
+    {{- end }}
+{{- end }}
 {{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
 {{- $c := dict }}
 {{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
@@ -70,7 +140,13 @@ spec:
         scaleToZeroOnInvalidOffset: "false"
         excludePersistentLag: "false"
         limitToPartitionsWithLag: {{ $k.limitToPartitionsWithLag | toString | quote }}
-      {{- with $k.authenticationRef }}
+        {{- if $sasl }}
+        sasl: {{ get (dict "PLAIN" "plaintext" "SCRAM-SHA-256" "scram_sha256" "SCRAM-SHA-512" "scram_sha512") (upper $sec.sasl.mechanism) | quote }}
+        {{- end }}
+        {{- if $tls }}
+        tls: "enable"
+        {{- end }}
+      {{- with $authName }}
       authenticationRef:
         name: {{ . }}
       {{- end }}

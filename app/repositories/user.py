@@ -17,7 +17,7 @@ class UserRepository:
     async def get(self, user_id: UUID, *, for_update: bool = False) -> User | None:
         statement = select(User).where(User.id == user_id).options(selectinload(User.roles))
         if for_update:
-            statement = statement.with_for_update()
+            statement = statement.with_for_update().execution_options(populate_existing=True)
         return (await self._session.execute(statement)).scalar_one_or_none()
 
     async def get_by_email(self, email: str) -> User | None:
@@ -51,7 +51,10 @@ class RefreshTokenRepository:
     ) -> RefreshToken | None:
         statement = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
         if for_update:
-            statement = statement.with_for_update()
+            # populate_existing: a row read earlier in this session (refresh
+            # reads it unlocked to find the user) must be refreshed from the
+            # locked read, or its pre-lock state would be acted upon.
+            statement = statement.with_for_update().execution_options(populate_existing=True)
         return (await self._session.execute(statement)).scalar_one_or_none()
 
     def add(self, token: RefreshToken) -> None:

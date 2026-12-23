@@ -68,6 +68,7 @@ def test_202_returns_ack_after_publisher_received_event(
         "shipment_id": None,
         "status": "accepted",
         "persisted": False,
+        "duplicate": False,
     }
 
 

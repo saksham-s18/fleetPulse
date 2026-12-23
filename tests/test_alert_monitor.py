@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from app.services.inactivity_monitor import CycleResult
+from app.services.intelligence.sweeper import SweepResult
 from app.workers import alert_monitor
 
 
@@ -139,3 +140,47 @@ def test_parser_defaults_and_overrides() -> None:
 def test_parser_rejects_invalid_values(argv: list[str]) -> None:
     with pytest.raises(SystemExit):
         alert_monitor.build_parser().parse_args(argv)
+
+
+class FakeSweeper:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.cycles = 0
+
+    async def run_cycle(self) -> SweepResult:
+        self.cycles += 1
+        if self.error is not None:
+            raise self.error
+        return SweepResult(examined=2, evaluated=2, status_changes=1)
+
+
+@pytest.mark.asyncio
+async def test_the_intelligence_sweep_runs_after_each_inactivity_cycle() -> None:
+    monitor = ScriptedMonitor([CycleResult(inactive_vehicles=3), CycleResult()])
+    sweeper = FakeSweeper()
+    cycle = alert_monitor.SweepingCycle(monitor, sweeper)  # type: ignore[arg-type]
+
+    first = await cycle.run_cycle()
+    await cycle.run_cycle()
+
+    assert first.inactive_vehicles == 3  # the loop reports the inactivity result
+    assert monitor.calls == sweeper.cycles == 2
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_database_failure_is_handled_like_a_monitor_failure() -> None:
+    cycle = alert_monitor.SweepingCycle(
+        ScriptedMonitor([CycleResult()] * 100),
+        FakeSweeper(db_error()),  # type: ignore[arg-type]
+    )
+    healthy: list[bool] = []
+    stop = asyncio.Event()
+
+    async def stop_soon() -> None:
+        await asyncio.sleep(0.05)
+        stop.set()
+
+    stopper = asyncio.create_task(stop_soon())
+    await alert_monitor.monitor_loop(cycle, stop, interval_seconds=0.01, on_health=healthy.append)
+    await stopper
+    assert healthy and not any(healthy)

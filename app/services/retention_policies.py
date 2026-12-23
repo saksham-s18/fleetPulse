@@ -45,7 +45,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -80,6 +80,7 @@ from app.models.replay_job import ReplayJob
 from app.models.retention import GpsTelemetryArchive, RetentionRun, RetentionRunPolicy
 from app.models.user import AuditEvent
 from app.repositories.retention import TELEMETRY_RETENTION_LOCK
+from app.services.event_time import configured_policy
 
 _ACTIVE_DLQ_REPLAY = (
     DlqReplayStatus.REQUESTED,
@@ -282,14 +283,19 @@ class GpsTelemetryPolicy(_KeysetPolicy):
             ),
         ]
         if ctx.keep_latest_per_vehicle:
-            # Deletable only if the same vehicle has a newer row, so the newest
-            # row of every vehicle always survives.
+            # Deletable only if the same vehicle has a newer *valid* row, so the
+            # newest valid row of every vehicle always survives. A future-dated
+            # legacy row (see app.services.event_time) is not "newer": it must
+            # not make the real latest observation deletable. Such rows are
+            # themselves kept until remediation quarantines them.
+            skew = timedelta(seconds=configured_policy().max_future_skew_seconds)
             conditions.append(
                 exists(
                     select(literal(1)).where(
                         newer.vehicle_id == GpsTelemetry.vehicle_id,
                         tuple_(newer.recorded_at, newer.event_id)
                         > tuple_(GpsTelemetry.recorded_at, GpsTelemetry.event_id),
+                        newer.recorded_at <= newer.received_at + skew,
                     )
                 )
             )

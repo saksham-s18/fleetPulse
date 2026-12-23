@@ -1,4 +1,4 @@
-"""Standalone alert monitor: vehicle inactivity.
+"""Standalone alert monitor: vehicle inactivity and the shipment intelligence sweep.
 
 Run it with::
 
@@ -10,6 +10,12 @@ alert for each active vehicle whose newest telemetry was received more than
 that reported again. A cycle is idempotent, so several monitors may run at once
 (or a cycle may be repeated) without creating duplicate alerts; see
 :mod:`app.services.inactivity_monitor` for the episode semantics.
+
+Each cycle then sweeps shipment intelligence (``INTELLIGENCE_SWEEP_ENABLED``):
+shipments whose vehicles have gone quiet get their ETA and delay status
+re-evaluated as of now, so a passed deadline makes them ``delayed`` even without
+new GPS (:mod:`app.services.intelligence.sweeper`). The sweep honours the same
+vehicle scope and ``--dry-run``.
 
 It needs PostgreSQL only: no Kafka, no Redis.
 
@@ -46,6 +52,8 @@ from app.infrastructure.database import (
     ensure_database_ready,
 )
 from app.services.inactivity_monitor import CycleResult, InactivityMonitor
+from app.services.intelligence.config import IntelligenceConfig
+from app.services.intelligence.sweeper import IntelligenceSweeper
 from app.workers.runtime import WorkerObservability, install_shutdown_handlers, sleep_or_stop
 
 logger = logging.getLogger(__name__)
@@ -63,6 +71,35 @@ class CycleRunner(Protocol):
     """The part of :class:`InactivityMonitor` the loop depends on."""
 
     async def run_cycle(self) -> CycleResult: ...
+
+
+class SweepingCycle:
+    """Run the inactivity cycle, then the intelligence sweep, as one cycle.
+
+    A sweep failure propagates like an inactivity failure (the loop logs it and
+    retries next interval); the inactivity result is what the loop reports.
+    """
+
+    def __init__(self, monitor: CycleRunner, sweeper: IntelligenceSweeper) -> None:
+        self._monitor = monitor
+        self._sweeper = sweeper
+
+    async def run_cycle(self) -> CycleResult:
+        result = await self._monitor.run_cycle()
+        sweep = await self._sweeper.run_cycle()
+        logger.log(
+            logging.INFO if sweep.status_changes else logging.DEBUG,
+            "Intelligence sweep%s: examined=%d evaluated=%d skipped_locked=%d "
+            "delay_status_changes=%d",
+            " (DRY RUN, nothing written)" if sweep.dry_run else "",
+            sweep.examined,
+            sweep.evaluated,
+            sweep.skipped_locked,
+            sweep.status_changes,
+        )
+        for shipment_id, old, new in sweep.changes:
+            logger.info("Shipment %s delay status %s -> %s", shipment_id, old.value, new.value)
+        return result
 
 
 async def monitor_loop(
@@ -221,10 +258,24 @@ async def _run(args: argparse.Namespace, settings: Settings, plan: MonitorPlan) 
             dry_run=plan.dry_run,
             should_stop=stop_event.is_set,
         )
+        runner: CycleRunner = monitor
+        intelligence = IntelligenceConfig.from_settings(settings)
+        if intelligence.enabled and intelligence.sweep_enabled:
+            runner = SweepingCycle(
+                monitor,
+                IntelligenceSweeper(
+                    create_session_factory(engine),
+                    intelligence,
+                    min_interval_seconds=interval,
+                    vehicle_scope=plan.vehicle_scope,
+                    dry_run=plan.dry_run,
+                    should_stop=stop_event.is_set,
+                ),
+            )
         logger.info("Alert monitor starting: %s", plan.describe())
         observability.set_ready(True)
         cycles = await monitor_loop(
-            monitor,
+            runner,
             stop_event,
             interval_seconds=interval,
             once=args.once,

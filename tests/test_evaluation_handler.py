@@ -11,6 +11,11 @@ from app.schemas.gps import GpsEvent
 from app.services.evaluation_handler import EvaluationGpsEventHandler
 from app.services.geofence_evaluation import EvaluationResult
 from app.services.gps_consumer import GpsHandlerError, GpsHandlerOutcome
+from app.services.intelligence.engine import (
+    IntelligenceEngine,
+    IntelligenceOutcome,
+    IntelligenceResult,
+)
 from app.services.route_deviation import DeviationOutcome, DeviationResult
 from app.workers import evaluation_worker
 
@@ -162,3 +167,63 @@ def test_the_worker_refuses_to_start_without_kafka(monkeypatch: pytest.MonkeyPat
     )
 
     assert evaluation_worker.main([]) == evaluation_worker.EXIT_FAILED
+
+
+class FakeIntelligence:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.events: list[GpsEvent] = []
+
+    async def evaluate(self, event: GpsEvent) -> IntelligenceResult:
+        self.events.append(event)
+        if self.error is not None:
+            raise self.error
+        return IntelligenceResult(IntelligenceOutcome.APPLIED)
+
+
+@pytest.mark.asyncio
+async def test_intelligence_runs_after_geofences_and_deviation() -> None:
+    geofences = FakeGeofences(EvaluationResult(evaluated=1))
+    deviations, intelligence = FakeDeviations(), FakeIntelligence()
+    event = make_event()
+
+    result = await EvaluationGpsEventHandler(geofences, deviations, intelligence).handle(event)
+
+    assert result.outcome is GpsHandlerOutcome.APPLIED
+    assert geofences.events == deviations.events == intelligence.events == [event]
+
+
+@pytest.mark.asyncio
+async def test_an_intelligence_database_failure_is_retryable_and_log_safe() -> None:
+    handler = EvaluationGpsEventHandler(
+        FakeGeofences(EvaluationResult(evaluated=1)),
+        FakeDeviations(),
+        FakeIntelligence(database_error()),
+    )
+
+    with pytest.raises(GpsHandlerError) as raised:
+        await handler.handle(make_event())
+
+    assert raised.value.failure_kind == "postgres"
+    assert "secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_intelligence_programming_error_is_not_retried_as_a_database_failure() -> None:
+    handler = EvaluationGpsEventHandler(
+        FakeGeofences(EvaluationResult(evaluated=1)),
+        None,
+        FakeIntelligence(KeyError("bug")),
+    )
+
+    with pytest.raises(KeyError):
+        await handler.handle(make_event())
+
+
+@pytest.mark.asyncio
+async def test_the_worker_wires_the_intelligence_engine() -> None:
+    resources = evaluation_worker.build_worker(get_settings())
+    handler = resources.service._handler  # wiring check only
+    assert isinstance(handler, EvaluationGpsEventHandler)
+    assert isinstance(handler._intelligence, IntelligenceEngine)
+    await resources.engine.dispose()

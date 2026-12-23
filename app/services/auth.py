@@ -25,7 +25,7 @@ from app.security.passwords import (
     verify_password,
 )
 from app.security.permissions import Role
-from app.security.rate_limit import LoginRateLimiter
+from app.security.rate_limit import FailureLimiter
 from app.security.tokens import (
     create_access_token,
     hash_refresh_token,
@@ -54,7 +54,7 @@ class AuthService:
         self,
         session: AsyncSession,
         settings: Settings,
-        limiter: LoginRateLimiter,
+        limiter: FailureLimiter,
     ) -> None:
         self._session = session
         self._settings = settings
@@ -214,9 +214,14 @@ class AuthService:
         return pair
 
     async def refresh(self, refresh_token: str) -> TokenPair:
-        row = await self._refresh_tokens.get_by_hash(
-            hash_refresh_token(refresh_token), for_update=True
-        )
+        token_hash = hash_refresh_token(refresh_token)
+        # Lock order everywhere: the users row first, then refresh_tokens rows
+        # (deactivation, password change and logout do the same). The token is
+        # first read without a lock only to find its user; it is then locked
+        # and re-read, so its state is the one current under both locks.
+        found = await self._refresh_tokens.get_by_hash(token_hash)
+        user = await self._users.get(found.user_id, for_update=True) if found else None
+        row = await self._refresh_tokens.get_by_hash(token_hash, for_update=True)
         if row is None:
             await self._record_failure(
                 AuditAction.REFRESH_FAILED,
@@ -226,7 +231,6 @@ class AuthService:
             raise AuthenticationError(GENERIC_REFRESH_ERROR)
 
         now = datetime.now(UTC)
-        user = await self._users.get(row.user_id, for_update=True)
         if row.revoked_at is not None:
             # A revoked token presented again is replay: invalidate every
             # session of the user, including any already rotated successor.
@@ -300,7 +304,8 @@ class AuthService:
         )
 
     async def logout(self, user_id: UUID, refresh_token: str | None) -> None:
-        user = await self._users.get(user_id)
+        # Users row first, then refresh_tokens rows (see refresh()).
+        user = await self._users.get(user_id, for_update=True)
         if user is None:
             raise AuthenticationError()
         now = datetime.now(UTC)

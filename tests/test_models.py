@@ -11,21 +11,33 @@ def test_all_domain_tables_are_registered() -> None:
         "alert_transitions",
         "alerts",
         "audit_events",
+        "device_credentials",
         "drivers",
         "dlq_messages",
         "dlq_replays",
         "geofence_vehicle_states",
         "geofences",
+        "idempotency_keys",
+        "intelligence_events",
         "gps_telemetry",
         "gps_telemetry_archive",
+        "gps_telemetry_quarantine",
         "refresh_tokens",
         "replay_jobs",
         "retention_run_policies",
         "retention_runs",
+        "route_revisions",
+        "routes",
+        "shipment_intelligence",
+        "shipment_route_assignments",
         "shipments",
+        "telemetry_remediation_runs",
         "user_roles",
         "users",
         "vehicle_assignments",
+        "vehicle_movement",
+        "vehicle_stops",
+        "vehicle_trips",
         "vehicles",
     }
 
@@ -115,6 +127,9 @@ def test_gps_telemetry_has_range_checks() -> None:
         "ck_gps_telemetry_latitude_range": "latitude >= -90 AND latitude <= 90",
         "ck_gps_telemetry_longitude_range": "longitude >= -180 AND longitude <= 180",
         "ck_gps_telemetry_speed_kmh_non_negative": "speed_kmh >= 0",
+        "ck_gps_telemetry_recorded_at_not_future": (
+            "recorded_at <= received_at + interval '1 hour'"
+        ),
     }
 
 
@@ -166,3 +181,45 @@ def test_status_enums_expose_expected_values() -> None:
         "delivered",
         "cancelled",
     ]
+
+
+def test_intelligence_tables_keep_one_active_trip_stop_and_route_plan() -> None:
+    expected = {
+        "vehicle_trips": "uq_vehicle_trips_active_vehicle",
+        "vehicle_stops": "uq_vehicle_stops_active_vehicle",
+        "shipment_route_assignments": "uq_shipment_route_assignments_active_shipment",
+    }
+    for table_name, index_name in expected.items():
+        indexes = {str(index.name): index for index in Base.metadata.tables[table_name].indexes}
+        assert indexes[index_name].unique
+        assert indexes[index_name].dialect_options["postgresql"]["where"] is not None
+
+
+def test_one_unresolved_delay_and_prolonged_stop_alert() -> None:
+    indexes = {str(index.name): index for index in Base.metadata.tables["alerts"].indexes}
+    delay = indexes["uq_alerts_unresolved_shipment_delay"]
+    stop = indexes["uq_alerts_unresolved_prolonged_stop"]
+    assert delay.unique and [column.name for column in delay.columns] == ["shipment_id"]
+    assert stop.unique and [column.name for column in stop.columns] == ["vehicle_id"]
+
+
+def test_intelligence_event_dedupe_key_is_unique() -> None:
+    column = Base.metadata.tables["intelligence_events"].c.dedupe_key
+    assert column.unique
+
+
+def test_nullable_json_columns_store_python_none_as_sql_null() -> None:
+    """A nullable JSON column must map None to SQL NULL, not the JSON value null.
+
+    Otherwise ``col IS NULL`` checks and constraints miss it: a straight-line
+    route revision (no geometry) violated ``ck_route_revisions_geometry_is_array``.
+    """
+    from sqlalchemy import JSON
+
+    offenders = [
+        f"{table.name}.{column.name}"
+        for table in Base.metadata.sorted_tables
+        for column in table.columns
+        if isinstance(column.type, JSON) and column.nullable and not column.type.none_as_null
+    ]
+    assert offenders == []

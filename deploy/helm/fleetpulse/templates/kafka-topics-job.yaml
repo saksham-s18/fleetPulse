@@ -1,0 +1,111 @@
+{{- /*
+Kafka topic provisioning: `python -m app.workers.kafka_topic_admin apply`
+before every install and upgrade (after the migrations hook). It creates
+missing topics and applies safe configuration changes with a SEPARATE
+administrative principal (kafka.topicProvisioning.sasl), so runtime pods can
+run with KAFKA_TOPIC_CONFIG_MODE=verify and ACLs that never include Create or
+AlterConfigs.
+
+Data-loss changes (shorter retention, lower min.insync.replicas) are applied
+only to topics listed in kafka.topicProvisioning.approveDataLoss; otherwise
+the Job exits 3 and the release stops before any Deployment changes. Remove
+the approval again after the upgrade.
+*/ -}}
+{{- $p := .Values.kafka.topicProvisioning }}
+{{- if $p.enabled }}
+{{- $sec := .Values.kafka.security }}
+{{- $sasl := hasPrefix "SASL_" (upper $sec.protocol) }}
+{{- if $sasl }}
+{{- if not $p.sasl.existingSecret }}
+{{- fail "kafka.topicProvisioning.sasl.existingSecret is required with SASL: the topic-admin principal is separate from the application's" }}
+{{- end }}
+{{- if not (or $p.sasl.username $p.sasl.usernameKey) }}
+{{- fail "kafka.topicProvisioning.sasl.username or usernameKey is required with SASL" }}
+{{- end }}
+{{- if and $p.sasl.username (eq (toString $p.sasl.username) (toString $sec.sasl.username)) }}
+{{- fail "kafka.topicProvisioning.sasl.username must differ from kafka.security.sasl.username: runtime pods must not hold topic-admin rights" }}
+{{- end }}
+{{- end }}
+{{- $args := list "python" "-m" "app.workers.kafka_topic_admin" "apply" }}
+{{- range $p.approveDataLoss }}
+{{- $args = concat $args (list "--approve-data-loss" (toString .)) }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" . "name" "kafka-topics") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" . "name" "kafka-topics") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: {{ $p.hookWeight | quote }}
+    helm.sh/hook-delete-policy: {{ $p.deletePolicy }}
+spec:
+  backoffLimit: {{ $p.backoffLimit }}
+  activeDeadlineSeconds: {{ $p.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "fleetpulse.componentLabels" (dict "root" . "name" "kafka-topics") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: kafka-topics
+          image: {{ include "fleetpulse.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            {{- toYaml $args | nindent 12 }}
+          {{- include "fleetpulse.envFrom" (dict "root" . "configMap" false) | nindent 10 }}
+          env:
+            {{- range $k, $v := (include "fleetpulse.configData" . | fromYaml) }}
+            {{- if ne $k "KAFKA_SASL_USERNAME" }}
+            - name: {{ $k }}
+              value: {{ $v | toString | quote }}
+            {{- end }}
+            {{- end }}
+            {{- include "fleetpulse.secretEnv" (dict "root" .) | trim | nindent 12 }}
+            {{- if $sasl }}
+            {{- if $p.sasl.username }}
+            - name: KAFKA_SASL_USERNAME
+              value: {{ $p.sasl.username | quote }}
+            {{- else }}
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $p.sasl.existingSecret }}
+                  key: {{ $p.sasl.usernameKey }}
+            {{- end }}
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $p.sasl.existingSecret }}
+                  key: {{ $p.sasl.passwordKey | default "password" }}
+            {{- end }}
+            - name: FLEETPULSE_COMPONENT
+              value: kafka-topics
+          resources:
+            {{- toYaml $p.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "fleetpulse.tmpVolumeMount" . | nindent 12 }}
+            {{- if include "fleetpulse.kafkaTlsMounted" . }}
+            - name: kafka-tls
+              mountPath: /etc/fleetpulse/kafka-tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- include "fleetpulse.tmpVolume" . | nindent 8 }}
+        {{- if include "fleetpulse.kafkaTlsMounted" . }}
+        {{- include "fleetpulse.kafkaTlsVolume" . | nindent 8 }}
+        {{- end }}
+{{- end }}

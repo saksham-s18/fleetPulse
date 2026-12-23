@@ -33,6 +33,8 @@ class Permission(StrEnum):
     HISTORY_READ = "history:read"
     GEOFENCE_READ = "geofence:read"
     GEOFENCE_WRITE = "geofence:write"
+    ROUTE_READ = "route:read"
+    ROUTE_WRITE = "route:write"
     ALERT_READ = "alert:read"
     ALERT_ACKNOWLEDGE = "alert:acknowledge"
     ALERT_RESOLVE = "alert:resolve"
@@ -48,6 +50,8 @@ class Permission(StrEnum):
     USER_MANAGE = "user:manage"
     AUDIT_READ = "audit:read"
     GPS_INGEST = "gps:ingest"
+    DEVICE_CREDENTIAL_READ = "device_credential:read"
+    DEVICE_CREDENTIAL_MANAGE = "device_credential:manage"
 
 
 VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
@@ -59,6 +63,7 @@ VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
         Permission.LOCATION_READ,
         Permission.HISTORY_READ,
         Permission.GEOFENCE_READ,
+        Permission.ROUTE_READ,
         Permission.ALERT_READ,
     }
 )
@@ -74,10 +79,13 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         Permission.SHIPMENT_WRITE,
         Permission.ASSIGNMENT_WRITE,
         Permission.GEOFENCE_WRITE,
+        Permission.ROUTE_WRITE,
         Permission.USER_READ,
         Permission.USER_MANAGE,
         Permission.AUDIT_READ,
         Permission.GPS_INGEST,
+        Permission.DEVICE_CREDENTIAL_READ,
+        Permission.DEVICE_CREDENTIAL_MANAGE,
         Permission.DLQ_READ,
         Permission.DLQ_MANAGE,
         # Retention deletes history: only administrators may see or run it.
@@ -99,6 +107,11 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
 SERVICE_PERMISSIONS: frozenset[Permission] = frozenset(
     {Permission.VEHICLE_READ, Permission.GPS_INGEST}
 )
+
+#: Permissions of an authenticated telematics device. A device may only
+#: report GPS, and only for the one vehicle its credential is bound to (that
+#: binding is enforced by the ingestion path, not by the permission alone).
+DEVICE_PERMISSIONS: frozenset[Permission] = frozenset({Permission.GPS_INGEST})
 
 
 def permissions_for_roles(roles: Iterable[Role]) -> frozenset[Permission]:

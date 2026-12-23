@@ -11,9 +11,31 @@ secret:
   existingSecret: fleetpulse-secrets
 
 kafka:
-  bootstrapServers: "kafka-bootstrap.kafka.svc.cluster.local:9092"
+  bootstrapServers: "kafka-bootstrap.kafka.svc.cluster.local:9093"
   gpsPartitions: 3
   gpsReplicationFactor: 3
+  minInsyncReplicas: 2
+  # Runtime pods only verify; the provisioning Job creates/updates topics.
+  topicConfigMode: verify
+  # SASL_SSL with SCRAM-SHA-512. The password and CA come from Secrets that
+  # are managed outside Git (e.g. a Strimzi KafkaUser Secret and the cluster
+  # CA Secret); see deploy/README.md, "Kafka security".
+  security:
+    protocol: SASL_SSL
+    sasl:
+      mechanism: SCRAM-SHA-512
+      username: fleetpulse-staging
+      existingSecret: fleetpulse-kafka-user
+      passwordKey: password
+    tls:
+      existingSecret: fleetpulse-kafka-cluster-ca
+      caKey: ca.crt
+  topicProvisioning:
+    enabled: true
+    sasl:
+      username: fleetpulse-topic-admin
+      existingSecret: fleetpulse-kafka-topic-admin
+      passwordKey: password
 
 config:
   APP_ENV: staging
@@ -22,8 +44,15 @@ config:
   # Explicit hosts only. The first entry is also the Host header of the API
   # probes. Include the in-cluster Service name for internal callers.
   ALLOWED_HOSTS: "fleetpulse-api.staging.example.internal,fleetpulse-api,fleetpulse-api.fleetpulse.svc,fleetpulse-api.fleetpulse.svc.cluster.local"
+  # GPS only from per-device credentials (no shared-credential ingestion).
+  GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS: "true"
 
 api:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-api
+    existingSecret: fleetpulse-api
+    passwordKey: password
   replicaCount: 2
   topologySpread:
     enabled: true
@@ -36,8 +65,18 @@ api:
       memory: 512Mi
 
 gpsWorker:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-gps-worker
+    existingSecret: fleetpulse-gps-worker
+    passwordKey: password
   replicaCount: 2
 evaluationWorker:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-evaluation-worker
+    existingSecret: fleetpulse-evaluation-worker
+    passwordKey: password
   replicaCount: 1
 
 alertMonitor:
@@ -63,10 +102,23 @@ networkPolicy:
               matchLabels:
                 kubernetes.io/metadata.name: kafka
         ports:
-          - port: 9092
+          - port: 9093
             protocol: TCP
       redis:
         cidrs: ["10.0.0.0/8"]
         ports:
           - port: 6379
             protocol: TCP
+
+dlqReplayWorker:
+  # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
+  kafkaSasl:
+    username: fleetpulse-dlq-replay-worker
+    existingSecret: fleetpulse-dlq-replay-worker
+    passwordKey: password
+
+keda:
+  sasl:
+    username: fleetpulse-keda
+    existingSecret: fleetpulse-keda
+    passwordKey: password

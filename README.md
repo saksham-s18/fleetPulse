@@ -51,6 +51,12 @@ repository currently contains these milestones:
   durable alerts with an acknowledge/resolve lifecycle (geofence, inactivity,
   route deviation), and Prometheus/Grafana observability (see
   [Operational intelligence](#operational-intelligence-replay-jobs-geofences-alerts-observability)).
+- **Shipment intelligence (M5)** — versioned route plans, explainable ETAs
+  with confidence, delivery-window classification with hysteresis (on time,
+  at risk, delayed, severely delayed), trip and stop detection, a durable
+  intelligence event log, delay and prolonged-stop alerts, and a deterministic
+  scenario simulator that drives the real API. See
+  [`docs/intelligence.md`](docs/intelligence.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -407,15 +413,23 @@ Roles are bundles of permissions; a user may hold several roles and receives
 the union. Every route below also requires an authenticated caller before its
 permission is checked.
 
-| Permission | `viewer` | `alert_operator` | `fleet_admin` | `replay_operator` | service token |
-| ---------- | :------: | :--------------: | :-----------: | :---------------: | :-----------: |
-| `vehicle:read`, `driver:read`, `shipment:read`, `assignment:read` | ✓ | ✓ | ✓ | ✓ | `vehicle:read` only |
-| `location:read`, `history:read`, `geofence:read`, `alert:read` | ✓ | ✓ | ✓ | ✓ | – |
-| `alert:acknowledge`, `alert:resolve` | – | ✓ | – | – | – |
-| `vehicle:write`, `driver:write`, `shipment:write`, `assignment:write`, `geofence:write` | – | – | ✓ | – | – |
-| `user:read`, `user:manage`, `audit:read` | – | – | ✓ | – | – |
-| `replay:read`, `replay:write` | – | – | – | ✓ | – |
-| `gps:ingest` | – | – | ✓ | – | ✓ |
+| Permission | `viewer` | `alert_operator` | `fleet_admin` | `replay_operator` | service token | device |
+| ---------- | :------: | :--------------: | :-----------: | :---------------: | :-----------: | :----: |
+| `vehicle:read`, `driver:read`, `shipment:read`, `assignment:read` | ✓ | ✓ | ✓ | ✓ | `vehicle:read` only | – |
+| `location:read`, `history:read`, `geofence:read`, `alert:read` | ✓ | ✓ | ✓ | ✓ | – | – |
+| `alert:acknowledge`, `alert:resolve` | – | ✓ | – | – | – | – |
+| `vehicle:write`, `driver:write`, `shipment:write`, `assignment:write`, `geofence:write` | – | – | ✓ | – | – | – |
+| `route:read` | ✓ | ✓ | ✓ | ✓ | – | – |
+| `route:write` | – | – | ✓ | – | – | – |
+| `user:read`, `user:manage`, `audit:read` | – | – | ✓ | – | – | – |
+| `device_credential:read`, `device_credential:manage` | – | – | ✓ | – | – | – |
+| `replay:read`, `replay:write` | – | – | – | ✓ | – | – |
+| `gps:ingest` | – | – | ✓¹ | – | ✓¹ | own vehicle only |
+
+¹ Shared credentials (users, the service token) cannot report GPS for a vehicle
+that has a usable device credential, and cannot report GPS at all when
+`GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS=true`. See
+[Device identity and ingestion protection](#device-identity-and-ingestion-protection).
 
 Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 
@@ -428,9 +442,17 @@ Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 | `GET /drivers`, `GET /drivers/{id}` | `driver:read` |
 | `POST /shipments`, `PATCH /shipments/{id}`, `PATCH /shipments/{id}/status` | `shipment:write` |
 | `GET /shipments`, `GET /shipments/{id}` | `shipment:read` |
+| `POST /routes`, `PATCH /routes/{id}`, `POST /routes/{id}/revisions` | `route:write` |
+| `GET /routes`, `GET /routes/{id}`, `GET /routes/{id}/revisions/{revision}` | `route:read` |
+| `PUT /shipments/{id}/route`, `DELETE /shipments/{id}/route` | `shipment:write` |
+| `GET /shipments/{id}/route`, `GET /shipments/{id}/route-history`, `GET /shipments/{id}/intelligence`, `GET /shipments/{id}/intelligence/events` | `shipment:read` |
+| `GET /vehicles/{id}/intelligence` | `location:read` |
+| `GET /vehicles/{id}/intelligence/events`, `GET /vehicles/{id}/trips`, `GET /vehicles/{id}/stops`, `GET /trips/{id}` | `history:read` |
 | `POST /assignments`, `POST /assignments/{id}/end` | `assignment:write` |
 | `GET /assignments`, `GET /assignments/{id}`, `GET /{vehicles,drivers,shipments}/{id}/assignments` | `assignment:read` |
-| `POST /locations` | `gps:ingest` |
+| `POST /locations` | `gps:ingest` (+ device binding, see below) |
+| `POST /vehicles/{id}/device-credentials`, `POST /device-credentials/{id}/rotate`, `POST /device-credentials/{id}/revoke` | `device_credential:manage` |
+| `GET /vehicles/{id}/device-credentials`, `GET /device-credentials/{id}` | `device_credential:read` |
 | `GET /locations`, `GET /locations/{vehicle_id}`, `GET /locations/nearby` | `location:read` |
 | `POST /geofences`, `PATCH /geofences/{id}`, `POST /geofences/{id}/activate`, `POST /geofences/{id}/deactivate`, `DELETE /geofences/{id}` | `geofence:write` |
 | `GET /geofences`, `GET /geofences/{id}`, `GET /geofences/{id}/vehicles` | `geofence:read` |
@@ -476,10 +498,13 @@ database leak does not expose usable sessions.
 - Access tokens are checked against PostgreSQL on each request, which is the
   price of immediate revocation in a single-service deployment.
 
-The login limiter is an in-process sliding window keyed by `client_ip|email`.
-It returns `429` with `Retry-After`; metrics never use the email or IP as a
-label. With multiple API processes the limit is per process, which is an
-accepted limitation until a shared limiter is introduced.
+The login limiter is keyed by `client_ip|email` and returns `429` with
+`Retry-After`. With Redis enabled the failure budget is shared by every API
+replica (a fixed window per key under `<REDIS_KEY_PREFIX>:ratelimit:login:`;
+keys are SHA-256 hashed, so no email or address is stored in Redis). If Redis
+is unreachable each process falls back to its own sliding window, so the limit
+degrades to per-replica rather than disappearing. Metrics never use the email
+or IP as a label.
 
 ### Provisioning and administration
 
@@ -503,6 +528,8 @@ ingestion gateway) use `X-Service-Token: $INTERNAL_SERVICE_TOKEN`. That token
 grants only `vehicle:read` and `gps:ingest`; it cannot read alerts, users or
 audit events. The simulator accepts either `--token <jwt>` or
 `--service-token <token>` (mutually exclusive) for discovery and ingestion.
+The service token is a shared credential: it cannot report GPS for a vehicle
+that has a device identity. Real devices should use per-device credentials.
 
 ### Audit logging
 
@@ -521,6 +548,96 @@ store `acknowledged_by_user_id` / `resolved_by_user_id` and transition
 authenticated `user:<uuid>` label when available. Existing rows are preserved;
 the migration adds nullable columns and never rewrites old data.
 
+### Device identity and ingestion protection
+
+Every telematics device can hold its own credential, bound to exactly one
+vehicle. A `fleet_admin` issues it; the device sends it as
+`X-Device-Token: fpd_<key id>.<secret>`.
+
+- **Storage.** The 16-hex-character key id is public (it identifies the
+  credential in logs, audit rows and rate limits). The 256-bit secret is shown
+  once in the issue/rotate response (`Cache-Control: no-store`); only its
+  SHA-256 digest is stored in `device_credentials`. A slow password hash is not
+  needed because the secret is random, not chosen by a person.
+- **Authentication.** Each request looks the credential up by key id and
+  compares digests in constant time (unknown key ids are compared against a
+  dummy digest). Revoked, expired, unknown and malformed credentials all get the
+  same `401 Invalid device credential.` Revocation applies on the very next
+  request on every replica: there is no credential cache. `last_used_at` is
+  written at most once per `DEVICE_CREDENTIAL_LAST_USED_RESOLUTION_SECONDS`.
+- **Authorization.** A device principal holds only `gps:ingest`, and only for
+  its own vehicle: an event for another vehicle is refused with `403` and
+  audited (`gps.ingest_denied`, reason `vehicle_mismatch`). Every other route
+  answers `403`.
+- **No spoofing with shared credentials.** Once a vehicle has a usable device
+  credential, the service token and human users can no longer report GPS for
+  it (`403`, reason `vehicle_has_device_identity`). Vehicles without one keep
+  the existing service-token behaviour, so gateways and the simulator keep
+  working during enrolment. `GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS=true`
+  (staging and production values) accepts GPS only from devices.
+- **A device token is never combined with another credential.** A request that
+  carries `X-Device-Token` together with a bearer or service token is refused
+  with `401`.
+
+Lifecycle (all audited in the same transaction as the change):
+
+| Operation | Endpoint | Notes |
+| --------- | -------- | ----- |
+| Issue | `POST /vehicles/{id}/device-credentials` | `label`, `expires_in_days` (default `DEVICE_CREDENTIAL_DEFAULT_TTL_DAYS`, max `DEVICE_CREDENTIAL_MAX_TTL_DAYS`). At most `DEVICE_CREDENTIAL_MAX_ACTIVE_PER_VEHICLE` current credentials; the vehicle row is locked, so concurrent issues cannot exceed it. |
+| List / get | `GET /vehicles/{id}/device-credentials`, `GET /device-credentials/{id}` | Status `active`, `rotating`, `expired` or `revoked`; never the secret or digest. |
+| Rotate | `POST /device-credentials/{id}/rotate` | Issues a successor and returns its token once. `grace_seconds` (≤ `DEVICE_CREDENTIAL_ROTATION_MAX_GRACE_SECONDS`) keeps the old one working while the device switches; `0` revokes it at once. |
+| Revoke | `POST /device-credentials/{id}/revoke` | `reason` is required and recorded; effective immediately. |
+
+Audit actions: `device_credential.issue`, `device_credential.rotate`,
+`device_credential.revoke`, `device.auth_failed` (only for a real credential:
+wrong secret, revoked, expired; unknown key ids are metrics-only so an
+unauthenticated client cannot write audit rows), `gps.ingest_denied` and
+`gps.ingest_conflict`.
+
+**Shared rate limiting (Redis).** Device submissions are limited per vehicle
+with GCRA (`DEVICE_INGEST_RATE_LIMIT_PER_MINUTE` sustained,
+`DEVICE_INGEST_RATE_LIMIT_BURST` instantaneous); one Lua script reads and
+updates a single key atomically using the Redis server clock, so every replica
+draws from one budget. Failed device authentications are limited per
+(key id, client address): the key id is public, so limiting on it alone would
+let anyone lock a real device out. Limited requests get `429` with
+`Retry-After`. If Redis is unavailable, limiters fall back to per-process state
+(`fleetpulse_rate_limit_backend_fallbacks_total`) and ingestion continues.
+
+**Duplicates and replays.** For device submissions, Redis remembers each
+accepted `event_id` (per vehicle) with a payload digest for
+`GPS_INGEST_DEDUPE_TTL_SECONDS`. A resend with the same payload is answered
+`202` with `"duplicate": true` and is not published again; the same id with a
+different payload is refused with `409` and audited. The event is remembered
+only after Kafka acknowledged it, so a failed publish can always be retried.
+This is an optimisation and a tamper signal; durable idempotency remains the
+`event_id` primary key in PostgreSQL (delivery is at-least-once).
+
+Metrics: `fleetpulse_device_authentications_total{result}`,
+`fleetpulse_device_credential_events_total{event}`,
+`fleetpulse_rate_limit_decisions_total{limiter,result}`,
+`fleetpulse_rate_limit_backend_fallbacks_total{limiter}`,
+`fleetpulse_gps_ingest_duplicates_total{outcome}` and the new
+`fleetpulse_gps_ingest_total{result="forbidden"|"conflict"}` values.
+
+Example:
+
+```bash
+# fleet_admin issues a credential (the token is shown once)
+curl -s -X POST "$API/api/v1/vehicles/$VEHICLE_ID/device-credentials" \
+  -H "Authorization: Bearer $ADMIN_JWT" -H 'Content-Type: application/json' \
+  -d '{"label": "tracker-1", "expires_in_days": 90}'
+# the device reports its own vehicle
+curl -s -X POST "$API/api/v1/locations" -H "X-Device-Token: $DEVICE_TOKEN" \
+  -H 'Content-Type: application/json' -d @event.json
+```
+
+Limitations: credentials are bearer secrets (no mutual TLS or request
+signing), so TLS termination in front of the API is required; the duplicate
+guard covers device submissions only and only within its TTL; the simulator
+still uses shared credentials, so it cannot report enrolled vehicles; a
+credential's vehicle binding cannot be changed (revoke and issue a new one).
+
 ### Security configuration rules
 
 Staging and production refuse to start when: authentication is disabled, the
@@ -530,8 +647,8 @@ service/metrics tokens are too short. Secrets are held as `SecretStr` and are
 masked in logs.
 
 Known limitations: the access-token revocation check adds one database
-round-trip per authenticated request; the login limiter is per process rather
-than shared across replicas; there is no MFA or password reset-by-email flow;
+round-trip per authenticated request; while Redis is unreachable the
+login and device limiters fall back to per-process budgets; there is no MFA or password reset-by-email flow;
 audit retention is not automated; and the ephemeral development JWT secret
 means tokens are invalid after a restart. First-run bootstrap is not coordinated
 across replicas: if several instances start against an empty `users` table at
@@ -698,6 +815,125 @@ Validation behaviour:
 - Unknown fields are rejected, matching the strict request-model convention.
 - `GpsEvent.model_dump(mode="json")` produces a JSON-safe document with string
   UUIDs and ISO-8601 timestamps.
+
+## Event-time integrity (Milestone 1)
+
+A device clock can be wrong. Before this milestone, one observation dated in the
+future (for example `2099-01-01`) became the "latest" position of its vehicle
+and froze the Redis live location, the geofence state and route-deviation
+checks, because every later, correct observation looked older.
+
+**Rule.** An observation is invalid when
+`recorded_at > received_at + GPS_MAX_FUTURE_SKEW_SECONDS` (default 300 s, at
+most 3600 s) or `speed_kmph > GPS_MAX_SPEED_KMH` (default 400). Both boundaries
+are inclusive: exactly +300 s and exactly 400 km/h are valid; one millisecond
+or any fraction more is not. The rule lives in `app/services/event_time.py`
+and is enforced at every entry point and every reader:
+
+| Where | Behaviour on a violation |
+| ----- | ------------------------ |
+| `POST /api/v1/locations` | `422 validation_error`; `details[0].type` is `invalid_event_time` or `invalid_speed`; nothing is published |
+| GPS worker and evaluation worker | dead-lettered once (`attempts=1`, `error_type` `invalid_event_time`/`invalid_speed`, registry category `schema_validation`); the handler never runs, so nothing is persisted, projected or evaluated |
+| DLQ replay | the replay fails permanently with that error code and nothing is republished |
+| Redis live-location script | the write is refused; a *stored* entry that violates the rule never wins a comparison, so the next valid event recovers the vehicle |
+| Projection rebuild / replay / route deviation "has newer" / retention keep-latest | rows violating the rule are ignored |
+| PostgreSQL | `ck_gps_telemetry_recorded_at_not_future`: `recorded_at <= received_at + 1 hour` (added `NOT VALID`) |
+
+History endpoints still show legacy future-dated rows until remediation
+quarantines them, so nothing disappears silently.
+
+### Timestamp trust contract
+
+`received_at` is never read from a device payload.
+
+- The API stamps each published record with the Kafka header
+  `x-fleetpulse-ingested-at` (UTC ISO-8601) when it accepts the request.
+- Consumers validate against `min(header, consumer clock)`. A header can only
+  make validation **stricter**: a forged future header is capped by the
+  consumer clock, and a record without the header (a direct Kafka producer, or
+  an API pod older than this contract) is validated against the consumer clock.
+  Direct producers therefore get no extra latitude, whatever headers they send.
+- The DLQ keeps the reference time (`dlq_messages.original_ingested_at`, the
+  envelope field `original_ingested_at`; rows registered earlier fall back to
+  the server-side `quarantined_at`). A replay re-validates against it and
+  re-publishes it in the header, so an event never becomes valid just because
+  it waited in the DLQ. Redeliveries only ever move it earlier.
+- `gps_telemetry.received_at` remains PostgreSQL's `now()`.
+
+### Metrics
+
+- `fleetpulse_gps_event_time_rejections_total{source, reason}`: `source` is
+  `api`, `gps`, `evaluation`, `dlq_replay` or `redis`; `reason` is
+  `invalid_event_time` or `invalid_speed`.
+- `fleetpulse_geofence_evaluations_total{result="healed"}`: geofence state
+  repaired on the fly by the evaluator.
+- `fleetpulse_telemetry_remediation_total{step, outcome}`: `step` is
+  `quarantine`, `geofence_state` or `redis`.
+
+No label carries an identifier.
+
+### Remediation of legacy data
+
+`python -m app.workers.telemetry_remediation` repairs data written before this
+milestone. A **dry run is the default** and only reads (PostgreSQL in a
+`READ ONLY` transaction, Redis with scans). It prints one JSON summary:
+
+```powershell
+python -m app.workers.telemetry_remediation
+python -m app.workers.telemetry_remediation --execute --confirm --operator jane.doe --reason "INC-123"
+python -m app.workers.telemetry_remediation --validate-constraint --confirm
+```
+
+An execution:
+
+1. moves each violating `gps_telemetry` row, unchanged, into
+   `gps_telemetry_quarantine` (with `reason`, `detail`, the skew used,
+   `run_id` and `quarantined_at`) and deletes it **in the same transaction**,
+   in batches of `--batch-size` rows (`FOR UPDATE SKIP LOCKED`);
+2. heals geofence state whose `last_recorded_at`, `pending_since` or
+   `state_changed_at` is in the future: progress falls back to the baseline,
+   a pending transition that started in the future is dropped, and a
+   plausible pending transition and the current zone are kept, so no
+   duplicate enter/exit alert can result;
+3. scans every Redis namespace (legacy, active, shadow) and replaces each
+   still-poisoned entry with the vehicle's newest valid PostgreSQL row, or
+   removes it when there is none. The Lua script re-checks atomically that the
+   entry is still poisoned, so a concurrent valid write always wins.
+
+It is serialised by an advisory lock, recorded in `telemetry_remediation_runs`
+and audited (`telemetry_remediation.started/completed/failed`,
+`telemetry_remediation.constraint_validated`). Every step is idempotent: after a
+crash or `--max-batches`, rerun the same command (exit code 3 means
+"incomplete, rerun"). A run left `running` by a killed process is marked
+`interrupted` by the next one. `--validate-constraint` exits 4 without changing
+anything while a violating row remains.
+
+The Alembic downgrade restores every quarantined row into `gps_telemetry`
+before dropping the table and refuses to proceed if any row cannot be restored.
+
+### Safe deployment sequence
+
+Old workers know nothing about the rule, so order matters:
+
+1. **Migrate first** (Helm runs it as a pre-upgrade hook). From this moment
+   PostgreSQL refuses rows more than one hour ahead. An old GPS worker writes
+   Redis only after its PostgreSQL insert committed, so it can no longer put
+   such an event into Redis either; the event is retried and dead-lettered.
+2. **Deploy the API and every worker** (GPS, evaluation, DLQ replay, replay
+   job, retention). Set `GPS_MAX_FUTURE_SKEW_SECONDS`/`GPS_MAX_SPEED_KMH` in
+   the shared ConfigMap (`config:` in the Helm values) so every pod agrees.
+3. **Wait until no old pod is left**, then run the remediation **dry run**,
+   review it, and execute it.
+4. **Validate the constraint** (`--validate-constraint --confirm`). It scans the
+   table under a lock that does not block reads or writes.
+
+Residual risk during step 2 (until old pods are gone): an old pod can still
+accept an event between +5 minutes and +1 hour ahead (allowed by the database
+ceiling), and old evaluation, rebuild or replay workers do not apply the
+rule. The new Redis script treats such stored entries as poisoned and the new
+evaluator heals such geofence state on the next event; step 3 cleans up the
+rest. Keep the window short and do not start a projection rebuild while it is
+open.
 
 ## Vehicle GPS simulator
 
@@ -886,12 +1122,22 @@ exception details:
 
 | Status | Code               | Typical cause                              |
 | ------ | ------------------ | ------------------------------------------ |
-| 400    | `bad_request`      | Empty PATCH payload or data constraint     |
+| 400    | `bad_request`      | Empty PATCH payload, data constraint or malformed `Idempotency-Key` |
 | 404    | `not_found`        | Unknown entity or route                    |
 | 409    | `conflict`         | Duplicate value, active assignment or invalid transition |
-| 422    | `validation_error` | Schema or query validation failure         |
+| 409    | `event_in_flight`  | The same GPS `event_id` is still being published (`Retry-After`) |
+| 409    | `idempotency_resource_gone` / `idempotency_replay_unavailable` | Idempotent replay cannot return the original result |
+| 413    | `payload_too_large` | Body larger than `MAX_REQUEST_BODY_BYTES`  |
+| 422    | `validation_error` | Schema or query validation failure, including `page` > 10000 |
+| 422    | `idempotency_key_reused` | Same `Idempotency-Key`, different request |
 | 500    | `internal_error`   | Unexpected server failure                  |
-| 503    | `service_unavailable` | Kafka delivery failed or is disabled    |
+| 503    | `service_unavailable` | Kafka delivery failed or is disabled, or a backing service is unreachable |
+| 503    | `database_timeout` / `database_unavailable` | PostgreSQL slow, pool exhausted or unreachable (`Retry-After: 2`) |
+
+The Milestone 4 contract (pagination bound, body limit, idempotency keys,
+trusted proxies, database timeouts) is described in
+[`docs/reliability.md`](docs/reliability.md); incident procedures are in
+[`docs/runbooks.md`](docs/runbooks.md).
 
 ## GPS ingestion
 
@@ -1007,10 +1253,167 @@ queued by the API.
   confirmed). The producer may still deliver that event once the broker
   recovers; idempotence prevents duplicates, but clients must treat `503` as
   "unknown", not "definitely not delivered".
-- No retries, batching, compression, TLS/SASL or authentication are configured
-  for the producer; the local broker is a single KRaft node with PLAINTEXT
-  listeners.
+- No batching or compression is configured for the producer. The default
+  local broker is a single KRaft node with PLAINTEXT listeners; TLS/SASL and a
+  three-broker durability and ACL cluster are described in
+  [Kafka security and durability](#kafka-security-and-durability-milestone-2).
 - No schema registry: the JSON contract is versioned by `schema_version` only.
+
+## Kafka security and durability (Milestone 2)
+
+Every Kafka client of the application (the API producer, the GPS and DLQ
+consumers, both DLQ producers, the DLQ reader and topic administration) is
+built from one `KafkaSecurity` object (`app/infrastructure/kafka_security.py`)
+via `**security.client_kwargs()`. A unit test parses `app/` and fails if any
+`AIOKafka*` client is constructed without it, so producers, consumers and
+admin clients cannot drift apart.
+
+### Transport security
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `KAFKA_SECURITY_PROTOCOL` | `PLAINTEXT` | `PLAINTEXT`, `SSL`, `SASL_SSL`, `SASL_PLAINTEXT` |
+| `KAFKA_SASL_MECHANISM` | unset | `SCRAM-SHA-512` (recommended), `SCRAM-SHA-256`, `PLAIN` |
+| `KAFKA_SASL_USERNAME` / `KAFKA_SASL_PASSWORD` | unset | password only from the environment / a Secret |
+| `KAFKA_SSL_CAFILE` | system trust store | PEM CA bundle of the brokers |
+| `KAFKA_SSL_CERTFILE` / `KAFKA_SSL_KEYFILE` / `KAFKA_SSL_KEY_PASSWORD` | unset | mutual TLS (set together) |
+| `KAFKA_SSL_CHECK_HOSTNAME` | `true` | `false` is refused in staging/production |
+| `KAFKA_SSL_MINIMUM_VERSION` | `TLSv1.3` | `TLSv1.2` for brokers that cannot negotiate 1.3 |
+| `KAFKA_ALLOW_PLAINTEXT` | `false` | required to run PLAINTEXT in staging/production |
+
+Rules enforced at startup (and mirrored at Helm render time):
+
+- SASL protocols need a mechanism, a username and a non-empty password.
+  `PLAIN` over `SASL_PLAINTEXT` (cleartext password) is refused.
+- SASL or TLS settings given for a protocol that would ignore them are refused
+  rather than silently dropped.
+- TLS always verifies the broker certificate (`CERT_REQUIRED`); only the
+  hostname check can be disabled, and only outside staging/production.
+- Kafka processes run a pre-flight check before connecting (password present,
+  TLS files readable and parseable) and exit with a log-safe reason. Processes
+  that never use Kafka (alert monitor, migrations, replay, retention) do not
+  need the Kafka credential Secret.
+- Passwords are `SecretStr` and never appear in logs, `repr`, or settings
+  validation errors (`hide_input_in_errors`). Startup logs describe the
+  posture only, e.g. `SASL_SSL sasl=SCRAM-SHA-512 ca=custom client_cert=no
+  hostname_check=on min_tls=TLSv1.3`.
+
+Authorization (Kafka ACLs) is not configured by FleetPulse. The application user
+needs: Write and Describe on `gps.events` and the DLQ topic, Read on
+`gps.events`, Read on both consumer groups, Read on the DLQ topic for
+inspection/replay, and Create/DescribeConfigs on the topics (plus AlterConfigs
+in `reconcile` mode).
+
+### Topic durability
+
+| Setting | Default (dev) | Production | Purpose |
+| --- | --- | --- | --- |
+| `KAFKA_GPS_REPLICATION_FACTOR` | `1` | `3` | replicas per partition |
+| `KAFKA_MIN_INSYNC_REPLICAS` | `1` | `2` | replicas that must hold an `acks=all` write; applied to `gps.events` and both DLQ topics |
+| `KAFKA_GPS_RETENTION_MS` | 7 days | 7 days | redelivery / rebuild horizon (min 1 h) |
+| `KAFKA_DLQ_RETENTION_MS` | 30 days | 30 days | dead letters outlive the events they describe (min 1 day) |
+| `KAFKA_TOPIC_CONFIG_MODE` | `reconcile` | `verify` (staging too) | see below |
+
+- `KAFKA_MIN_INSYNC_REPLICAS` may not exceed the replication factor (startup
+  and render fail). Replication 3 / min ISR 2 tolerates one broker down without
+  refusing writes and without acknowledging a write held by a single replica.
+- Topic creation is idempotent and race-safe (several workers starting at once
+  is fine). An existing topic's partitions and replication factor must match;
+  a mismatch stops the process — FleetPulse never repartitions a topic.
+- Every difference is planned first (read-only) and classified:
+  `safe` (longer retention), `availability` (higher `min.insync.replicas`:
+  writes are refused sooner, nothing is lost) or `data-loss` (shorter
+  retention, after which the broker deletes older records; lower
+  `min.insync.replicas`; or a value that cannot be read).
+- `verify` (staging and production): a process only describes its topics. A
+  missing topic, a shape mismatch or **any** difference stops it, and it never
+  creates or alters anything, so runtime principals need no Create or
+  AlterConfigs ACL.
+- `reconcile` (local development): a process creates a missing topic and
+  applies `safe`/`availability` changes, preserving other dynamic overrides.
+  A `data-loss` change is refused and the topic is left untouched.
+- Provisioning is a separate, privileged step:
+  `python -m app.workers.kafka_topic_admin plan` (read-only; `--check` exits 3
+  on any difference) and `... apply` (creates topics, applies safe changes).
+  A data-loss change is applied only with explicit per-topic approval,
+  `apply --approve-data-loss <topic>`; without it the command exits 3 and
+  changes nothing on that topic. Helm runs `apply` as a pre-install/pre-upgrade
+  Job with a dedicated topic-admin principal (`kafka.topicProvisioning`).
+- Results are counted in `fleetpulse_kafka_topic_checks_total{outcome}`
+  (`created`, `unchanged`, `reconciled`, `mismatch`, `error`; a refused
+  data-loss change counts as `mismatch`).
+
+### Least-privilege ACLs
+
+`app/infrastructure/kafka_acls.py` derives every principal's ACLs from the
+settings (topic and group names). Print them for an administrator or a Strimzi
+`KafkaUser`:
+
+```bash
+python -m app.workers.kafka_topic_admin acls --role gps-worker --principal User:fleetpulse-gps-worker
+python -m app.workers.kafka_topic_admin acls --role keda --principal User:fleetpulse-keda --format strimzi
+```
+
+| Role | Data access | Also |
+| --- | --- | --- |
+| `api` | Write `gps.events`; Read both DLQ topics (group-less inspection) | Describe/DescribeConfigs `gps.events` |
+| `gps-worker` | Read `gps.events` in its group; Write `gps.events.dlq` | Describe/DescribeConfigs both |
+| `evaluation-worker` | Read `gps.events` in its group; Write the evaluation DLQ | Describe/DescribeConfigs both |
+| `dlq-replay-worker` | Read both DLQ topics (group-less); Write `gps.events` | Describe |
+| `topic-admin` | none | Create, Describe, DescribeConfigs, AlterConfigs on the three topics |
+| `keda` | none | Describe `gps.events` and both consumer groups (lag only) |
+
+No role gets `All`, Delete, Alter (ACL changes), cluster permissions or
+wildcard resources. With `KAFKA_TOPIC_CONFIG_MODE=reconcile` the runtime roles
+also get Create and AlterConfigs on their own topics. Idempotent producers need
+no cluster ACL on Kafka 3.x (Write implies IdempotentWrite).
+
+### Behaviour when replicas are missing (at-least-once, never exactly-once)
+
+All producers use `acks=all` with idempotence. When fewer than
+`min.insync.replicas` replicas are in sync, the broker refuses the write
+(`NOT_ENOUGH_REPLICAS`) and nothing is acknowledged:
+
+- API: the publication fails within `KAFKA_DELIVERY_TIMEOUT_SECONDS` and the
+  request answers `503`. The record stays buffered in the producer and may still
+  be written once replicas return — treat `503` as "unknown", never as "lost".
+  Idempotence prevents a duplicate of that buffered record.
+- Consumer workers: when a dead letter cannot be written, the worker stops
+  without committing the offset (fail-stop) and exits non-zero. After a restart
+  the event is redelivered, so nothing acknowledged is lost and nothing is
+  skipped. Redelivery is at-least-once; duplicate persistence is prevented by
+  the durable idempotency table, not by Kafka.
+
+### Secure local cluster
+
+`docker compose --profile kafka-secure` runs a separate three-broker SASL_SSL
+cluster with ACL authorization (deny by default) and local-only certificates
+and credentials, alongside the default PLAINTEXT broker, which is unchanged. See
+[ops/kafka-secure/README.md](ops/kafka-secure/README.md). The integration
+tests for it are marked `kafka_secure` (excluded by default, included by
+`pytest -m ""`):
+
+- `tests/integration/test_kafka_security.py`: TLS 1.3, SCRAM-SHA-512/256, PLAIN
+  and mutual TLS round trips; rejection of wrong passwords, unknown users, the
+  wrong mechanism, an untrusted CA, a wrong hostname, plaintext clients and mTLS
+  without a client certificate, each checked on the client and the broker side
+  and for password leaks.
+- `tests/integration/test_kafka_durability.py`: idempotent and concurrent topic
+  creation, safe reconciliation, verify mode (never creates or alters), refusal
+  of data-loss changes and the approved provisioning path, shape mismatches;
+  replication factor 3 / `min.insync.replicas=2` with one broker down (writes
+  acknowledged) and two down (nothing acknowledged), recovery with exact
+  consumer-group offsets; producer and consumer recovery across a broker
+  restart; DLQ delivery during a broker outage.
+- `tests/integration/test_kafka_acls.py`: each role's real clients work with
+  exactly its generated ACLs, and everything outside the role (other groups and
+  topics, producing where only reading is allowed, creating, altering or
+  deleting topics) is refused by the broker; a principal without ACLs is
+  refused everything; runtime roles cannot create missing topics.
+- `deploy/kind/scripts/verify-keda-sasl.sh` (not part of pytest; needs the Kind
+  cluster with KEDA): the chart's TriggerAuthentication against real KEDA over
+  SASL_SSL with KEDA's own least-privilege principal; scale up on lag and back
+  down; wrong password, missing Secret and untrusted CA never scale.
 
 ## Kafka GPS consumer worker
 
@@ -2573,6 +2976,21 @@ If `ALLOWED_HOSTS` is not `*`, add `host.docker.internal` to it, otherwise the
 API refuses the local Prometheus scrape with `400 Invalid host header`. (On
 Kubernetes the Helm chart handles this; see `deploy/README.md`, "Prometheus
 scraping".)
+
+**Requests occasionally take about 2 seconds on Windows**
+
+On Windows, `localhost` resolves to `::1` first. Docker Desktop's published
+PostgreSQL port refuses the IPv6 attempt only after about 2 seconds, and then
+the client falls back to IPv4. Every *new* database connection pays that
+delay.
+
+This is easy to miss, because pooled connections are reused. Under
+concurrency above `DB_POOL_SIZE`, though, overflow connections are opened and
+closed continuously. In the Milestone 4 load test this produced a p99 of
+about 2.1 s.
+
+Use `127.0.0.1` instead of `localhost` in `DATABASE_URL` for local
+development. Linux hosts and Kubernetes are not affected.
 
 **The alert monitor created hundreds of alerts**
 

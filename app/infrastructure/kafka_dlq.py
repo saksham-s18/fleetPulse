@@ -21,6 +21,7 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -32,12 +33,14 @@ from app.core.context import (
     KAFKA_DLQ_MESSAGE_ID_HEADER,
     KAFKA_DLQ_REPLAY_ID_HEADER,
 )
+from app.infrastructure.kafka_security import PLAINTEXT, KafkaSecurity
 from app.observability.tracing import (
     SpanKind,
     inject_trace_headers,
     kafka_attributes,
     start_span,
 )
+from app.services.event_time import INGESTED_AT_HEADER, format_ingested_at
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,7 @@ class KafkaDlqReplayPublisher:
         *,
         bootstrap_servers: str,
         delivery_timeout_seconds: float,
+        security: KafkaSecurity | None = None,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -89,9 +93,11 @@ class KafkaDlqReplayPublisher:
         self._delivery_timeout_seconds = delivery_timeout_seconds
         self._started = False
         self._closed = False
+        self._security = security or PLAINTEXT
         self._producer = AIOKafkaProducer(
             bootstrap_servers=bootstrap_servers,
             client_id="fleetpulse-dlq-replay-producer",
+            **self._security.client_kwargs(),
             acks="all",
             enable_idempotence=True,
             request_timeout_ms=int(delivery_timeout_seconds * 1000),
@@ -116,6 +122,7 @@ class KafkaDlqReplayPublisher:
         correlation_id: str | None,
         dlq_message_id: UUID | None = None,
         replay_id: UUID | None = None,
+        ingested_at: datetime | None = None,
     ) -> ReplayReceipt:
         """Publish one unmodified payload and wait for the broker ack.
 
@@ -133,6 +140,10 @@ class KafkaDlqReplayPublisher:
             headers.append((KAFKA_DLQ_MESSAGE_ID_HEADER, str(dlq_message_id).encode("ascii")))
         if replay_id is not None:
             headers.append((KAFKA_DLQ_REPLAY_ID_HEADER, str(replay_id).encode("ascii")))
+        if ingested_at is not None:
+            # The original trusted receive time travels with the replay, so the
+            # consumer validates event time exactly as it did the first time.
+            headers.append((INGESTED_AT_HEADER, format_ingested_at(ingested_at)))
         with start_span(
             f"send {topic}",
             kind=SpanKind.PRODUCER,
@@ -187,6 +198,7 @@ class KafkaDlqPayloadReader:
         *,
         bootstrap_servers: str,
         timeout_seconds: float,
+        security: KafkaSecurity | None = None,
     ) -> None:
         if not bootstrap_servers:
             raise ValueError("bootstrap_servers must not be empty")
@@ -194,6 +206,7 @@ class KafkaDlqPayloadReader:
             raise ValueError("timeout_seconds must be positive")
         self._bootstrap_servers = bootstrap_servers
         self._timeout_ms = max(1, int(timeout_seconds * 1000))
+        self._security = security or PLAINTEXT
 
     async def fetch(self, *, topic: str, partition: int, offset: int) -> bytes:
         """Return the raw DLQ envelope at exactly ``offset``.
@@ -214,6 +227,7 @@ class KafkaDlqPayloadReader:
         consumer = AIOKafkaConsumer(
             bootstrap_servers=self._bootstrap_servers,
             client_id="fleetpulse-dlq-inspector",
+            **self._security.client_kwargs(),
             group_id=None,
             enable_auto_commit=False,
             # Never silently jump to another record: an out-of-range seek is
