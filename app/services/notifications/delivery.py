@@ -55,7 +55,7 @@ from app.services.notifications.templates import (
 logger = logging.getLogger(__name__)
 
 _CHANNEL = "email"
-_SETTLE_ATTEMPTS = 6
+_pause = asyncio.sleep
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +262,10 @@ class DeliveryRunner:
             )
         )
         if (recent or 0) >= self._settings.email_max_per_recipient_per_hour:
+            # The inbox has no limit. Whoever switched it off relies on e-mail and
+            # would otherwise never learn of this event.
+            notification.in_app = True
+            await session.commit()
             raise SuppressedError("rate_limited")
         return recipient.email, notification_email(
             organization=organization.name,
@@ -346,18 +350,21 @@ class DeliveryRunner:
         error: str | None,
         retry_in: float | None = None,
     ) -> None:
-        """Record the result, insisting: forgetting it means sending twice."""
-        for attempt in range(1, _SETTLE_ATTEMPTS + 1):
+        """Record the result, insisting for a whole lease: forgetting it means sending twice."""
+        pause, waited = 0.5, 0.0
+        while True:
             try:
                 settled = await self._write(claim, status, error=error, retry_in=retry_in)
                 break
             except (SQLAlchemyError, OSError, TimeoutError) as exc:
-                if attempt == _SETTLE_ATTEMPTS:
+                if waited + pause > self._lease.total_seconds():
                     raise
                 logger.warning(
                     "Could not record a delivery result (%s); trying again", type(exc).__name__
                 )
-                await asyncio.sleep(min(0.25 * 2**attempt, 5.0))
+                await _pause(pause)
+                waited += pause
+                pause = min(2 * pause, 5.0)
         if not settled:
             logger.warning("Delivery result %s discarded: the lease was lost", status.value)
             return

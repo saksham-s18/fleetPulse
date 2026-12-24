@@ -409,6 +409,12 @@ GPS_INGEST_DUPLICATES = Counter(
     registry=REGISTRY,
 )
 
+#: Counted where the event is written, so that it also moves without a dispatcher.
+NOTIFICATION_EVENTS_QUEUED = Counter(
+    "fleetpulse_notification_events_queued_total",
+    "Fleet events written for the notification worker.",
+    registry=REGISTRY,
+)
 NOTIFICATION_EVENTS = Counter(
     "fleetpulse_notification_events_total",
     "Fleet events the dispatcher finished or retried, by outcome.",

@@ -304,6 +304,19 @@ groups:
           summary: "Fleet events wait more than five minutes for their notifications"
           description: "The dispatcher is stopped, failing or overloaded. See docs/runbooks.md (Runbook: Notifications delayed)."
 
+      - alert: FleetPulseNotificationWorkerMissing
+        # The queue gauges come from the notification worker itself: without one
+        # there is no gauge, and without a scrape target nothing else fires.
+        expr: |
+          (sum(increase(fleetpulse_notification_events_queued_total[30m])) > 0)
+          unless on ()
+          (max(fleetpulse_worker_up{worker="notification"}) >= 0)
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Fleet events are queued, but no notification worker is running"
+          description: "Nobody is told about them. See docs/runbooks.md (Runbook: Notifications delayed)."
+
       - alert: FleetPulseEmailQueueStuck
         expr: max(fleetpulse_notification_oldest_pending_seconds{stage="delivery"}) > 900
         for: 5m
@@ -313,9 +326,10 @@ groups:
           description: "See docs/runbooks.md (Runbook: Notifications delayed)."
 
       - alert: FleetPulseEmailProviderFailing
-        # Many attempts and not one accepted message.
+        # Several attempts and not one accepted message. A single message makes four
+        # in its first minutes, so this also works where few e-mails are sent.
         expr: |
-          (sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}[15m])) > 5)
+          (sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}[15m])) > 3)
           unless on ()
           (sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="accepted"}[15m])) > 0)
         for: 5m

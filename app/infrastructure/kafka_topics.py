@@ -570,14 +570,19 @@ async def _wait_until_visible(admin: Any, name: str) -> None:
 
 async def _brokers_without(admin: Any, name: str) -> list[int] | None:
     """Brokers that cannot serve ``name`` yet; ``None`` when no broker answered."""
-    cluster = await admin.describe_cluster()
+    try:
+        cluster = await admin.describe_cluster()
+    except (KafkaError, OSError):
+        # It asks a random broker, which may just have died. The client then
+        # refreshes its list, and the topic exists: ask again.
+        return None
     nodes = [int(broker["node_id"]) for broker in cluster.get("brokers") or []]
 
     async def serves(node_id: int) -> bool | None:
         try:
             # The public describe_topics() cannot choose the broker it asks.
             answer = await admin._send_request(MetadataRequest([name]), node_id)
-        except KafkaError:
+        except (KafkaError, OSError):
             return None  # it cannot serve any client either
         topic = next(iter(_as_object(answer)["topics"]), None)
         if topic is None or topic["error_code"] == _UNKNOWN_TOPIC_OR_PARTITION:

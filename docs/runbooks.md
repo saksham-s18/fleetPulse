@@ -212,8 +212,11 @@ path is affected.
 
 ## Runbook: Dead letters accumulating
 
-These are `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
-`FleetPulseDlqOldestMessageStale`.
+Messages wait: `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
+`FleetPulseDlqOldestMessageStale`. Replaying them fails: `FleetPulseDlqReplayFailures`,
+`FleetPulseDlqReplayPublicationFailures`, `FleetPulseDlqReplayLeaseExpired` and
+`FleetPulseDlqReplayStalled`. They are not listed completely:
+`FleetPulseDlqRegistryDegraded`.
 
 1. List what was dead-lettered: `GET /api/v1/dlq/stats` and
    `GET /api/v1/dlq/messages?status=registered`. Payload inspection
@@ -233,10 +236,25 @@ These are `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
    persisted is a no-op, because of the `event_id` uniqueness.
 4. If `FleetPulseDlqReplayStalled` fires, the replay worker is not running or
    cannot obtain its lease.
+5. `FleetPulseDlqReplayFailures` and `FleetPulseDlqReplayPublicationFailures`:
+   `GET /api/v1/dlq/replays?status=failed` gives the reason of each. Fix it, then
+   request the replay again.
+6. `FleetPulseDlqReplayLeaseExpired`: a replay worker died or paused longer than its
+   lease, and another one took over. Look for crashes and slow database calls.
+7. `FleetPulseDlqRegistryDegraded`: the messages are safe in the dead-letter topic,
+   but PostgreSQL did not record them, so the API does not list them. Restore
+   PostgreSQL, then compare the topic with the list.
 
 ---
 
 ## Runbook: Worker crash or crash loop
+
+- `FleetPulseWorkerRestarting`: the worker started more than twice in 15 minutes.
+- `FleetPulseTargetDown`: Prometheus cannot reach the process, API or worker. If it
+  runs, check the scrape address, `WORKER_METRICS_HOST` and the network policy.
+- `FleetPulseConsumerErrors`: a consumer could neither process a message nor
+  dead-letter it, and stopped without moving its offset. Restore what it needs
+  (PostgreSQL, the dead-letter topic); after its restart it reads the message again.
 
 1. Check the logs of the last terminated container
    (`kubectl logs --previous`). Usual causes:
@@ -442,13 +460,15 @@ An organization whose owner lost access: issue
 
 ## Runbook: Notifications delayed
 
-`FleetPulseNotificationEventsWaiting` (events) and `FleetPulseEmailQueueStuck`
-(messages). GPS ingestion and shipment evaluation are not affected: they only
+`FleetPulseNotificationEventsWaiting` (events), `FleetPulseEmailQueueStuck`
+(messages) and `FleetPulseNotificationWorkerMissing` (no worker reports at all: the
+first two are measured by the worker itself and stay silent without one). GPS ingestion and shipment evaluation are not affected: they only
 write the event row and never wait for a notification.
 
 1. **Does the worker run?** `fleetpulse_worker_up{worker="notification"}`. If
-   not: [Worker crash](#runbook-worker-crash-or-crash-loop). With
-   `NOTIFICATIONS_ENABLED=false` no events are queued at all.
+   not: [Worker crash](#runbook-worker-crash-or-crash-loop). No such series: it is
+   not deployed, scaled to 0 or not scraped. If you do not want notifications, set
+   `NOTIFICATIONS_ENABLED=false`; then no events are queued at all.
 2. **Does it fail?** `fleetpulse_notification_events_total{outcome="retry"}`
    and the worker's log. A database failure stops the batch; it is repeated
    completely, without duplicates.
@@ -481,6 +501,10 @@ write the event row and never wait for a notification.
    | `worker_lost` | the worker died during every attempt | read its logs around the attempts, then retry |
    | `internal_error` | a defect | the worker's log names the exception type |
    | `restored` | held back by a database restore | retry it if it still matters |
+
+   `FleetPulseEmailProviderFailing` counts attempts, not messages. If all of them
+   belong to one message with `recipient_deferred`, that one mailbox is the problem
+   (full, or greylisting), not the provider.
 
 2. Temporary errors are retried `EMAIL_MAX_ATTEMPTS` times with growing pauses.
    No message is lost during an outage that is shorter than that schedule; after
@@ -647,7 +671,9 @@ constantly.
 
 ## Runbook: Alert generation failure / delay surge
 
-Signals: `FleetPulseSevereDelaysSurging`, evaluation DLQ growth
+Signals: `FleetPulseSevereDelaysSurging`, `FleetPulseAlertMonitorFailing` (the alert
+monitor's cycles fail: silent vehicles are not reported and quiet shipments are not
+evaluated again; its log names the exception, usually the database), evaluation DLQ growth
 (`FleetPulseDeadLettersGrowing{consumer="evaluation"}`), or expected
 `SHIPMENT_DELAY` / `PROLONGED_STOP` alerts missing.
 

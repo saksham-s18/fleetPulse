@@ -10,7 +10,14 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 empty="fleetpulse_backup_check_$$"
 source_database="$PGDATABASE"
-trap 'sql -c "DROP DATABASE IF EXISTS \"$empty\" WITH (FORCE)" 2>/dev/null || true; rm -rf "$work"' EXIT
+cleanup() {
+  local database
+  for database in "$empty" "${empty}_older"; do
+    sql -c "DROP DATABASE IF EXISTS \"$database\" WITH (FORCE)" 2>/dev/null || true
+  done
+  rm -rf "$work"
+}
+trap cleanup EXIT
 failures=0
 
 refused() { # refused <what> <expected message> <command...>
@@ -48,6 +55,18 @@ refused "a damaged dump" "checksum mismatch" into "$empty" "$work/damaged.dump"
 cp "$dump" "$work/short.dump"
 sed -E 's/^(rows alembic_version) .*/\1 7/' "${dump%.dump}.manifest" >"$work/short.manifest"
 refused "a restore with other row counts" "differs from the manifest" into "$empty" "$work/short.dump"
+
+# The backup taken right before the release that added notifications.
+PGDATABASE="$empty" sql -c "DROP TABLE notification_deliveries CASCADE" 2>/dev/null
+older="$(PGDATABASE="$empty" "$here/backup.sh" "$work/older" 2>/dev/null)"
+sql -c "CREATE DATABASE \"${empty}_older\" TEMPLATE template0"
+if output="$(into "${empty}_older" --hold-email "$older" 2>&1)"; then
+  echo "ok   a backup from before the notification tables, with --hold-email"
+else
+  echo "FAIL (a backup from before the notification tables cannot be restored with --hold-email)"
+  echo "$output"
+  failures=$((failures + 1))
+fi
 
 refused "a database without FleetPulse's schema" "" env PGDATABASE=postgres "$here/backup.sh" "$work/other"
 if [ -n "$(find "$work/other" -mindepth 1 2>/dev/null)" ]; then

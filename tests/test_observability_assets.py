@@ -163,6 +163,8 @@ def test_every_alert_leads_to_a_runbook_that_exists() -> None:
         named = re.search(r"\(Runbook: (.+?)\)", rule["annotations"].get("description", ""))
         assert named, f"{rule['alert']} names no runbook"
         assert named.group(1) in runbooks, rule["alert"]
+        section = text.split(f"## Runbook: {named.group(1)}\n", 1)[1].split("\n## ", 1)[0]
+        assert rule["alert"] in section, f"{rule['alert']} is not explained in its runbook"
     assert contents == runbooks  # the table of contents is complete
 
 

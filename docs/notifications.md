@@ -84,6 +84,11 @@ No storms:
 Texts name the vehicle, shipment, driver or device. They never contain
 coordinates, licence numbers, credentials or key ids.
 
+The same events appear in the history of a vehicle or shipment
+(`GET /vehicles/{id}/intelligence/events`). Those about devices, their credentials,
+maintenance and drivers are neither listed nor counted there for a caller who may not
+read these subjects.
+
 ## Who is told
 
 At the moment of dispatch a recipient must have an active account, an active
@@ -190,8 +195,9 @@ Immediately before sending, the worker checks again whether the member is still
 active, may still read the subject and still wants the e-mail, whether the
 organization is active, and whether the notification is recent. Otherwise the
 message is `suppressed`. A recipient gets at most
-`EMAIL_MAX_PER_RECIPIENT_PER_HOUR` notification e-mails per hour; the rest stays
-in the inbox.
+`EMAIL_MAX_PER_RECIPIENT_PER_HOUR` notification e-mails per hour; the rest is
+`suppressed` as `rate_limited` and is in the inbox, also for members who switched the
+inbox off.
 
 ## Invitations by e-mail
 
@@ -249,7 +255,8 @@ python -m app.workers.notification_worker --requeue-failed  # after fixing a def
 - `NOTIFICATIONS_ENABLED=false` stops queueing. Without a running worker, set it:
   otherwise events wait, and those younger than the age limit are sent later.
 - Retention deletes notifications after `RETENTION_NOTIFICATIONS_DAYS` together
-  with their deliveries. An event that waits for its notification is kept.
+  with their deliveries. The events themselves (`intelligence_events`) have no
+  retention policy yet, waiting or not.
 - Metrics: `fleetpulse_notification_*` and `fleetpulse_notifications_created_total`,
   shown in the *Notifications* section of the dashboard. Runbooks:
   [Notifications delayed](runbooks.md#runbook-notifications-delayed),
@@ -260,6 +267,12 @@ python -m app.workers.notification_worker --requeue-failed  # after fixing a def
 
 - Bounces and spam complaints are not processed; they are visible with the
   provider only. A mistyped address that the provider accepts stays `accepted`.
+- Delivery is at least once. A message is sent twice when the worker dies, or cannot
+  reach the database for longer than `EMAIL_LEASE_SECONDS`, between the provider's
+  answer and recording it, or when the connection breaks before the answer arrives.
+  Both copies have the same `Message-ID`.
+- SMTP was tested against a local server only, never against a hosted provider. Send
+  yourself an invitation before you rely on it.
 - E-mails are in English, in the organization's time zone.
 - Conditions based on time are noticed at the next sweep, five minutes by default.
 - After a database restore, messages sent since the backup are unknown to it. See

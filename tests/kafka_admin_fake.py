@@ -9,7 +9,7 @@ the integration tests against real brokers.
 
 from typing import Any, ClassVar
 
-from aiokafka.errors import KafkaConnectionError, TopicAlreadyExistsError
+from aiokafka.errors import KafkaConnectionError, NodeNotReadyError, TopicAlreadyExistsError
 
 
 class FakeAdmin:
@@ -26,6 +26,9 @@ class FakeAdmin:
     metadata_lag: ClassVar[dict[int, int]] = {}
     #: brokers that do not answer at all
     unreachable: ClassVar[set[int]] = set()
+    #: how often the cluster is asked for after a creation while the client still
+    #: picks a dead broker
+    cluster_errors: ClassVar[int] = 0
     #: partitions of every topic have no leader for this many more answers
     leaderless: ClassVar[int] = 0
 
@@ -47,6 +50,7 @@ class FakeAdmin:
         cls.metadata_lag = {}
         cls.unreachable = set()
         cls.leaderless = 0
+        cls.cluster_errors = 0
 
     async def start(self) -> None:
         self.started = True
@@ -55,6 +59,9 @@ class FakeAdmin:
         self.closed = True
 
     async def describe_cluster(self) -> dict[str, Any]:
+        if self.created and FakeAdmin.cluster_errors > 0:
+            FakeAdmin.cluster_errors -= 1
+            raise NodeNotReadyError("node is not ready")
         return {"brokers": [{"node_id": index} for index in range(self.brokers)]}
 
     def _behind(self, node_id: int) -> bool:

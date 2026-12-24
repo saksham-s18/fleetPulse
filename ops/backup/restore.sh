@@ -28,7 +28,7 @@ tables="$(sql -c "SELECT count(*) FROM pg_class JOIN pg_namespace n ON n.oid = r
   WHERE relkind IN ('r', 'p', 'v', 'm') AND nspname = 'public'")"
 [ "$tables" = 0 ] || die "$PGDATABASE is not empty ($tables tables or views): restore into a new database"
 
-log "restoring the backup of $(sed -n 's/^created_at //p' "$manifest") into $PGDATABASE"
+log "restoring the backup of $(sed -n 's/^created_at //p' "$manifest") into $PGDATABASE on ${PGHOST:-the local server}"
 pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --dbname="$PGDATABASE" "$dump"
 
 checked="$(mktemp)"
@@ -38,7 +38,9 @@ if ! diff <(grep -E '^(revision|rows) ' "$manifest") "$checked" >&2; then
   die "the restored database differs from the manifest (see above): do not use it"
 fi
 
-if [ "$hold_email" = true ]; then
+if [ "$hold_email" = true ] && [ -z "$(sql -c "SELECT to_regclass('public.notification_deliveries')")" ]; then
+  log "nothing to hold: the backup is older than the notification tables"
+elif [ "$hold_email" = true ]; then
   held="$(sql -c "WITH held AS (
       UPDATE notification_deliveries
       SET status = 'dead', last_error = 'restored', locked_by = NULL, lease_expires_at = NULL

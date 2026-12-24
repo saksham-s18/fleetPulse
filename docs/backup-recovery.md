@@ -187,10 +187,15 @@ the test suite was running on the same machine.
 Backup scripts alone, with 300,000 positions (104 MB database, held in memory):
 backup 2 s, file 25 MB; restore with verification 3 s; all 41 tables and 300,202 rows
 equal. `ops/backup/check.sh` also confirms that a non-empty target, a missing
-manifest, a damaged file and differing row counts are refused.
+manifest, a damaged file and differing row counts are refused, and that a backup from
+before the notification tables can be restored with `--hold-email`.
 
 ## Limitations
 
+- FleetPulse does not schedule backups and exports no metric about them, so none of
+  its alerts notices a missing or failed backup. Your scheduler has to report a
+  non-zero exit code of `backup.sh`, and an alert on the age of the newest dump has to
+  come from the storage.
 - These databases were small and local. Do not derive a recovery time for production
   from them; rehearse with your own data.
 - `restore.sh` restores in a single transaction, which rules out parallel restore. For

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from uuid import UUID
 
@@ -130,9 +131,11 @@ class IntelligenceQueryService:
         vehicle_id: UUID | None = None,
         event_type: str | None = None,
         since: datetime | None = None,
+        hidden: Collection[str] = (),
         page: int,
         page_size: int,
     ) -> Page[IntelligenceEventRead]:
+        """``hidden`` event types are neither listed nor counted."""
         if shipment_id is not None and await self._session.get(Shipment, shipment_id) is None:
             raise NotFoundError("Shipment not found.")
         if vehicle_id is not None and await self._session.get(Vehicle, vehicle_id) is None:
@@ -146,6 +149,8 @@ class IntelligenceQueryService:
             conditions.append(IntelligenceEvent.event_type == event_type)
         if since is not None:
             conditions.append(IntelligenceEvent.occurred_at >= since)
+        if hidden:
+            conditions.append(IntelligenceEvent.event_type.not_in(sorted(hidden)))
         total = (
             await self._session.execute(
                 select(func.count()).select_from(IntelligenceEvent).where(*conditions)

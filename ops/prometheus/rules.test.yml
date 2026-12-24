@@ -159,3 +159,48 @@ tests:
             exp_annotations:
               summary: "An event named an organization that does not own its vehicle, shipment or driver"
               description: "It was refused and nobody was notified. Treat it as a possible tenant isolation incident. See docs/runbooks.md (Runbook: Notification events set aside)."
+
+  - name: events are queued and no notification worker runs
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_events_queued_total{job="workers", instance="evaluation"}
+        values: "0+1x40"
+      # The worker is removed after ten minutes; its series end.
+      - series: fleetpulse_worker_up{job="workers", instance="notification", worker="notification"}
+        values: "1x10 _x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FleetPulseNotificationWorkerMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: FleetPulseNotificationWorkerMissing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Fleet events are queued, but no notification worker is running"
+              description: "Nobody is told about them. See docs/runbooks.md (Runbook: Notifications delayed)."
+
+  - name: no notification worker, and nothing for it to do
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_events_queued_total{job="workers", instance="evaluation"}
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: FleetPulseNotificationWorkerMissing
+        exp_alerts: []
+
+  - name: one message in a quiet organization meets a provider that is down
+    interval: 1m
+    input_series:
+      # Attempts at 0, 0.5, 1.5, 3.5 and 7.5 minutes, then ever more rarely.
+      - series: fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}
+        values: "0 2 3 3 4 4 4 4 5x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FleetPulseEmailProviderFailing
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "The e-mail provider accepts nothing"
+              description: "Messages stay queued and are retried; in-app notifications are not affected. See docs/runbooks.md (Runbook: E-mail delivery failing)."

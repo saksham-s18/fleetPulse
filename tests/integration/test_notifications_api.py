@@ -197,6 +197,31 @@ async def test_a_smaller_role_hides_what_it_may_no_longer_read(fleet: Fleet) -> 
     assert (await me.put("/notifications/preferences", body)).status_code == 403
 
 
+async def test_the_event_history_hides_what_a_role_may_not_read(
+    fleet: Fleet, tenants: TenancyHarness
+) -> None:
+    """The older history endpoints show the same rows as the notifications.
+
+    A dispatcher may read a vehicle's history but not its credentials, so the
+    record of credential misuse (credential id, reasons) is not shown there.
+    """
+    await fleet.suspicious()
+    path = f"/vehicles/{fleet.vehicle_id}/intelligence/events"
+    seen: dict[OrganizationRole, set[str]] = {}
+    for role in (MANAGER, DISPATCHER, ANALYST):
+        response = await fleet[role].get(path)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        seen[role] = {item["event_type"] for item in page["items"]}
+        assert page["total"] == len(page["items"])  # the count tells nothing either
+        assert "vehicle.route_deviation" in seen[role]
+    assert "device.suspicious_activity" in seen[MANAGER]
+    for role in (DISPATCHER, ANALYST):
+        assert "device.suspicious_activity" not in seen[role]
+        hidden = await fleet[role].get(f"{path}?event_type=device.suspicious_activity")
+        assert hidden.json()["total"] == 0
+
+
 async def test_machines_have_no_inbox(tenants: TenancyHarness, fleet: Fleet) -> None:
     for headers in ({"X-Internal-Service-Token": SERVICE_TOKEN}, {}):
         for path in ("/notifications", "/notifications/preferences", "/notification-deliveries"):

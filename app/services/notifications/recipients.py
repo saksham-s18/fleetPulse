@@ -9,7 +9,7 @@ that group the member's preference decides; without one, the member's role does
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from sqlalchemy import select
@@ -154,6 +154,9 @@ class Directory:
 
     candidates: list[Candidate]
     chosen: dict[tuple[UUID, NotificationCategory], Choice]
+    _staffed: dict[NotificationCategory, bool] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     @classmethod
     async def load(cls, session: AsyncSession, organization_id: UUID) -> Directory:
@@ -181,15 +184,17 @@ class Directory:
         chosen = self.chosen.get((candidate.user_id, category))
         if chosen is not None:
             return chosen
-        rule = CATEGORIES[category]
-        return default_choice(
-            candidate,
-            category,
-            audience_exists=any(
-                rule.permission in other.permissions and not other.roles.isdisjoint(rule.audience)
-                for other in self.candidates
-            ),
-        )
+        return default_choice(candidate, category, audience_exists=self._audience_exists(category))
+
+    def _audience_exists(self, category: NotificationCategory) -> bool:
+        """Whether anybody holds a responsible role; asked once per member, answered once."""
+        if category not in self._staffed:
+            rule = CATEGORIES[category]
+            self._staffed[category] = any(
+                rule.permission in member.permissions and not member.roles.isdisjoint(rule.audience)
+                for member in self.candidates
+            )
+        return self._staffed[category]
 
     def may_know(self, candidate: Candidate, category: NotificationCategory) -> bool:
         return CATEGORIES[category].permission in candidate.permissions

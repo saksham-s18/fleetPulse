@@ -48,7 +48,7 @@ from app.models.enums import DelayStatus, EtaBasis, EtaConfidence
 from app.models.intelligence import IntelligenceEvent
 from app.models.shipment import Shipment
 from app.models.vehicle import Vehicle
-from app.observability.metrics import INTELLIGENCE_EVENTS
+from app.observability.metrics import INTELLIGENCE_EVENTS, NOTIFICATION_EVENTS_QUEUED
 
 SCHEMA_VERSION = "1"
 
@@ -284,6 +284,7 @@ async def record_event(
         raise TypeError(f"{event_type} needs a {expected.__name__} payload")
     if len(dedupe_key) > 200:
         raise ValueError("dedupe_key is longer than 200 characters")
+    pending = event_type in NOTIFIABLE and get_settings().notifications_enabled
     statement = (
         pg_insert(IntelligenceEvent)
         .values(
@@ -297,9 +298,7 @@ async def record_event(
             correlation_id=None if correlation_id is None else correlation_id[:100],
             payload=payload.model_dump(mode="json"),
             organization_id=_owner(vehicle_id, shipment_id, driver_id),
-            notification_pending=(
-                event_type in NOTIFIABLE and get_settings().notifications_enabled
-            ),
+            notification_pending=pending,
         )
         .on_conflict_do_nothing(index_elements=["dedupe_key"])
         .returning(IntelligenceEvent.id)
@@ -307,4 +306,6 @@ async def record_event(
     written = (await session.execute(statement)).scalar_one_or_none() is not None
     if written:
         INTELLIGENCE_EVENTS.labels(event_type.value).inc()
+        if pending:
+            NOTIFICATION_EVENTS_QUEUED.inc()
     return written

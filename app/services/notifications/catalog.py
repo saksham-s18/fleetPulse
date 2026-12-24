@@ -50,6 +50,27 @@ CATEGORIES: dict[NotificationCategory, CategoryRule] = {
 }
 
 
+#: Events about something that not every reader of a vehicle's or shipment's
+#: history may read. The others describe that vehicle or shipment itself.
+_RESTRICTED: dict[EventType, NotificationCategory] = {
+    EventType.DEVICE_DISCONNECTED: NotificationCategory.DEVICE,
+    EventType.DEVICE_SUSPICIOUS: NotificationCategory.SECURITY,
+    EventType.MAINTENANCE_DUE: NotificationCategory.MAINTENANCE,
+    EventType.MAINTENANCE_OVERDUE: NotificationCategory.MAINTENANCE,
+    EventType.LICENSE_EXPIRING: NotificationCategory.DRIVER,
+    EventType.LICENSE_EXPIRED: NotificationCategory.DRIVER,
+}
+
+
+def hidden_event_types(permissions: frozenset[Permission]) -> frozenset[EventType]:
+    """What the event history must not show to a caller with these permissions."""
+    return frozenset(
+        event_type
+        for event_type, category in _RESTRICTED.items()
+        if CATEGORIES[category].permission not in permissions
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Names:
     """How the subjects of one event are called, resolved in its organization."""

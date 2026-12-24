@@ -274,6 +274,30 @@ async def test_a_database_outage_after_acceptance_does_not_send_twice(
     assert len(fleet.mailbox.sent) == 1
 
 
+async def test_an_accepted_message_is_recorded_after_a_long_database_outage(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result is known only here: giving up early would send the message twice."""
+    write, sleep, waited = DeliveryRunner._write, asyncio.sleep, 0.0
+
+    async def unavailable(self: DeliveryRunner, *args: object, **kwargs: object) -> bool:
+        if waited < 60:
+            raise OperationalError("UPDATE", {}, ConnectionResetError())
+        return await write(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    async def skip(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await sleep(0)
+
+    monkeypatch.setattr(DeliveryRunner, "_write", unavailable)
+    monkeypatch.setattr("app.services.notifications.delivery._pause", skip)
+    await fleet.deliver()
+    assert (await only(fleet)).status is DeliveryStatus.ACCEPTED
+    assert len(fleet.mailbox.sent) == 1
+    assert 60 <= waited <= fleet.settings.email_lease_seconds
+
+
 # -------------------------------------------- what changed since it was queued
 async def suppressed(fleet: Fleet, reason: str) -> None:
     await fleet.deliver()
@@ -342,6 +366,52 @@ async def test_one_recipient_gets_a_bounded_number_of_messages(fleet: Fleet) -> 
     assert [item.last_error for item in await fleet.deliveries()] == [None, "rate_limited"]
     # It is still in the inbox.
     assert (await fleet[DISPATCHER].get("/notifications/unread-count")).json()["unread"] == 3
+
+
+async def test_a_message_over_the_limit_appears_in_the_inbox_even_of_an_email_reader(
+    fleet: Fleet,
+) -> None:
+    """Whoever switched the inbox off relies on e-mail: the excess must not vanish."""
+    await fleet.deliver(email_max_per_recipient_per_hour=1)
+    choice = {"in_app": False, "in_app_min_severity": "info"}
+    await fleet.prefer(
+        DISPATCHER, "shipment", **{**choice, "email": True, "email_min_severity": "critical"}
+    )
+    await fleet.delay(DelayStatus.ON_TIME, DelayStatus.SEVERELY_DELAYED)
+    await fleet.delay(DelayStatus.SEVERELY_DELAYED)
+    await fleet.dispatch()
+    unread = "/notifications/unread-count"
+    before = (await fleet[DISPATCHER].get(unread)).json()["unread"]
+    await fleet.deliver(email_max_per_recipient_per_hour=1)
+    assert [item.last_error for item in await fleet.deliveries()] == [None, "rate_limited"]
+    assert (await fleet[DISPATCHER].get(unread)).json()["unread"] == before + 1
+
+
+async def test_impatient_administrators_queue_a_failed_message_once(fleet: Fleet) -> None:
+    fleet.mailbox.failures = [PermanentEmailError("message_refused")]
+    await fleet.deliver()
+    path = f"/notification-deliveries/{(await only(fleet)).id}/retry"
+    answers = await asyncio.gather(*(fleet[OWNER].post(path) for _ in range(6)))
+    assert sorted(item.status_code for item in answers) == [200, 409, 409, 409, 409, 409]
+    await fleet.deliver()
+    assert len(fleet.mailbox.sent) == 1
+
+
+async def test_a_manual_retry_does_not_reach_somebody_who_left(fleet: Fleet) -> None:
+    fleet.mailbox.failures = [PermanentEmailError("message_refused")]
+    await fleet.deliver()
+    delivery = await only(fleet)
+    await fleet.change(
+        OrganizationMembership,
+        OrganizationMembership.user_id == fleet[DISPATCHER].user_id,
+        status=MembershipStatus.DEACTIVATED,
+        deactivated_at=datetime.now(UTC),
+    )
+    response = await fleet[OWNER].post(f"/notification-deliveries/{delivery.id}/retry")
+    assert response.status_code == 200
+    await fleet.deliver()
+    assert (await only(fleet)).last_error == "recipient_inactive"
+    assert fleet.mailbox.sent == []
 
 
 # ------------------------------------------------------------------- contents

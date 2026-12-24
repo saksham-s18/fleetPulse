@@ -116,6 +116,30 @@ async def test_a_broker_that_is_down_does_not_block_topic_creation(
 
 
 @pytest.mark.asyncio
+async def test_a_broker_that_dies_during_the_check_does_not_fail_a_finished_creation(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    """The client asks a random broker for the cluster, possibly the dead one."""
+    fake_admin.brokers = 3
+    fake_admin.cluster_errors = 2
+
+    assert await ensure() is TopicOutcome.CREATED
+    assert fake_admin.cluster_errors == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_that_stops_answering_ends_the_wait(
+    fake_admin: type[FakeAdmin], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_TIMEOUT_SECONDS", 0.05)
+    fake_admin.cluster_errors = 10**9
+
+    with pytest.raises(TopicConfigurationError, match="no broker answered"):
+        await ensure()
+
+
+@pytest.mark.asyncio
 async def test_waiting_for_a_new_topic_is_bounded(
     fake_admin: type[FakeAdmin], monkeypatch: pytest.MonkeyPatch
 ) -> None:

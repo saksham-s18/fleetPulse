@@ -27,6 +27,7 @@ from app.models.enums import (
     OrganizationStatus,
     ShipmentStatus,
 )
+from app.observability.metrics import REGISTRY
 from app.security.permissions import OrganizationRole, Role
 from app.security.tenancy import DEFAULT_ORGANIZATION_ID, tenant_scope
 from app.services.intelligence.events import (
@@ -194,6 +195,18 @@ async def test_who_can_be_told_is_exactly_who_could_sign_in(tenants: TenancyHarn
         )
         await session.delete(membership)
         await session.commit()
+
+
+async def test_queued_events_are_counted_where_they_are_written(fleet: Fleet) -> None:
+    """The only signal that is left when no notification worker exists."""
+
+    def queued() -> float:
+        return REGISTRY.get_sample_value("fleetpulse_notification_events_queued_total") or 0.0
+
+    before = queued()
+    await fleet.delay(key="once")
+    await fleet.delay(key="once")  # recorded already
+    assert queued() == before + 1
 
 
 # ------------------------------------------------------- meaningful transitions

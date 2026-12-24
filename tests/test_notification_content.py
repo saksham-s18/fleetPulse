@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -12,6 +13,7 @@ from app.models.enums import AlertSeverity, DelayStatus, NotificationCategory
 from app.security.permissions import (
     ORGANIZATION_ROLE_PERMISSIONS,
     OrganizationRole,
+    Permission,
 )
 from app.services.intelligence import events as ev
 from app.services.intelligence.events import EventType
@@ -19,6 +21,7 @@ from app.services.notifications.catalog import (
     CATEGORIES,
     Names,
     duration,
+    hidden_event_types,
     render,
     state_group,
 )
@@ -162,6 +165,41 @@ def test_every_audience_may_read_its_category() -> None:
     for rule in CATEGORIES.values():
         for role in rule.audience | {OrganizationRole.OWNER, OrganizationRole.ADMIN}:
             assert rule.permission in ORGANIZATION_ROLE_PERMISSIONS[role]
+
+
+def test_history_restrictions_follow_the_categories() -> None:
+    """The history endpoints hide exactly what the notification would not tell."""
+    for event_type, sample in SAMPLES.items():
+        content = render(event_type, sample.model_dump(mode="json"), NAMES)
+        assert content is not None
+        permission = CATEGORIES[content.category].permission
+        everything = frozenset(Permission)
+        assert event_type not in hidden_event_types(everything)
+        restricted = event_type in hidden_event_types(everything - {permission})
+        # Shipment and vehicle events were readable there before notifications existed.
+        assert restricted == (
+            event_type.value.split(".")[0] in {"device", "maintenance", "driver"}
+        ), event_type
+
+
+def test_choosing_recipients_reads_the_members_a_fixed_number_of_times() -> None:
+    """Large organizations: the work per event must not grow with members squared."""
+    passes = 0
+
+    class Members(list[Candidate]):
+        def __iter__(self) -> Iterator[Candidate]:
+            nonlocal passes
+            passes += 1
+            return super().__iter__()
+
+    role = OrganizationRole.ANALYST
+    members = Members(
+        Candidate(uuid4(), "a@example.test", frozenset({role}), ORGANIZATION_ROLE_PERMISSIONS[role])
+        for _ in range(50)
+    )
+    directory = Directory(members, {})
+    assert directory.recipients(NotificationCategory.SHIPMENT, AlertSeverity.INFO) == []
+    assert passes <= 2
 
 
 def test_an_info_event_is_never_mailed_by_default() -> None:
