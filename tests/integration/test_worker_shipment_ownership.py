@@ -23,6 +23,7 @@ from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 from app.services.evaluation_handler import EvaluationGpsEventHandler
 from app.services.gps_consumer import INVALID_SHIPMENT, GpsEventRejectedError
 from app.services.gps_telemetry import GpsTelemetryService
+from app.services.notifications.dispatcher import NotificationDispatcher
 from app.services.shipment_association import ShipmentAssociationGuard
 from tests.integration.db_helpers import telemetry_count
 from tests.integration.kafka_support import (
@@ -227,6 +228,11 @@ async def test_direct_kafka_events_cannot_claim_another_tenants_shipment(
             f"/shipments/{fleet.shipment['id']}/status", {"status": "in_transit"}
         )
         assert response.status_code == 200, response.text
+        # Overdue: the first position that counts for a shipment makes it late,
+        # which is worth a notification.
+        overdue = {"latest_delivery_at": (NOW - timedelta(minutes=30)).isoformat()}
+        response = await fleet.owner.patch(f"/shipments/{fleet.shipment['id']}", overdue)
+        assert response.status_code == 200, response.text
 
     foreign = fix(alpha, beta.shipment["id"], minutes_ago=5)
     unassigned = fix(
@@ -312,6 +318,16 @@ async def test_direct_kafka_events_cannot_claim_another_tenants_shipment(
                 )
             )
             assert list(entered) == [carried.event_id]  # the first legitimate event
+
+        dispatcher = NotificationDispatcher(tenants.factory, tenants.settings)
+        while (await dispatcher.run_batch()).events:
+            pass
+        told = {}
+        for fleet in rivals:
+            inbox = (await fleet.owner.get("/notifications")).json()["items"]
+            told[fleet.shipment["id"]] = {item["event_type"] for item in inbox}
+        # Alpha's own late shipment was reported, Beta's forged one was not.
+        assert told == {alpha.shipment["id"]: {"shipment.delayed"}, beta.shipment["id"]: set()}
     finally:
         await replayer.close()
         await delete_topics(topic, gps_dlq, eval_dlq)

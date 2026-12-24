@@ -228,7 +228,12 @@ class InvitationRepository:
         return (
             await self._session.execute(
                 select(OrganizationInvitation)
-                .where(OrganizationInvitation.token_hash == token_hash)
+                .where(
+                    or_(
+                        OrganizationInvitation.token_hash == token_hash,
+                        OrganizationInvitation.email_token_hash == token_hash,
+                    )
+                )
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()

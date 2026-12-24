@@ -36,6 +36,8 @@ from app.services.intelligence_query import IntelligenceQueryService
 from app.services.invitations import InvitationService
 from app.services.live_location import LiveLocationService
 from app.services.maintenance import MaintenanceService
+from app.services.notifications.inbox import NotificationInbox
+from app.services.notifications.outbox_admin import DeliveryAdministration
 from app.services.organizations import OrganizationService
 from app.services.replay_jobs import ReplayJobService
 from app.services.retention import RetentionService
@@ -119,8 +121,23 @@ def get_organization_service(
     return OrganizationService(session, settings)
 
 
-def get_invitation_service(session: SessionDep) -> InvitationService:
-    return InvitationService(session)
+def get_invitation_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> InvitationService:
+    return InvitationService(session, settings)
+
+
+def get_notification_inbox(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    principal: CurrentPrincipalDep,
+) -> NotificationInbox:
+    return NotificationInbox(session, settings, principal)
+
+
+def get_delivery_administration(session: SessionDep) -> DeliveryAdministration:
+    return DeliveryAdministration(session)
 
 
 def get_organization_registration_limiter(request: Request) -> FailureLimiter:
@@ -319,6 +336,8 @@ LiveLocationServiceDep = Annotated[LiveLocationService, Depends(get_live_locatio
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 OrganizationServiceDep = Annotated[OrganizationService, Depends(get_organization_service)]
 InvitationServiceDep = Annotated[InvitationService, Depends(get_invitation_service)]
+NotificationInboxDep = Annotated[NotificationInbox, Depends(get_notification_inbox)]
+DeliveryAdministrationDep = Annotated[DeliveryAdministration, Depends(get_delivery_administration)]
 OrganizationRegistrationLimiterDep = Annotated[
     FailureLimiter, Depends(get_organization_registration_limiter)
 ]

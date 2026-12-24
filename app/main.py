@@ -1,5 +1,7 @@
 """FastAPI application entry point."""
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -27,6 +29,7 @@ from app.api.routes import (
     invitations,
     locations,
     metrics,
+    notifications,
     organizations,
     platform,
     replay_jobs,
@@ -39,11 +42,12 @@ from app.api.routes import (
 )
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
-from app.infrastructure.database import create_engine, create_session_factory
+from app.infrastructure.database import check_database, create_engine, create_session_factory
 from app.infrastructure.kafka import KafkaGpsEventPublisher
 from app.infrastructure.kafka_security import kafka_security_problem
 from app.infrastructure.kafka_topics import gps_topic_policy
-from app.infrastructure.redis import RedisClient, RedisUnavailableError
+from app.infrastructure.redis import RedisClient, RedisUnavailableError, check_redis
+from app.observability.dependencies import DependencyCheck, DependencyMonitor
 from app.observability.http import ObservabilityMiddleware
 from app.observability.tracing import configure_tracing, shutdown_tracing
 from app.security.rate_limit import RedisFailureLimiter, RedisRequestLimiter
@@ -92,6 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise
 
         publisher: GpsEventPublisher
+        kafka_check: DependencyCheck | None = None
         if resolved_settings.kafka_enabled:
             if (problem := kafka_security_problem(resolved_settings)) is not None:
                 await engine.dispose()
@@ -121,6 +126,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "Kafka is required but the GPS producer failed to start."
                 ) from exc
             publisher = kafka_publisher
+            kafka_check = kafka_publisher.is_reachable
         else:
             publisher = UnavailableGpsEventPublisher()
             logger.info("Kafka disabled: GPS ingestion will answer 503")
@@ -149,9 +155,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             logger.info("Redis disabled: live-location startup check skipped")
 
+        dependencies = DependencyMonitor(
+            {
+                "database": lambda: check_database(engine),
+                "redis": (lambda: check_redis(redis.client))
+                if resolved_settings.redis_enabled
+                else None,
+                "kafka": kafka_check,
+            }
+        )
+        app.state.dependencies = dependencies
+        monitoring = asyncio.create_task(dependencies.run(), name="dependency-monitor")
+
         try:
             yield
         finally:
+            monitoring.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitoring
             await redis.close()
             await publisher.close()
             await engine.dispose()
@@ -268,6 +289,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(geofences.router, prefix="/api/v1")
     app.include_router(route_plans.router, prefix="/api/v1")
     app.include_router(intelligence.router, prefix="/api/v1")
+    app.include_router(notifications.router, prefix="/api/v1")
     app.include_router(replay_jobs.router, prefix="/api/v1")
     app.include_router(dlq.router, prefix="/api/v1")
     app.include_router(retention.router, prefix="/api/v1")

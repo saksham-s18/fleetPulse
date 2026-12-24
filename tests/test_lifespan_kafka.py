@@ -28,6 +28,9 @@ class FakeKafkaPublisher:
             raise FakeKafkaPublisher.start_error
         self.started = True
 
+    async def is_reachable(self) -> bool:
+        return self.started and not self.closed
+
     async def close(self) -> None:
         self.closed = True
 

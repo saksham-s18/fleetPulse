@@ -31,6 +31,7 @@ import pytest_asyncio
 from aiokafka import AIOKafkaConsumer, TopicPartition
 from aiokafka.admin import NewTopic
 from aiokafka.errors import KafkaError
+from aiokafka.protocol.metadata import MetadataRequest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -123,6 +124,46 @@ async def test_topics_are_created_with_explicit_durability_and_idempotently(
         assert {len(p["replicas"]) for p in described["partitions"]} == {1}
     finally:
         await delete_secure_topics(topic)
+
+
+@pytest.mark.asyncio
+async def test_after_concurrent_creation_every_broker_serves_the_topic(
+    secure_broker: None,
+) -> None:
+    """Eight processes per topic start together, on a cluster of three brokers.
+
+    A broker learns about a new topic after the controller has confirmed it.
+    Whoever returns from ``ensure_topic`` may talk to any broker next, so all of
+    them must know the topic by then, whether this process created it or not.
+    """
+    topics = [unique_topic("startup") for _ in range(6)]
+    admin = admin_client(SCRAM_512)
+    await admin.start()
+
+    async def start_process(topic: str) -> tuple[str, TopicOutcome, list[int]]:
+        outcome = await ensure(topic, partitions=3, replication_factor=3, min_insync_replicas=2)
+        nodes = [broker["node_id"] for broker in (await admin.describe_cluster())["brokers"]]
+        assert len(nodes) == 3
+        answers = await asyncio.gather(
+            *(admin._send_request(MetadataRequest([topic]), node) for node in nodes)
+        )
+        described = [answer.to_object()["topics"][0] for answer in answers]
+        return (
+            topic,
+            outcome,
+            [0 if item["error_code"] else len(item["partitions"]) for item in described],
+        )
+
+    try:
+        started = await asyncio.gather(*(start_process(t) for t in topics for _ in range(8)))
+        assert {tuple(partitions) for _, _, partitions in started} == {(3, 3, 3)}
+        for topic in topics:
+            outcomes = [outcome for name, outcome, _ in started if name == topic]
+            assert outcomes.count(TopicOutcome.CREATED) == 1
+            assert outcomes.count(TopicOutcome.UNCHANGED) == 7
+    finally:
+        await admin.close()
+        await delete_secure_topics(*topics)
 
 
 @pytest.mark.asyncio

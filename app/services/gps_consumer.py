@@ -36,6 +36,7 @@ from app.core.context import (
     KAFKA_CORRELATION_HEADER,
     KAFKA_DLQ_MESSAGE_ID_HEADER,
     KAFKA_DLQ_REPLAY_ID_HEADER,
+    bind_log_context,
     correlation_scope,
 )
 from app.observability.metrics import (
@@ -472,6 +473,9 @@ class GpsConsumerService:
             )
             return ConsumeResult(GpsConsumeOutcome.QUARANTINED)
 
+        bind_log_context(
+            event_id=event.event_id, vehicle_id=event.vehicle_id, shipment_id=event.shipment_id
+        )
         issue = self._policy.check_event(event, received_at=received_at)
         if issue is not None:
             # Permanent: retrying cannot make the observation plausible, and a

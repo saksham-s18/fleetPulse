@@ -104,6 +104,7 @@ class OrganizationInvitation(Base):
         ),
         Index("ix_organization_invitations_created_at", "organization_id", "created_at"),
         CheckConstraint("char_length(token_hash) = 64", name="token_hash_is_sha256"),
+        CheckConstraint("char_length(email_token_hash) = 64", name="email_token_hash_is_sha256"),
         CheckConstraint("expires_at > created_at", name="expiry_after_creation"),
     )
 
@@ -116,6 +117,10 @@ class OrganizationInvitation(Base):
         enum_column(OrganizationRole, "invitation_role"), nullable=False
     )
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    #: A second token, sent by e-mail. The worker that sends the message creates
+    #: it, so neither token is ever stored; both open this same invitation and
+    #: end with it.
+    email_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     status: Mapped[InvitationStatus] = mapped_column(
         enum_column(InvitationStatus, "invitation_status"),
         nullable=False,

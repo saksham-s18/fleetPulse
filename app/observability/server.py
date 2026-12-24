@@ -4,7 +4,7 @@ Workers are not web applications, so this tiny asyncio server serves exactly
 three read-only endpoints and nothing else:
 
 - ``GET /metrics``       Prometheus exposition
-- ``GET /health/live``   200 while the event loop is responsive
+- ``GET /health/live``   200 while the worker makes progress, 503 when it is wedged
 - ``GET /health/ready``  200 when the worker's readiness callback is true, else 503
 
 It binds to ``127.0.0.1`` by default; expose it deliberately via
@@ -30,9 +30,17 @@ _MAX_REQUEST_LINE = 2048
 class WorkerObservabilityServer:
     """Serve metrics and health for one worker process."""
 
-    def __init__(self, *, host: str, port: int, readiness: ReadinessCheck) -> None:
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        readiness: ReadinessCheck,
+        liveness: Callable[[], bool] = lambda: True,
+    ) -> None:
         self._host = host
         self._port = port
+        self._liveness = liveness
         self._readiness = readiness
         self._server: asyncio.Server | None = None
 
@@ -77,7 +85,10 @@ class WorkerObservabilityServer:
             elif target == "/metrics":
                 status, content_type, body = 200, CONTENT_TYPE, render_metrics()
             elif target == "/health/live":
-                status, content_type, body = 200, "application/json", b'{"status":"live"}'
+                live = self._liveness()
+                status = 200 if live else 503
+                content_type = "application/json"
+                body = json.dumps({"status": "live" if live else "stalled"}).encode()
             elif target == "/health/ready":
                 ready = await self._is_ready()
                 status = 200 if ready else 503

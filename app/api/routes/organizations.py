@@ -39,6 +39,7 @@ from app.schemas.organization import (
     InvitationCreate,
     InvitationIssued,
     InvitationRead,
+    InvitationResend,
     MemberRead,
     MemberRoleUpdate,
     MyOrganization,
@@ -366,7 +367,7 @@ async def remove_member(
     status_code=status.HTTP_201_CREATED,
     summary="Invite someone by email address",
     description="The response contains the invitation token **once**; deliver it to the "
-    "invitee yourself (FleetPulse sends no email).",
+    "invitee yourself, or set `send_email` to have FleetPulse e-mail an invitation as well.",
     responses=_CHANGE_ERRORS,
 )
 async def create_invitation(
@@ -385,7 +386,11 @@ async def create_invitation(
             scope=idempotency_scope("invitation.create"),
             key=idempotency_key,
             request_hash=request_fingerprint(
-                request.method, request.url.path, payload.model_dump(mode="json")
+                request.method,
+                request.url.path,
+                # Without defaults: a new optional field must not make a retry
+                # that spans an upgrade look like a different request.
+                payload.model_dump(mode="json", exclude_defaults=True),
             ),
             resource_type="invitation",
             status_code=status.HTTP_201_CREATED,
@@ -399,7 +404,12 @@ async def create_invitation(
         invitation_id = outcome.resource_id
     _no_store(response)
     return await service.create(
-        organization_id, payload.email, payload.role, principal, invitation_id=invitation_id
+        organization_id,
+        payload.email,
+        payload.role,
+        principal,
+        invitation_id=invitation_id,
+        send_email=payload.send_email,
     )
 
 
@@ -441,7 +451,8 @@ async def revoke_invitation(
     "/organizations/{organization_id}/invitations/{invitation_id}/resend",
     response_model=InvitationIssued,
     summary="Issue a new token for a pending invitation",
-    description="The previous token stops working and the lifetime starts again.",
+    description="The previous tokens (also an e-mailed one) stop working and the lifetime "
+    "starts again.",
     responses=_CHANGE_ERRORS,
 )
 async def resend_invitation(
@@ -450,9 +461,15 @@ async def resend_invitation(
     response: Response,
     principal: ManagerPrincipal,
     service: InvitationServiceDep,
+    payload: InvitationResend | None = None,
 ) -> InvitationIssued:
     _no_store(response)
-    return await service.resend(organization_id, invitation_id, principal)
+    return await service.resend(
+        organization_id,
+        invitation_id,
+        principal,
+        send_email=payload is not None and payload.send_email,
+    )
 
 
 # -- audit ---------------------------------------------------------------------------

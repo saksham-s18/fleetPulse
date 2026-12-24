@@ -2,10 +2,11 @@
 
 import logging
 from collections.abc import AsyncGenerator
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, Request
-from sqlalchemy import MetaData, text
+from sqlalchemy import MetaData, event, text
+from sqlalchemy.engine.interfaces import Dialect, ExceptionContext
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import Settings
-from app.observability.metrics import DB_POOL
+from app.observability.metrics import DATABASE_ERRORS, DB_POOL
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,42 @@ def create_engine(settings: Settings, *, api: bool = False) -> AsyncEngine:
         engine.pool,
         settings.db_pool_size + settings.db_max_overflow,
     )
+    _count_errors(engine, "api" if api else "worker")
     return engine
+
+
+def _error_kind(context: ExceptionContext) -> str:
+    """A bounded label for a failed operation; never any text from the driver."""
+    code = str(getattr(context.original_exception, "sqlstate", None) or "")
+    if context.is_disconnect or isinstance(context.original_exception, OSError | TimeoutError):
+        return "connection"
+    if code.startswith("23"):
+        return "constraint"  # often expected: a lost race that the caller handles
+    if code == "57014":
+        return "timeout"
+    if code in {"40001", "40P01", "55P03"}:
+        return "contention"
+    if code.startswith(("08", "53", "57")):
+        return "connection"
+    return "other"
+
+
+def _count_errors(engine: AsyncEngine, component: str) -> None:
+    @event.listens_for(engine.sync_engine, "handle_error")
+    def count(context: ExceptionContext) -> None:
+        DATABASE_ERRORS.labels(component, _error_kind(context)).inc()
+
+    # A refused or timed-out connection never reaches ``handle_error``: asyncpg
+    # raises a plain OSError/TimeoutError for it.
+    @event.listens_for(engine.sync_engine, "do_connect")
+    def connect(
+        dialect: Dialect, _record: Any, args: tuple[Any, ...], options: dict[str, Any]
+    ) -> Any:
+        try:
+            return dialect.connect(*args, **options)
+        except Exception:
+            DATABASE_ERRORS.labels(component, "connection").inc()
+            raise
 
 
 def api_server_settings(settings: Settings) -> dict[str, str]:

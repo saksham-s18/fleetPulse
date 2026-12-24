@@ -150,6 +150,17 @@ jobs:
       - run: alembic downgrade base
       - run: alembic upgrade head
       - run: alembic current | grep -q '(head)'
+      # Backup, restore into a new database, and everything restore.sh must refuse.
+      - name: Backup and restore scripts
+        run: |
+          set -euo pipefail
+          shellcheck -x -P SCRIPTDIR ops/backup/{backup,restore,rehearse,check}.sh
+          docker run --rm --network host -v "$PWD/ops/backup:/scripts:ro" --entrypoint bash \
+            -e PGHOST=localhost -e PGPORT -e PGUSER=fleetpulse -e PGPASSWORD -e PGDATABASE=fleetpulse \
+            postgres:16-alpine /scripts/check.sh
+        env:
+          PGPORT: ${{ env.POSTGRES_PORT }}
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
       - if: always()
         run: docker compose down -v
 
@@ -164,6 +175,26 @@ jobs:
       - run: docker compose config -q
       - run: docker compose --profile observability config -q
       - run: docker compose --profile kafka-secure config -q
+
+  monitoring:
+    name: Prometheus configuration and alert rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # `test rules` replays time series and checks which alerts fire.
+      - name: promtool check and test
+        run: |
+          set -euo pipefail
+          promtool() {
+            docker run --rm -v "$PWD/ops/prometheus:/etc/prometheus:ro" -w /etc/prometheus \
+              --entrypoint promtool prom/prometheus:v2.55.1 "$@"
+          }
+          promtool check config prometheus.yml
+          promtool check rules rules.yml
+          promtool test rules rules.test.yml
 
   helm:
     name: Helm lint + template + kubeconform
@@ -204,9 +235,9 @@ jobs:
         run: bash deploy/helm/check-render-failures.sh helm
 
   image:
-    name: Container image
+    name: Container image, deployment and recovery rehearsal
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -226,7 +257,11 @@ jobs:
           echo "image user: ${user}"
           test -n "${user}" && test "${user%%:*}" != "root" && test "${user%%:*}" != "0"
       - name: Image starts (imports the application)
-        run: docker run --rm --entrypoint python fleetpulse:ci -c "import app.main, app.workers.retention_worker"
+        run: docker run --rm --entrypoint python fleetpulse:ci -c "import app.main, app.workers.notification_worker, app.workers.retention_worker"
+      # Migrate, start everything, kill a worker, stop Kafka, Redis and PostgreSQL
+      # in turn, lose the database, restore it. See docs/operations.md.
+      - name: Rehearse deployment and recovery with this image
+        run: python3 deploy/rehearsal/rehearse.py --image fleetpulse:ci
 
   dependency-audit:
     name: Dependency audit (pip-audit)

@@ -126,6 +126,17 @@ alertMonitor:
 
 replayWorker:
   replicaCount: 2
+notificationWorker:
+  replicaCount: 2
+# E-mail stays off until a provider is chosen. Example:
+# email:
+#   provider: smtp
+#   fromAddress: notifications@fleetpulse.example.com
+#   publicUrl: https://app.fleetpulse.example.com
+#   smtp:
+#     host: smtp.provider.example
+#     username: fleetpulse
+#     existingSecret: fleetpulse-smtp   # key: password
 dlqReplayWorker:
   # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
   kafkaSasl:

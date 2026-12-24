@@ -3,8 +3,14 @@
 Every meaningful change the engine detects is recorded as one row of
 ``intelligence_events`` *in the same transaction* as the state change that
 caused it, so state and history can never disagree. The table is the source of
-truth; a relay that forwards rows to Kafka is a consumer of it (``published_at``),
-not a second source of truth.
+truth and a transactional outbox: the notification worker drains the rows marked
+``notification_pending`` (see :mod:`app.services.notifications`), and a relay that
+forwards rows to Kafka would be another consumer (``published_at``), not a second
+source of truth.
+
+Not only the engine writes events: deliveries, silent vehicles and devices, due
+maintenance and expiring licences are recorded here too, so there is one log of
+what happened to a fleet.
 
 Contract
 --------
@@ -20,21 +26,28 @@ Contract
   ``recorded_at`` order; ``occurred_at`` is the domain time (GPS time), and
   ``created_at`` the processing time. Delivery to any downstream consumer is
   at-least-once; consumers deduplicate on ``id`` or ``dedupe_key``.
+* Ownership: ``organization_id`` is read from the vehicle, shipment or driver row
+  by the insert itself. No caller, message or payload can choose it.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import ScalarSelect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
+from app.models.driver import Driver
 from app.models.enums import DelayStatus, EtaBasis, EtaConfidence
 from app.models.intelligence import IntelligenceEvent
+from app.models.shipment import Shipment
+from app.models.vehicle import Vehicle
 from app.observability.metrics import INTELLIGENCE_EVENTS
 
 SCHEMA_VERSION = "1"
@@ -53,18 +66,26 @@ class EventType(StrEnum):
     STOP_STARTED = "vehicle.stop_started"
     PROLONGED_STOP = "vehicle.prolonged_stop"
     STOP_COMPLETED = "vehicle.stop_completed"
+    SHIPMENT_DELIVERED = "shipment.delivered"
+    VEHICLE_INACTIVE = "vehicle.inactive"
+    DEVICE_DISCONNECTED = "device.disconnected"
+    DEVICE_SUSPICIOUS = "device.suspicious_activity"
+    MAINTENANCE_DUE = "maintenance.due"
+    MAINTENANCE_OVERDUE = "maintenance.overdue"
+    LICENSE_EXPIRING = "driver.license_expiring"
+    LICENSE_EXPIRED = "driver.license_expired"
 
 
-class _Payload(BaseModel):
+class EventPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class Position(_Payload):
+class Position(EventPayload):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
 
 
-class EtaUpdated(_Payload):
+class EtaUpdated(EventPayload):
     eta: datetime | None
     previous_eta: datetime | None
     confidence: EtaConfidence
@@ -74,7 +95,7 @@ class EtaUpdated(_Payload):
     factors: list[dict[str, str]]
 
 
-class DelayChanged(_Payload):
+class DelayChanged(EventPayload):
     """Payload of ``at_risk``, ``delayed``, ``severely_delayed`` and ``delay_recovered``."""
 
     status: DelayStatus
@@ -85,7 +106,7 @@ class DelayChanged(_Payload):
     reasons: list[str]
 
 
-class RouteDeviation(_Payload):
+class RouteDeviation(EventPayload):
     route_revision_id: UUID | None
     route_kind: str
     deviation_meters: float
@@ -94,7 +115,7 @@ class RouteDeviation(_Payload):
     alert_id: UUID | None = None
 
 
-class RouteRejoined(_Payload):
+class RouteRejoined(EventPayload):
     route_revision_id: UUID | None
     route_kind: str
     deviation_meters: float
@@ -102,13 +123,13 @@ class RouteRejoined(_Payload):
     resolved_alerts: int
 
 
-class TripStarted(_Payload):
+class TripStarted(EventPayload):
     trip_id: UUID
     started_at: datetime
     position: Position
 
 
-class TripCompleted(_Payload):
+class TripCompleted(EventPayload):
     trip_id: UUID
     started_at: datetime
     ended_at: datetime
@@ -117,7 +138,7 @@ class TripCompleted(_Payload):
     position: Position
 
 
-class StopStarted(_Payload):
+class StopStarted(EventPayload):
     stop_id: UUID
     trip_id: UUID | None
     started_at: datetime
@@ -125,7 +146,7 @@ class StopStarted(_Payload):
     gap_inferred: bool
 
 
-class ProlongedStop(_Payload):
+class ProlongedStop(EventPayload):
     stop_id: UUID
     started_at: datetime
     stopped_seconds: float
@@ -133,7 +154,7 @@ class ProlongedStop(_Payload):
     position: Position
 
 
-class StopCompleted(_Payload):
+class StopCompleted(EventPayload):
     stop_id: UUID
     started_at: datetime
     ended_at: datetime
@@ -141,7 +162,45 @@ class StopCompleted(_Payload):
     position: Position
 
 
-PAYLOADS: dict[EventType, type[_Payload]] = {
+class ShipmentDelivered(EventPayload):
+    delivered_at: datetime
+    deadline: datetime | None
+
+
+class VehicleInactive(EventPayload):
+    last_seen_at: datetime
+    threshold_seconds: int
+
+
+class DeviceDisconnected(EventPayload):
+    device_id: UUID
+    #: ``None``: never heard from since it was fitted.
+    last_heard_at: datetime | None
+    offline_after_seconds: int
+
+
+class DeviceSuspicious(EventPayload):
+    device_id: UUID | None
+    credential_id: UUID
+    failures: int
+    reasons: dict[str, int]
+
+
+class MaintenanceReminder(EventPayload):
+    """Payload of ``maintenance.due`` and ``maintenance.overdue``."""
+
+    maintenance_id: UUID
+    scheduled_for: datetime
+
+
+class LicenseReminder(EventPayload):
+    """Payload of ``driver.license_expiring`` and ``driver.license_expired``."""
+
+    driver_id: UUID
+    expires_on: date
+
+
+PAYLOADS: dict[EventType, type[EventPayload]] = {
     EventType.ETA_UPDATED: EtaUpdated,
     EventType.AT_RISK: DelayChanged,
     EventType.DELAYED: DelayChanged,
@@ -154,7 +213,34 @@ PAYLOADS: dict[EventType, type[_Payload]] = {
     EventType.STOP_STARTED: StopStarted,
     EventType.PROLONGED_STOP: ProlongedStop,
     EventType.STOP_COMPLETED: StopCompleted,
+    EventType.SHIPMENT_DELIVERED: ShipmentDelivered,
+    EventType.VEHICLE_INACTIVE: VehicleInactive,
+    EventType.DEVICE_DISCONNECTED: DeviceDisconnected,
+    EventType.DEVICE_SUSPICIOUS: DeviceSuspicious,
+    EventType.MAINTENANCE_DUE: MaintenanceReminder,
+    EventType.MAINTENANCE_OVERDUE: MaintenanceReminder,
+    EventType.LICENSE_EXPIRING: LicenseReminder,
+    EventType.LICENSE_EXPIRED: LicenseReminder,
 }
+
+#: Events somebody may want to be told about; the others are history only.
+NOTIFIABLE: frozenset[EventType] = frozenset(
+    {
+        EventType.DELAYED,
+        EventType.SEVERELY_DELAYED,
+        EventType.DELAY_RECOVERED,
+        EventType.SHIPMENT_DELIVERED,
+        EventType.ROUTE_DEVIATION,
+        EventType.PROLONGED_STOP,
+        EventType.VEHICLE_INACTIVE,
+        EventType.DEVICE_DISCONNECTED,
+        EventType.DEVICE_SUSPICIOUS,
+        EventType.MAINTENANCE_DUE,
+        EventType.MAINTENANCE_OVERDUE,
+        EventType.LICENSE_EXPIRING,
+        EventType.LICENSE_EXPIRED,
+    }
+)
 
 DELAY_EVENT_BY_STATUS: dict[DelayStatus, EventType] = {
     DelayStatus.AT_RISK: EventType.AT_RISK,
@@ -168,16 +254,29 @@ def payload_schema(event_type: EventType) -> dict[str, Any]:
     return PAYLOADS[event_type].model_json_schema()
 
 
+def _owner(
+    vehicle_id: UUID | None, shipment_id: UUID | None, driver_id: UUID | None
+) -> ScalarSelect[UUID] | None:
+    """The organization of the row the event is about, read by the database."""
+    for model, identifier in ((Vehicle, vehicle_id), (Shipment, shipment_id), (Driver, driver_id)):
+        if identifier is not None:
+            # The table, not the entity: this must not depend on a bound tenant.
+            columns = model.__table__.c
+            return select(columns.organization_id).where(columns.id == identifier).scalar_subquery()
+    return None
+
+
 async def record_event(
     session: AsyncSession,
     *,
     event_type: EventType,
     dedupe_key: str,
     occurred_at: datetime,
-    payload: _Payload,
+    payload: EventPayload,
     vehicle_id: UUID | None,
     shipment_id: UUID | None,
     correlation_id: str | None,
+    driver_id: UUID | None = None,
 ) -> bool:
     """Append one event unless its ``dedupe_key`` exists; ``True`` if written."""
     expected = PAYLOADS[event_type]
@@ -197,6 +296,10 @@ async def record_event(
             occurred_at=occurred_at,
             correlation_id=None if correlation_id is None else correlation_id[:100],
             payload=payload.model_dump(mode="json"),
+            organization_id=_owner(vehicle_id, shipment_id, driver_id),
+            notification_pending=(
+                event_type in NOTIFIABLE and get_settings().notifications_enabled
+            ),
         )
         .on_conflict_do_nothing(index_elements=["dedupe_key"])
         .returning(IntelligenceEvent.id)

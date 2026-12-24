@@ -7,8 +7,10 @@ event ids, URLs or other request data ever become labels, so metrics cannot
 leak identifiers or connection details.
 """
 
+import time
 import weakref
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
@@ -312,6 +314,43 @@ WORKER_UP = Gauge(
     ["worker"],
     registry=REGISTRY,
 )
+
+WORKER_HEARTBEAT = Gauge(
+    "fleetpulse_worker_heartbeat_timestamp_seconds",
+    "Unix time at which the worker's main loop last made progress.",
+    ["worker"],
+    registry=REGISTRY,
+)
+WORKER_STALL_LIMIT = Gauge(
+    "fleetpulse_worker_stall_limit_seconds",
+    "Age of the heartbeat at which the worker counts as wedged and fails liveness.",
+    ["worker"],
+    registry=REGISTRY,
+)
+WORKER_STARTED = Gauge(
+    "fleetpulse_worker_start_timestamp_seconds",
+    "Unix time at which the worker process started; it changes on every restart.",
+    ["worker"],
+    registry=REGISTRY,
+)
+KAFKA_CONNECTED = Gauge(
+    "fleetpulse_kafka_connected",
+    "1 while the consumer can reach a Kafka broker, else 0.",
+    ["consumer"],
+    registry=REGISTRY,
+)
+DEPENDENCY_UP = Gauge(
+    "fleetpulse_dependency_up",
+    "1 when the API reached the dependency at the last periodic check, else 0.",
+    ["dependency"],
+    registry=REGISTRY,
+)
+DATABASE_ERRORS = Counter(
+    "fleetpulse_database_errors_total",
+    "Failed database operations by component and kind.",
+    ["component", "kind"],
+    registry=REGISTRY,
+)
 AUTHENTICATION_ATTEMPTS = Counter(
     "fleetpulse_authentication_attempts_total",
     "Login and refresh attempts, by result.",
@@ -369,6 +408,113 @@ GPS_INGEST_DUPLICATES = Counter(
     ["outcome"],
     registry=REGISTRY,
 )
+
+NOTIFICATION_EVENTS = Counter(
+    "fleetpulse_notification_events_total",
+    "Fleet events the dispatcher finished or retried, by outcome.",
+    ["outcome"],
+    registry=REGISTRY,
+)
+NOTIFICATIONS_CREATED = Counter(
+    "fleetpulse_notifications_created_total",
+    "Notifications created (one per recipient).",
+    ["category", "severity"],
+    registry=REGISTRY,
+)
+NOTIFICATION_DELIVERIES = Counter(
+    "fleetpulse_notification_deliveries_total",
+    "Delivery attempts by result. accepted = taken by the provider, not received by the person.",
+    ["channel", "outcome"],
+    registry=REGISTRY,
+)
+NOTIFICATION_SEND_SECONDS = Histogram(
+    "fleetpulse_notification_send_seconds",
+    "Time the e-mail provider needed to answer.",
+    ["provider"],
+    buckets=_SLOW_BUCKETS,
+    registry=REGISTRY,
+)
+NOTIFICATION_DELIVERY_LATENCY = Histogram(
+    "fleetpulse_notification_delivery_latency_seconds",
+    "From queueing a message to its acceptance by the provider, retries included.",
+    ["channel"],
+    buckets=(1.0, 5.0, 15.0, 30.0, 60.0, 300.0, 900.0, 3600.0, 14400.0, 86400.0),
+    registry=REGISTRY,
+)
+#: From PostgreSQL, so every notification worker reports the same: use max().
+NOTIFICATION_QUEUE = Gauge(
+    "fleetpulse_notification_queue",
+    "Rows waiting in the notification pipeline.",
+    ["stage", "state"],
+    registry=REGISTRY,
+)
+NOTIFICATION_OLDEST_SECONDS = Gauge(
+    "fleetpulse_notification_oldest_pending_seconds",
+    "Age of the oldest event or message that is due and not settled.",
+    ["stage"],
+    registry=REGISTRY,
+)
+BACKGROUND_TASK_SECONDS = Histogram(
+    "fleetpulse_background_task_seconds",
+    "Duration of periodic background work, by task and result.",
+    ["task", "outcome"],
+    buckets=(0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0),
+    registry=REGISTRY,
+)
+
+
+@contextmanager
+def observe_task(task: str) -> Iterator[None]:
+    """Time one run of a periodic task; an exception counts as ``error``."""
+    started = time.perf_counter()
+    outcome = "error"
+    try:
+        yield
+        outcome = "ok"
+    finally:
+        BACKGROUND_TASK_SECONDS.labels(task, outcome).observe(time.perf_counter() - started)
+
+
+#: Counters behind "it happened at all" alerts, per worker role. Prometheus sees
+#: a counter only from its first increment on, and ``increase()`` cannot see a
+#: series jump from absent to 1: without an initial 0 the first failure, often
+#: the only one, would raise no alert.
+_ALERTED_COUNTERS: dict[str, tuple[tuple[Counter, tuple[str, ...]], ...]] = {
+    **{
+        consumer: (
+            (CONSUMER_MESSAGES, (consumer, "error")),
+            (CONSUMER_MESSAGES, (consumer, "quarantined")),
+            *(
+                (DLQ_REGISTRY_DEGRADED, (consumer, stage))
+                for stage in ("pending", "failure", "coordinates")
+            ),
+        )
+        for consumer in ("gps", "evaluation")
+    },
+    "dlq-replay": (
+        (DLQ_REPLAYS, ("failed",)),
+        (DLQ_REPLAY_PUBLICATION_FAILURES, ("attempts_exhausted",)),
+        (DLQ_REPLAY_LEASE_EXPIRATIONS, ("publication",)),
+        (DLQ_REPLAY_LEASE_EXPIRATIONS, ("verification",)),
+    ),
+    "retention": tuple((RETENTION_RUNS, ("failed", mode)) for mode in ("dry_run", "execute")),
+    "notification": (
+        *(
+            (NOTIFICATION_EVENTS, (outcome,))
+            for outcome in ("dead", "ownership_mismatch", "no_owner")
+        ),
+        *(
+            (NOTIFICATION_DELIVERIES, ("email", outcome))
+            for outcome in ("accepted", "retry", "failed", "dead")
+        ),
+    ),
+}
+
+
+def announce_alerted_counters(role: str) -> None:
+    """Export the counters that alerts watch at 0, before anything happened."""
+    for counter, labels in _ALERTED_COUNTERS.get(role, ()):
+        counter.labels(*labels)
 
 
 def render_metrics() -> bytes:

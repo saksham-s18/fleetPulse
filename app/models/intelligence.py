@@ -278,6 +278,13 @@ class IntelligenceEvent(Base):
             "created_at",
             postgresql_where=text("published_at IS NULL"),
         ),
+        # The notification worker's queue; failed events go to the back of it.
+        Index(
+            "ix_intelligence_events_notification_queue",
+            "notification_attempts",
+            "created_at",
+            postgresql_where=text("notification_pending"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -301,5 +308,20 @@ class IntelligenceEvent(Base):
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     publish_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    #: Owner, copied from the vehicle, shipment or driver row when the event is
+    #: written. ``NULL`` on rows written before notifications existed.
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=True
+    )
+    #: Waiting for the notification worker. Cleared in the transaction that
+    #: creates the notifications. An event that used up its attempts stays
+    #: pending, so nothing is lost silently: see the worker's --requeue-failed.
+    notification_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    #: Failed attempts to turn the event into notifications.
+    notification_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )

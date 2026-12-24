@@ -55,7 +55,7 @@ class FakeConsumer:
     instances: ClassVar[list["FakeConsumer"]] = []
 
     def __init__(self, *topics: str, **kwargs: object) -> None:
-        self.topics = topics
+        self.subscribed = topics
         self.kwargs = kwargs
         self.started = False
         self.stopped = False
@@ -69,6 +69,9 @@ class FakeConsumer:
         self.highwaters: dict[TopicPartition, int | None] = {}
         self.positions: dict[TopicPartition, int] = {}
         FakeConsumer.instances.append(self)
+
+    async def topics(self) -> set[str]:
+        return set(self.subscribed)
 
     async def start(self) -> None:
         self.started = True
@@ -272,7 +275,7 @@ def test_consumer_uses_manual_offsets_and_configured_group() -> None:
     consumer = make_consumer()
 
     fake = FakeConsumer.instances[0]
-    assert fake.topics == ("gps.events",)
+    assert fake.subscribed == ("gps.events",)
     assert fake.kwargs["group_id"] == "fleetpulse-gps-processors"
     assert fake.kwargs["enable_auto_commit"] is False
     assert fake.kwargs["auto_offset_reset"] == "earliest"

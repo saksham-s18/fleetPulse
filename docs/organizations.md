@@ -22,7 +22,9 @@ There are two ways to create an organization.
 
 **A platform administrator creates it** (default). A `fleet_admin` creates the
 organization and names its owner. The response contains the owner's invitation
-token once; FleetPulse sends no email, so deliver it yourself.
+token once, to be delivered by you. With `"send_email": true` FleetPulse also
+e-mails an invitation to the owner (see
+[`notifications.md`](notifications.md#invitations-by-e-mail)).
 
 ```bash
 curl -s -X POST "$API/api/v1/platform/organizations" \
@@ -247,8 +249,8 @@ Two revisions, both applied by `alembic upgrade head`:
 - Workers cannot tell who produced a Kafka record. A client that may write to the
   GPS topic can report false positions for any vehicle, though never for a
   shipment that vehicle did not carry. Restrict the topic with the Kafka ACLs.
-- FleetPulse sends no email. Tokens are delivered by the inviter, and control of
-  an address is not verified beyond possession of the token.
+- Unless `send_email` is used, tokens are delivered by the inviter. Control of an
+  address is not verified beyond possession of a token.
 - The service token works for the default organization only. Other organizations
   report GPS with device credentials.
 - Live-location lists read the organization's vehicle ids on each request; the

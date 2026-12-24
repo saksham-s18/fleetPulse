@@ -7,7 +7,7 @@ alert rules from drifting away from the metrics the application really exports.
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 import yaml
@@ -112,6 +112,60 @@ def test_prometheus_alert_rules_only_use_exported_metrics() -> None:
             assert base_metric(name) in families, (query, name)
 
 
+def test_alerts_on_a_first_occurrence_watch_counters_that_start_at_zero() -> None:
+    """``increase()`` does not see a series appear with value 1."""
+    from app.observability.metrics import REGISTRY, announce_alerted_counters
+    from app.workers import (
+        dlq_replay_worker,
+        evaluation_worker,
+        gps_worker,
+        notification_worker,
+        retention_worker,
+    )
+
+    for module in (
+        gps_worker,
+        evaluation_worker,
+        dlq_replay_worker,
+        retention_worker,
+        notification_worker,
+    ):
+        announce_alerted_counters(module.ROLE)
+    exported = [
+        (sample.name, sample.labels) for family in REGISTRY.collect() for sample in family.samples
+    ]
+    first_occurrence = re.compile(r"increase\((fleetpulse_\w+)(?:\{([^}]*)\})?\[\w+\]\)\) > 0\b")
+    checked = set()
+    for group in load_yaml(OPS / "prometheus" / "rules.yml")["groups"]:
+        for rule in group["rules"]:
+            if "for" in rule:  # needs repeated failures anyway
+                continue
+            for name, body in first_occurrence.findall(rule["expr"]):
+                wanted = {label: value for label, op, value in MATCHER.findall(body) if op == "="}
+                assert any(
+                    name == exported_name and wanted.items() <= labels.items()
+                    for exported_name, labels in exported
+                ), rule["alert"]
+                checked.add(rule["alert"])
+    assert len(checked) >= 7, checked
+
+
+def test_every_alert_leads_to_a_runbook_that_exists() -> None:
+    rules = load_yaml(OPS / "prometheus" / "rules.yml")
+    text = (ROOT / "docs" / "runbooks.md").read_text(encoding="utf-8")
+    runbooks = set(re.findall(r"^## Runbook: (.+)$", text, re.MULTILINE))
+    contents = set(re.findall(r"^- \[(.+)\]\(#runbook-", text, re.MULTILINE))
+
+    alerts = [rule for group in rules["groups"] for rule in group["rules"]]
+    assert len({rule["alert"] for rule in alerts}) == len(alerts)
+    for rule in alerts:
+        assert rule["labels"]["severity"] in {"critical", "warning", "info"}, rule["alert"]
+        named = re.search(r"\(Runbook: (.+?)\)", rule["annotations"].get("description", ""))
+        assert named, f"{rule['alert']} names no runbook"
+        assert named.group(1) in runbooks, rule["alert"]
+    assert contents == runbooks  # the table of contents is complete
+
+
 def test_every_scrape_target_is_distinct_and_matches_the_documented_ports() -> None:
     config = load_yaml(OPS / "prometheus" / "prometheus.yml")
 
@@ -126,6 +180,7 @@ def test_every_scrape_target_is_distinct_and_matches_the_documented_ports() -> N
         "fleetpulse-replay-worker": "host.docker.internal:9104",
         "fleetpulse-dlq-replay-worker": "host.docker.internal:9105",
         "fleetpulse-retention-worker": "host.docker.internal:9106",
+        "fleetpulse-notification-worker": "host.docker.internal:9107",
     }
     assert len(set(targets.values())) == len(targets)
 
@@ -217,7 +272,14 @@ def test_local_kafka_cluster_credentials_are_found_and_certs_are_never_committed
 # set. A selector on any other value can never match, so the panel stays empty
 # or the alert can never fire.
 def _emitted_label_values() -> dict[tuple[str, str], set[str]]:
-    from app.models.enums import AlertSeverity, AlertType, DelayStatus
+    from app.models.enums import (
+        AlertSeverity,
+        AlertType,
+        DelayStatus,
+        DeliveryStatus,
+        NotificationChannel,
+    )
+    from app.observability.dependencies import DependencyName
     from app.services.gps_consumer import GpsConsumeOutcome
     from app.services.intelligence.engine import IntelligenceOutcome
     from app.services.intelligence.events import EventType
@@ -239,6 +301,40 @@ def _emitted_label_values() -> dict[tuple[str, str], set[str]]:
             "changed",
             "unchanged",
             "skipped_locked",
+        },
+        ("fleetpulse_dependency_up", "dependency"): set(get_args(DependencyName)),
+        ("fleetpulse_database_errors_total", "kind"): {
+            "connection",
+            "timeout",
+            "contention",
+            "constraint",
+            "other",
+        },
+        ("fleetpulse_db_pool_connections", "state"): {"in_use", "idle", "overflow", "capacity"},
+        ("fleetpulse_background_task_seconds", "outcome"): {"ok", "error"},
+        ("fleetpulse_notification_deliveries_total", "channel"): {
+            c.value for c in NotificationChannel
+        },
+        ("fleetpulse_notification_deliveries_total", "outcome"): {
+            s.value for s in DeliveryStatus if s not in (DeliveryStatus.PENDING, "sending")
+        }
+        | {"retry"},
+        ("fleetpulse_notification_queue", "stage"): {"event", "delivery"},
+        ("fleetpulse_notification_queue", "state"): {"pending", "sending", "failed", "dead"},
+        ("fleetpulse_notification_oldest_pending_seconds", "stage"): {"event", "delivery"},
+        ("fleetpulse_notification_events_total", "outcome"): {
+            "notified",
+            "duplicate",
+            "repeated",
+            "not_notable",
+            "stale",
+            "no_recipient",
+            "ignored",
+            "subject_deleted",
+            "retry",
+            "dead",
+            "ownership_mismatch",
+            "no_owner",
         },
         ("fleetpulse_alerts_created_total", "type"): {t.value for t in AlertType},
         ("fleetpulse_alerts_created_total", "severity"): {s.value for s in AlertSeverity},

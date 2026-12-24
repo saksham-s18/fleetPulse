@@ -50,6 +50,7 @@ docker build -t fleetpulse:<tag> .
 | `replay-worker` | `python -m app.workers.replay_worker` | PostgreSQL, Redis | Lease-based job runner, N replicas safe |
 | `dlq-replay-worker` | `python -m app.workers.dlq_replay_worker` | PostgreSQL, Kafka (producer) | Lease-based job runner, N replicas safe |
 | `retention-worker` | `python -m app.workers.retention_worker` | PostgreSQL | **Singleton**, disabled by default |
+| `notification-worker` | `python -m app.workers.notification_worker` | PostgreSQL, SMTP server | Claims rows with `SKIP LOCKED`, N replicas safe |
 | `migrations` (hook Job) | `alembic upgrade head` | PostgreSQL | Once per install/upgrade |
 
 Every worker gets `--metrics-port 9100` appended by the chart and
@@ -170,6 +171,13 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
   migration. Tuning thresholds default in the application. Add
   `INTELLIGENCE_*` overrides under `config` so that every pod sees the same
   values. See [`docs/intelligence.md`](../docs/intelligence.md).
+* E-mail and notifications: `email.*` selects the provider (default `disabled`);
+  `notificationWorker.enabled` (default true) deploys the worker and sets
+  `NOTIFICATIONS_ENABLED`. SMTP credentials come from a Secret of their own,
+  `email.smtp.existingSecret`, that only this worker receives. Do not put them in
+  `fleetpulse-secrets`: every pod loads that one. With egress policies, set
+  `networkPolicy.egress.destinations.smtp`. See
+  [`docs/notifications.md`](../docs/notifications.md).
 * Retention: `retention.enabled` -> `RETENTION_ENABLED` (default false);
   `retention.config` takes `RETENTION_*` overrides; `retentionWorker.enabled`
   (default false) deploys the worker.
@@ -193,6 +201,10 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
 
 * Liveness never depends on PostgreSQL, so a database outage removes API pods
   from the Service (readiness) instead of restarting them.
+* A worker's liveness fails only when its main loop makes no progress for
+  `WORKER_STALL_SECONDS` (default 300, or three times the loop's own sleep). A
+  worker that waits for PostgreSQL, Redis or Kafka goes on beating: it is *not
+  ready*, but it is not restarted, because a restart would not help.
 * A worker opens its endpoint only after PostgreSQL/Kafka/Redis are connected;
   the startup probe allows 3 minutes. If a backend is missing at startup the
   worker exits non-zero and Kubernetes restarts it with back-off.
@@ -201,8 +213,10 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
   `ALLOWED_HOSTS` entry, so list a concrete host first).
 * Graceful shutdown: API `preStop` sleeps 5 s (endpoint removal), then uvicorn
   drains with `--timeout-graceful-shutdown 20` inside a 30 s grace period.
-  Workers finish the in-flight record/batch on SIGTERM; Kafka consumers and
-  lease workers get 60 s, the retention worker 120 s.
+  Workers finish the in-flight record/batch on SIGTERM. The Kafka consumers and
+  the notification worker give up after `WORKER_SHUTDOWN_GRACE_SECONDS` (45): the
+  uncommitted offset or the expired lease hands the work to another worker. Keep
+  that value below the pod's grace period (60 s; retention 120 s).
 
 ### Security
 
@@ -387,7 +401,8 @@ ServiceAccount (no token mounted). Helm waits for it (bounded by `--timeout`);
 a failed migration stops the release before any Deployment changes. Successful
 Jobs are deleted; failed ones remain for `kubectl logs` until the next attempt.
 Migrations must stay backward compatible with the previous release, because
-old pods keep running until the rollout replaces them.
+old pods keep running until the rollout replaces them. Release order, rollback and
+the production checklist are in [`docs/operations.md`](../docs/operations.md).
 
 ## 4. Autoscaling with KEDA
 

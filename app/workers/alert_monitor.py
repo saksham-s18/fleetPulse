@@ -51,6 +51,7 @@ from app.infrastructure.database import (
     create_session_factory,
     ensure_database_ready,
 )
+from app.observability.metrics import observe_task
 from app.services.inactivity_monitor import CycleResult, InactivityMonitor
 from app.services.intelligence.config import IntelligenceConfig
 from app.services.intelligence.sweeper import IntelligenceSweeper
@@ -86,7 +87,8 @@ class SweepingCycle:
 
     async def run_cycle(self) -> CycleResult:
         result = await self._monitor.run_cycle()
-        sweep = await self._sweeper.run_cycle()
+        with observe_task("intelligence_sweep"):
+            sweep = await self._sweeper.run_cycle()
         logger.log(
             logging.INFO if sweep.status_changes else logging.DEBUG,
             "Intelligence sweep%s: examined=%d evaluated=%d skipped_locked=%d "
@@ -120,7 +122,8 @@ async def monitor_loop(
     completed = 0
     while not stop_event.is_set():
         try:
-            result = await monitor.run_cycle()
+            with observe_task("alert_monitor_cycle"):
+                result = await monitor.run_cycle()
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             on_health(False)
             logger.warning(
@@ -236,7 +239,11 @@ async def _run(args: argparse.Namespace, settings: Settings, plan: MonitorPlan) 
     # Ready only while cycles keep completing: three missed intervals (plus slack
     # for a long scan) mean the loop is wedged even though the process is alive.
     observability = WorkerObservability(
-        settings, ROLE, port=args.metrics_port, ready_ttl_seconds=3 * interval + 60
+        settings,
+        ROLE,
+        port=args.metrics_port,
+        ready_ttl_seconds=3 * interval + 60,
+        idle_seconds=interval,
     )
 
     duration_timer: asyncio.TimerHandle | None = None
@@ -256,7 +263,7 @@ async def _run(args: argparse.Namespace, settings: Settings, plan: MonitorPlan) 
             max_age_seconds=plan.max_age_seconds,
             startup_grace_seconds=plan.grace_seconds,
             dry_run=plan.dry_run,
-            should_stop=stop_event.is_set,
+            should_stop=observability.stop_check(stop_event),
         )
         runner: CycleRunner = monitor
         intelligence = IntelligenceConfig.from_settings(settings)
@@ -269,7 +276,7 @@ async def _run(args: argparse.Namespace, settings: Settings, plan: MonitorPlan) 
                     min_interval_seconds=interval,
                     vehicle_scope=plan.vehicle_scope,
                     dry_run=plan.dry_run,
-                    should_stop=stop_event.is_set,
+                    should_stop=observability.stop_check(stop_event),
                 ),
             )
         logger.info("Alert monitor starting: %s", plan.describe())

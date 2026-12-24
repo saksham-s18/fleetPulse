@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 from opentelemetry import trace
 
-from app.core.context import get_correlation_id
+from app.core.context import get_correlation_id, get_log_context
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | [%(correlation_id)s] %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -31,6 +31,7 @@ class CorrelationIdFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.correlation_id = get_correlation_id() or "-"
+        record.context = get_log_context()
         span_context = trace.get_current_span().get_span_context()
         if span_context.is_valid:
             record.trace_id = trace.format_trace_id(span_context.trace_id)
@@ -39,7 +40,11 @@ class CorrelationIdFilter(logging.Filter):
 
 
 class JsonFormatter(logging.Formatter):
-    """Render each record as one compact JSON object."""
+    """Render each record as one compact JSON object.
+
+    Identifiers bound with ``bind_log_context`` (organization, event, vehicle,
+    shipment, ...) become top-level fields.
+    """
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, object] = {
@@ -49,6 +54,7 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             "correlation_id": getattr(record, "correlation_id", None) or "-",
         }
+        payload.update(getattr(record, "context", None) or {})
         trace_id = getattr(record, "trace_id", None)
         if trace_id:
             payload["trace_id"] = trace_id

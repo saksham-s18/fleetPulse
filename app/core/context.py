@@ -27,6 +27,23 @@ _SAFE = re.compile(r"^[A-Za-z0-9._:\-]+$")
 
 _correlation_id: ContextVar[str | None] = ContextVar("correlation_id", default=None)
 
+#: What a log line may say it is about. Identifiers only: never a name, an
+#: address, a token or a position.
+LOG_CONTEXT_FIELDS = frozenset(
+    {
+        "organization_id",
+        "user_id",
+        "event_id",
+        "vehicle_id",
+        "shipment_id",
+        "notification_id",
+        "delivery_id",
+    }
+)
+#: Mutable on purpose: an identifier learnt deep inside a request (the
+#: organization, say) also has to reach the lines logged further out.
+_log_context: ContextVar[dict[str, str] | None] = ContextVar("log_context", default=None)
+
 
 def new_correlation_id() -> str:
     return uuid.uuid4().hex
@@ -58,7 +75,27 @@ def correlation_scope(value: str | None = None) -> Iterator[str]:
     """
     correlation_id = sanitize_correlation_id(value) or new_correlation_id()
     token = _correlation_id.set(correlation_id)
+    context_token = _log_context.set({})
     try:
         yield correlation_id
     finally:
+        _log_context.reset(context_token)
         _correlation_id.reset(token)
+
+
+def bind_log_context(**identifiers: object) -> None:
+    """Attach identifiers to every further log line of the current scope.
+
+    ``None`` values are skipped. Outside a :func:`correlation_scope` this does
+    nothing, so an identifier can never outlive the work it belongs to.
+    """
+    unknown = identifiers.keys() - LOG_CONTEXT_FIELDS
+    if unknown:
+        raise ValueError(f"not a log context field: {', '.join(sorted(unknown))}")
+    context = _log_context.get()
+    if context is not None:
+        context.update({k: str(v) for k, v in identifiers.items() if v is not None})
+
+
+def get_log_context() -> dict[str, str]:
+    return dict(_log_context.get() or {})

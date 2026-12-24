@@ -17,11 +17,17 @@ import signal
 import socket
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from app.core.config import Settings
-from app.observability.metrics import WORKER_UP
+from app.observability.metrics import (
+    WORKER_HEARTBEAT,
+    WORKER_STALL_LIMIT,
+    WORKER_STARTED,
+    WORKER_UP,
+    announce_alerted_counters,
+)
 from app.observability.server import WorkerObservabilityServer
 from app.observability.tracing import configure_tracing, shutdown_tracing
 
@@ -100,6 +106,13 @@ class WorkerObservability:
     based: a worker whose loop wedged (no ``set_ready(True)`` for that long) stops
     reporting ready even though its process and event loop are alive.
 
+    Liveness follows the *heartbeat* of the worker's main loop: every
+    :meth:`set_ready`, :meth:`beat` and :meth:`stop_check` call. A loop that
+    retries an unavailable dependency still beats, so an outage makes a worker
+    not ready but never gets it restarted; a loop that made no progress for
+    ``WORKER_STALL_SECONDS`` (or three times ``idle_seconds``, how long the loop
+    may sleep between steps) is wedged and does.
+
     It also owns the worker's tracing lifecycle: with ``TRACING_ENABLED`` an
     OTLP exporter is installed for service ``fleetpulse-<role>`` and flushed on
     :meth:`close`, so every worker is traced the same way.
@@ -112,19 +125,26 @@ class WorkerObservability:
         *,
         port: int | None = None,
         ready_ttl_seconds: float | None = None,
+        idle_seconds: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._role = role
         self._ttl = ready_ttl_seconds
         self._clock = clock
         self._ready_at = 0.0
+        self._beat_at: float | None = None
+        # A loop that sleeps longer than the limit between steps is not wedged.
+        self._stall = max(settings.worker_stall_seconds, 3 * idle_seconds)
         self._port = settings.worker_metrics_port if port is None else port
         self._enabled = settings.metrics_enabled and self._port > 0
         self._ready = False
         self._server: WorkerObservabilityServer | None = None
         if self._enabled:
             self._server = WorkerObservabilityServer(
-                host=settings.worker_metrics_host, port=self._port, readiness=self.is_ready
+                host=settings.worker_metrics_host,
+                port=self._port,
+                readiness=self.is_ready,
+                liveness=self.is_live,
             )
         self._tracer_provider = configure_tracing(settings, service_name=f"fleetpulse-{role}")
 
@@ -133,15 +153,41 @@ class WorkerObservability:
         return self._server
 
     async def start(self) -> None:
+        WORKER_STARTED.labels(self._role).set(time.time())
+        WORKER_STALL_LIMIT.labels(self._role).set(self._stall)
+        announce_alerted_counters(self._role)
         if self._server is not None:
             await self._server.start()
 
     def is_ready(self) -> bool:
-        if not self._ready:
+        if not self._ready or not self.is_live():
             return False
         return self._ttl is None or self._clock() - self._ready_at <= self._ttl
 
+    def is_live(self) -> bool:
+        """False when the main loop made no progress for ``WORKER_STALL_SECONDS``."""
+        return self._beat_at is None or self._clock() - self._beat_at <= self._stall
+
+    def beat(self) -> None:
+        """Record that the main loop made progress."""
+        self._beat_at = self._clock()
+        WORKER_HEARTBEAT.labels(self._role).set(time.time())
+
+    def stop_check(self, stop_event: asyncio.Event) -> Callable[[], bool]:
+        """``stop_event.is_set`` that also beats.
+
+        Long jobs ask between batches whether to stop, which is exactly when
+        they make progress.
+        """
+
+        def should_stop() -> bool:
+            self.beat()
+            return stop_event.is_set()
+
+        return should_stop
+
     def set_ready(self, ready: bool) -> None:
+        self.beat()
         self._ready = ready
         if ready:
             self._ready_at = self._clock()
@@ -160,3 +206,34 @@ async def sleep_or_stop(stop_event: asyncio.Event, seconds: float) -> None:
     """Sleep up to ``seconds`` but wake immediately when a stop is requested."""
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(stop_event.wait(), timeout=seconds)
+
+
+async def run_until_stopped[T](
+    work: Coroutine[Any, Any, T], stop_event: asyncio.Event, *, grace_seconds: float
+) -> T | None:
+    """Run ``work``; after a stop request give it ``grace_seconds`` to finish.
+
+    ``work`` is expected to notice ``stop_event`` itself. This only bounds how
+    long the step in flight may take: past the limit it is cancelled and
+    ``None`` is returned. That is safe for at-least-once work, whose unfinished
+    step is redelivered (the offset was not committed, the lease expires).
+    """
+    task = asyncio.ensure_future(work)
+    stopping = asyncio.ensure_future(stop_event.wait())
+    try:
+        await asyncio.wait({task, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            await asyncio.wait({task}, timeout=grace_seconds)
+        if task.done():
+            return task.result()
+        logger.warning(
+            "Work in flight did not finish within %.0fs of the stop request; it is abandoned "
+            "and will be redelivered",
+            grace_seconds,
+        )
+        return None
+    finally:
+        for pending in (task, stopping):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(task, stopping, return_exceptions=True)

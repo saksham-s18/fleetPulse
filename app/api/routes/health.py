@@ -2,11 +2,12 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.infrastructure.database import check_database, get_database_engine
-from app.schemas.health import LivenessResponse, ReadinessResponse
+from app.observability.dependencies import DependencyMonitor
+from app.schemas.health import DependenciesResponse, LivenessResponse, ReadinessResponse
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -48,3 +49,19 @@ async def readiness(
 
     response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return ReadinessResponse(status="not_ready", checks={"database": "unavailable"})
+
+
+@router.get(
+    "/dependencies",
+    response_model=DependenciesResponse,
+    summary="State of the API's backends",
+    description="For operators and dashboards, not for probes: always answers 200 with the "
+    "result of the last periodic check. Redis or Kafka being unavailable degrades single "
+    "features; only PostgreSQL decides readiness.",
+)
+def dependencies(request: Request) -> DependenciesResponse:
+    monitor: DependencyMonitor = request.app.state.dependencies
+    checks = monitor.report()
+    return DependenciesResponse(
+        status="degraded" if "unavailable" in checks.values() else "ok", checks=checks
+    )

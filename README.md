@@ -65,6 +65,14 @@ repository currently contains these milestones:
   maintenance, a device registry with provisioning, health and suspicious-use
   reports, and activity histories. See
   [`docs/fleet-management.md`](docs/fleet-management.md).
+- **Production operations (M8)** — worker heartbeats and stall detection,
+  dependency reporting, alerts with a runbook each, verified backup and restore,
+  and a repeatable deployment and recovery rehearsal. See
+  [`docs/operations.md`](docs/operations.md) and
+  [`docs/backup-recovery.md`](docs/backup-recovery.md).
+- **Notifications (M9)** — in-app notifications and e-mail for fleet events, with
+  roles, preferences, retries and delivery tracking, and e-mailed invitations.
+  See [`docs/notifications.md`](docs/notifications.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -204,6 +212,7 @@ fleetpulse/
 |   |   |-- inactivity_monitor.py # Vehicle-inactivity alerts
 |   |   |-- live_location.py     # Validation, mapping and staleness
 |   |   |-- live_location_handler.py # GPS event → Redis projection handler
+|   |   |-- notifications/       # Dispatch, recipients, e-mail delivery, inbox
 |   |   |-- pagination.py
 |   |   |-- projection_rebuild.py # Shadow rebuild, verify, activate
 |   |   |-- replay.py            # Batch replay of telemetry into Redis
@@ -233,6 +242,7 @@ fleetpulse/
 |       |-- evaluation_worker.py # python -m app.workers.evaluation_worker
 |       |-- gps_replay.py        # python -m app.workers.gps_replay
 |       |-- gps_worker.py        # python -m app.workers.gps_worker
+|       |-- notification_worker.py # python -m app.workers.notification_worker
 |       |-- replay_worker.py     # python -m app.workers.replay_worker
 |       `-- runtime.py           # Shutdown handlers, worker id, metrics server
 |-- alembic/
@@ -2507,12 +2517,12 @@ python -m app.workers.alert_monitor --metrics-port 9103
 python -m app.workers.replay_worker --metrics-port 9104
 python -m app.workers.dlq_replay_worker --metrics-port 9105
 python -m app.workers.retention_worker --metrics-port 9106
+python -m app.workers.notification_worker --metrics-port 9107
 ```
 
-Prometheus scrape targets, ten alert rules (target down, consumer lag, messages
-dead-lettered, consumer errors, DLQ backlog, registry degradation, replay
-failures, stalled replay requests, API 5xx ratio, failing monitor) and the
-provisioned **FleetPulse - Operations** dashboard live in [ops/](ops/).
+Prometheus scrape targets, the alert rules (each names its runbook in
+[`docs/runbooks.md`](docs/runbooks.md)) and the provisioned **FleetPulse -
+Operations** dashboard live in [ops/](ops/).
 `0.0.0.0` exposes the
 worker endpoints on every network interface of the host: use it on a development
 machine only.

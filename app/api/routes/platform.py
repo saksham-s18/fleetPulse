@@ -46,7 +46,8 @@ router = APIRouter(
     response_model=PlatformOrganizationCreated,
     status_code=status.HTTP_201_CREATED,
     summary="Create an organization and invite its owner",
-    description="The owner invitation's token is returned **once**; deliver it to the owner.",
+    description="The owner invitation's token is returned **once**; deliver it to the owner, or "
+    "set `send_email`.",
     responses={409: {"model": ErrorResponse, "description": "The slug is already used."}},
 )
 async def create_organization(
@@ -119,4 +120,6 @@ async def invite_owner(
     service: InvitationServiceDep,
 ) -> InvitationIssued:
     response.headers["Cache-Control"] = "no-store"
-    return await service.create_owner_invitation(org_id, payload.email)
+    return await service.create_owner_invitation(
+        org_id, payload.email, send_email=payload.send_email
+    )

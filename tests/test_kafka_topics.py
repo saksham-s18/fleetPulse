@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from aiokafka.errors import TopicAlreadyExistsError
 
 from app.core.config import Settings
 from app.infrastructure import kafka_topics
@@ -62,6 +63,81 @@ async def ensure(mode: str = "reconcile", **overrides: Any) -> TopicOutcome:
     }
     options.update(overrides)
     return await ensure_topic(**options)
+
+
+# ---------------------------------------------- creation is visible everywhere
+@pytest.fixture
+def fast_visibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_POLL_SECONDS", 0.0)
+
+
+@pytest.mark.asyncio
+async def test_losing_a_creation_race_waits_until_the_brokers_know_the_topic(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    # The controller refuses the duplicate at once, the brokers learn of it later.
+    fake_admin.brokers = 3
+    fake_admin.create_error = TopicAlreadyExistsError()
+    fake_admin.metadata_lag = {0: 4, 1: 1, 2: 3}
+
+    assert await ensure() is TopicOutcome.UNCHANGED
+    assert fake_admin.metadata_lag == {0: 0, 1: 0, 2: 0}
+
+
+@pytest.mark.asyncio
+async def test_the_creator_returns_only_when_every_broker_knows_the_topic(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    fake_admin.brokers = 3
+    fake_admin.metadata_lag = {1: 2, 2: 5}
+
+    assert await ensure() is TopicOutcome.CREATED
+    assert fake_admin.metadata_lag == {1: 0, 2: 0}
+
+
+@pytest.mark.asyncio
+async def test_a_new_topic_is_ready_only_with_a_leader_for_every_partition(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    fake_admin.leaderless = 3
+
+    assert await ensure(partitions=2) is TopicOutcome.CREATED
+    assert fake_admin.leaderless == 0
+
+
+@pytest.mark.asyncio
+async def test_a_broker_that_is_down_does_not_block_topic_creation(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    fake_admin.brokers = 3
+    fake_admin.unreachable = {2}
+
+    assert await ensure() is TopicOutcome.CREATED
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_new_topic_is_bounded(
+    fake_admin: type[FakeAdmin], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_TIMEOUT_SECONDS", 0.05)
+    fake_admin.brokers = 2
+    fake_admin.metadata_lag = {1: 10**9}
+
+    with pytest.raises(TopicConfigurationError, match="not known to every broker"):
+        await ensure()
+
+
+@pytest.mark.asyncio
+async def test_a_race_lost_to_another_shape_is_still_refused(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    fake_admin.metadata_lag = {0: 1}  # the first look says "missing"
+    fake_admin.existing_topics["t"] = (6, 1)
+    fake_admin.create_error = TopicAlreadyExistsError()
+
+    with pytest.raises(TopicConfigurationError, match="6 partitions"):
+        await ensure()
 
 
 # ------------------------------------------------------------ classification

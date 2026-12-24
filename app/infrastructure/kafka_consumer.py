@@ -27,6 +27,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,7 +37,7 @@ from aiokafka.errors import CommitFailedError, IllegalStateError, KafkaError
 from app.infrastructure.kafka import ensure_topic
 from app.infrastructure.kafka_security import PLAINTEXT, KafkaSecurity
 from app.infrastructure.kafka_topics import UNMANAGED, TopicPolicy
-from app.observability.metrics import CONSUMER_LAG, DLQ_REGISTRY_DEGRADED
+from app.observability.metrics import CONSUMER_LAG, DLQ_REGISTRY_DEGRADED, KAFKA_CONNECTED
 from app.observability.tracing import (
     SpanKind,
     inject_trace_headers,
@@ -58,6 +59,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CLIENT_ID = "fleetpulse-gps-consumer"
 DEFAULT_LAG_INTERVAL_SECONDS = 10.0
+DEFAULT_CONNECTIVITY_INTERVAL_SECONDS = 15.0
+CONNECTIVITY_TIMEOUT_SECONDS = 5.0
 
 
 class KafkaGpsConsumer:
@@ -76,6 +79,7 @@ class KafkaGpsConsumer:
         client_id: str = DEFAULT_CLIENT_ID,
         consumer_name: str = "gps",
         lag_interval_seconds: float = DEFAULT_LAG_INTERVAL_SECONDS,
+        connectivity_interval_seconds: float = DEFAULT_CONNECTIVITY_INTERVAL_SECONDS,
         security: KafkaSecurity | None = None,
         topic_policy: TopicPolicy | None = None,
     ) -> None:
@@ -104,6 +108,9 @@ class KafkaGpsConsumer:
         self._consumer_name = consumer_name
         self._lag_interval = lag_interval_seconds
         self._lag_checked_at: float | None = None
+        self._connectivity_interval = connectivity_interval_seconds
+        self._connectivity_checked_at: float | None = None
+        self._connected = True
         self._started = False
         self._closed = False
         self._consumer_started = False
@@ -161,8 +168,17 @@ class KafkaGpsConsumer:
             self._partitions,
         )
 
-    async def run(self, stop_event: asyncio.Event) -> None:
+    async def run(
+        self,
+        stop_event: asyncio.Event,
+        *,
+        on_health: Callable[[bool], None] = lambda _healthy: None,
+    ) -> None:
         """Poll and process messages until ``stop_event`` is set.
+
+        ``on_health`` is called once per poll with whether Kafka is reachable:
+        it is both the loop's heartbeat and the worker's readiness. The client
+        reconnects by itself, so an unreachable broker never ends the loop.
 
         The record in flight (if any) is always finished and committed before
         the loop exits; no new fetch is started after shutdown is requested.
@@ -179,6 +195,8 @@ class KafkaGpsConsumer:
             except (TimeoutError, KafkaError, OSError) as exc:
                 raise GpsConsumerError("Kafka GPS consumer fetch failed") from exc
 
+            await self._check_connectivity()
+            on_health(self._connected)
             await self._log_assignment()
             await self._update_lag()
 
@@ -271,6 +289,29 @@ class KafkaGpsConsumer:
             logger.info("GPS consumer assigned partitions: %s", rendered)
         else:
             logger.info("GPS consumer has no partitions assigned yet")
+
+    async def _check_connectivity(self) -> None:
+        """Ask the cluster for its metadata now and then.
+
+        An unreachable cluster looks exactly like an idle topic to ``getmany``
+        (it returns nothing while the client reconnects), so it is asked.
+        """
+        now = time.monotonic()
+        checked_at = self._connectivity_checked_at
+        if checked_at is not None and now - checked_at < self._connectivity_interval:
+            return
+        self._connectivity_checked_at = now
+        try:
+            await asyncio.wait_for(self._consumer.topics(), CONNECTIVITY_TIMEOUT_SECONDS)
+            connected = True
+        except (TimeoutError, KafkaError, OSError) as exc:
+            connected = False
+            if self._connected:
+                logger.warning("Kafka is unreachable (%s); reconnecting", type(exc).__name__)
+        if connected and not self._connected:
+            logger.info("Kafka is reachable again")
+        self._connected = connected
+        KAFKA_CONNECTED.labels(self._consumer_name).set(1 if connected else 0)
 
     async def _update_lag(self) -> None:
         """Publish ``high-water mark - position`` per assigned partition.
