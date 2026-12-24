@@ -1,12 +1,15 @@
 """Vehicle assignment persistence queries."""
 
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.models.shipment import Shipment
+from app.models.vehicle import Vehicle
 from app.models.vehicle_assignment import VehicleAssignment
 
 
@@ -106,6 +109,33 @@ class AssignmentRepository:
 
     async def has_active_for_shipment(self, shipment_id: UUID) -> bool:
         return await self._has_active(VehicleAssignment.shipment_id, shipment_id)
+
+    async def vehicle_carried_shipment(
+        self, vehicle_id: UUID, shipment_id: UUID, *, at: datetime
+    ) -> bool:
+        """Whether one organization owns both and an assignment of them had not ended ``at``.
+
+        There is no lower bound: devices upload positions they buffered before
+        the assignment was entered.
+        """
+        result = await self._session.scalar(
+            select(VehicleAssignment.id)
+            .join(Vehicle, Vehicle.id == VehicleAssignment.vehicle_id)
+            .join(
+                Shipment,
+                and_(
+                    Shipment.id == VehicleAssignment.shipment_id,
+                    Shipment.organization_id == Vehicle.organization_id,
+                ),
+            )
+            .where(
+                VehicleAssignment.vehicle_id == vehicle_id,
+                VehicleAssignment.shipment_id == shipment_id,
+                or_(VehicleAssignment.ended_at.is_(None), VehicleAssignment.ended_at >= at),
+            )
+            .limit(1)
+        )
+        return result is not None
 
     async def _has_active(
         self,

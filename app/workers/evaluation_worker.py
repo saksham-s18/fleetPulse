@@ -51,6 +51,7 @@ from app.services.gps_consumer import (
 from app.services.intelligence.config import IntelligenceConfig
 from app.services.intelligence.engine import IntelligenceEngine
 from app.services.route_deviation import RouteDeviationConfig, RouteDeviationEvaluator
+from app.services.shipment_association import ShipmentAssociationGuard
 from app.workers.runtime import WorkerObservability, install_shutdown_handlers
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ def build_worker(settings: Settings) -> EvaluationResources:
         ),
         deviations,
         IntelligenceEngine(session_factory, IntelligenceConfig.from_settings(settings)),
+        associations=ShipmentAssociationGuard(session_factory),
     )
     registry = (
         DlqMessageRegistry(

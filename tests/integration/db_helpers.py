@@ -7,8 +7,8 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models import GpsTelemetry, Shipment, Vehicle
-from app.models.enums import ShipmentStatus, VehicleStatus
+from app.models import Driver, GpsTelemetry, Shipment, Vehicle, VehicleAssignment
+from app.models.enums import DriverStatus, ShipmentStatus, VehicleStatus
 
 SeedRows = Callable[[Sequence[GpsTelemetry]], Awaitable[None]]
 
@@ -101,3 +101,29 @@ def make_telemetry_row(
         recorded_at=recorded_at,
         schema_version="1.0",
     )
+
+
+async def create_assignment_record(
+    session_factory: async_sessionmaker[AsyncSession],
+    vehicle_id: UUID,
+    shipment_id: UUID,
+    *,
+    around: datetime,
+) -> None:
+    """An ended assignment of the vehicle to the shipment, from a day before to a day after."""
+    async with session_factory() as session:
+        driver = Driver(
+            full_name="Test Driver", license_number=unique("LIC"), status=DriverStatus.ACTIVE
+        )
+        session.add(driver)
+        await session.flush()
+        session.add(
+            VehicleAssignment(
+                vehicle_id=vehicle_id,
+                driver_id=driver.id,
+                shipment_id=shipment_id,
+                assigned_at=around - timedelta(days=1),
+                ended_at=around + timedelta(days=1),
+            )
+        )
+        await session.commit()

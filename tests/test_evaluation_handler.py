@@ -102,6 +102,26 @@ async def test_route_deviation_is_optional() -> None:
     assert len(geofences.events) == 1
 
 
+class FakeAssociations:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def check(self, event: GpsEvent) -> None:
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_a_database_failure_while_checking_the_shipment_is_retryable() -> None:
+    geofences = FakeGeofences(EvaluationResult())
+    handler = EvaluationGpsEventHandler(geofences, associations=FakeAssociations(database_error()))
+
+    with pytest.raises(GpsHandlerError) as caught:
+        await handler.handle(make_event())
+
+    assert caught.value.failure_kind == "postgres"
+    assert geofences.events == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failing", ["geofences", "deviations"])
 @pytest.mark.parametrize(

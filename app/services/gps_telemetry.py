@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.repositories.gps_telemetry import GpsTelemetryRepository
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
+from app.services.shipment_association import ensure_shipment_association
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +38,14 @@ class GpsTelemetryService:
         Repeated delivery of the same ``event_id`` returns
         :attr:`~app.schemas.gps.GpsTelemetryOutcome.DUPLICATE` without raising.
         Any database failure rolls the transaction back and raises
-        :class:`GpsTelemetryUnavailableError` so the caller can retry.
+        :class:`GpsTelemetryUnavailableError` so the caller can retry. An event
+        that names a shipment its vehicle does not carry raises
+        :class:`~app.services.gps_consumer.GpsEventRejectedError` and is not stored.
         """
         try:
             async with self._session_factory() as session:
                 try:
+                    await ensure_shipment_association(session, event)
                     outcome = await GpsTelemetryRepository(session).insert_if_absent(event)
                     await session.commit()
                 except (SQLAlchemyError, OSError, TimeoutError):

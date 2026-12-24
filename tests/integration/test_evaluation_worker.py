@@ -20,6 +20,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.models.enums import AlertType, ZoneState
+from tests.integration.db_helpers import create_assignment_record
 from tests.integration.geo_support import BASE, GeoTracker, make_event, offset
 from tests.integration.kafka_support import (
     committed_offsets,
@@ -182,6 +183,7 @@ async def test_a_route_deviation_event_raises_an_alert(
     vehicle_id = await geo.vehicle()
     origin, destination = offset(geo.anchor, 0, 0), offset(geo.anchor, 0, 20_000)
     shipment_id = await geo.shipment(origin, destination)
+    await create_assignment_record(geo.session_factory, vehicle_id, shipment_id, around=BASE)
     on_route = make_event(
         vehicle_id, offset(geo.anchor, 0, 10_000), seconds=0, shipment_id=shipment_id
     )
