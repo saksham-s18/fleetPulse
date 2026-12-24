@@ -15,6 +15,7 @@ from app.api.errors import register_exception_handlers
 from app.api.request_guards import RequestGuardMiddleware
 from app.api.routes import (
     alerts,
+    analytics,
     assignments,
     audit,
     auth,
@@ -33,6 +34,7 @@ from app.api.routes import (
     organizations,
     platform,
     replay_jobs,
+    reports,
     retention,
     root,
     route_plans,
@@ -51,6 +53,7 @@ from app.observability.dependencies import DependencyCheck, DependencyMonitor
 from app.observability.http import ObservabilityMiddleware
 from app.observability.tracing import configure_tracing, shutdown_tracing
 from app.security.rate_limit import RedisFailureLimiter, RedisRequestLimiter
+from app.services.analytics.service import AnalyticsGate
 from app.services.bootstrap import bootstrap_administrator
 from app.services.gps_publisher import (
     GpsEventPublisher,
@@ -248,6 +251,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fallback_replicas=resolved_settings.rate_limit_fallback_replicas,
     )
     app.state.shared_redis = shared_redis
+    # Bounds the connections and the CPU that reports can take from the fleet.
+    app.state.analytics_gate = AnalyticsGate(
+        resolved_settings.analytics_max_concurrent,
+        resolved_settings.analytics_queue_timeout_seconds,
+    )
     # Middleware runs outermost-first in reverse order of registration:
     # proxy headers -> trusted host -> observability -> request guards -> app.
     app.add_middleware(
@@ -290,6 +298,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(route_plans.router, prefix="/api/v1")
     app.include_router(intelligence.router, prefix="/api/v1")
     app.include_router(notifications.router, prefix="/api/v1")
+    app.include_router(analytics.router, prefix="/api/v1")
+    app.include_router(reports.router, prefix="/api/v1")
     app.include_router(replay_jobs.router, prefix="/api/v1")
     app.include_router(dlq.router, prefix="/api/v1")
     app.include_router(retention.router, prefix="/api/v1")

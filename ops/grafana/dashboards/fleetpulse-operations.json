@@ -2883,6 +2883,325 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "type": "row",
+      "title": "Analytics and reports",
+      "collapsed": false,
+      "id": 63,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 222
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Analytics p95 time to compute",
+      "description": "Cache hits are not computed and not included.",
+      "id": 64,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 223
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, report) (rate(fleetpulse_analytics_query_seconds_bucket[15m])))",
+          "legendFormat": "{{report}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Analytics questions without an answer (last 15m)",
+      "description": "timeout: cancelled by ANALYTICS_STATEMENT_TIMEOUT_MS. busy: refused by ANALYTICS_MAX_CONCURRENT.",
+      "id": 65,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 223
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (report, outcome) (increase(fleetpulse_analytics_query_seconds_count{outcome!=\"ok\"}[15m]))",
+          "legendFormat": "{{report}} {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Analytics cache",
+      "description": "error: answered without the cache, because Redis did not respond.",
+      "id": 66,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 231
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (outcome) (increase(fleetpulse_analytics_cache_total[15m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "CSV exports (last 15m)",
+      "description": "too_large: refused, longer than ANALYTICS_EXPORT_MAX_ROWS.",
+      "id": 67,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 231
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (report, outcome) (increase(fleetpulse_analytics_exports_total[15m]))",
+          "legendFormat": "{{report}} {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Scheduled report attempts (last 1h)",
+      "description": "skipped: the schedule was switched off, or its organization suspended, before it ran.",
+      "id": 68,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 239
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "sum by (report, outcome) (increase(fleetpulse_report_runs_total[1h]))",
+          "legendFormat": "{{report}} {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Oldest scheduled report that is due",
+      "description": "Zero when nothing waits.",
+      "id": 69,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleetpulse-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 239
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fleetpulse-prometheus"
+          },
+          "expr": "max(fleetpulse_report_oldest_due_seconds)",
+          "legendFormat": "waiting",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
     }
   ]
 }

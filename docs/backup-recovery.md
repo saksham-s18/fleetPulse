@@ -164,25 +164,24 @@ that have not reported since. Everything that reads PostgreSQL works.
 
 ## Recorded rehearsal
 
-24 December 2026, `deploy/rehearsal/rehearse.py`, schema revision `a4d9c1e7b256`: one
+24 December 2026, `deploy/rehearsal/rehearse.py`, schema revision `b7e2f4a90c13`: one
 Windows workstation with Docker Desktop; PostgreSQL 16, Redis 7.4 and one Kafka 3.9
-broker; two organizations. **28 of 28 checks passed in 258 s**, while
-the test suite was running on the same machine.
+broker; two organizations. **28 of 28 checks passed in 198 s.**
 
 | Step | Result |
 |---|---|
 | Migration from an empty database, then a second time | Succeeded; the second run changed nothing |
 | API and 6 workers started together | All ready |
 | Position sent to the API → Kafka → PostgreSQL | 20 of 20 events stored once |
-| GPS worker and evaluation worker killed (`SIGKILL`) while events arrived | All 100 events stored once, 8 s later |
-| Kafka stopped | Ingestion refused events; no process restarted; reported as down, then as back 5 s after the restart; all 111 events stored once |
+| GPS worker and evaluation worker killed (`SIGKILL`) while events arrived | All 100 events stored once, 9 s later |
+| Kafka stopped | Ingestion refused events; no process restarted; reported as down, then as back 8 s after the restart; all 111 events stored once |
 | Redis stopped | Ingestion continued, live positions answered 503; reported as down, then as back at once; 125 of 125 |
 | PostgreSQL stopped | Not ready, but alive; reported as down, then as back 12 s after the restart; 135 of 135 |
 | Redis emptied, projection rebuilt | Both organizations had their own positions again |
 | Backup, 30 more events, database lost, restored | 135 of 165 events, as at the time of the backup; `alembic check` clean |
-| Consumer groups moved back, applications started | All 165 events stored once; 34 s from the loss to ready |
+| Consumer groups moved back, applications started | All 165 events stored once; 16 s from the loss to ready |
 | Organizations compared after the rebuild and after the recovery | Nothing mixed up |
-| All processes stopped with `SIGTERM` | Exit code 0, within 7 s |
+| All processes stopped with `SIGTERM` | Exit code 0, within 3 s |
 
 Backup scripts alone, with 300,000 positions (104 MB database, held in memory):
 backup 2 s, file 25 MB; restore with verification 3 s; all 41 tables and 300,202 rows

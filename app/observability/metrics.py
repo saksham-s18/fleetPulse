@@ -460,6 +460,47 @@ NOTIFICATION_OLDEST_SECONDS = Gauge(
     ["stage"],
     registry=REGISTRY,
 )
+ANALYTICS_SECONDS = Histogram(
+    "fleetpulse_analytics_query_seconds",
+    "Time to compute one analytics answer (cache hits are not computed).",
+    # report: closed set of names; outcome: ok | timeout | busy | error.
+    ["report", "outcome"],
+    buckets=_SLOW_BUCKETS,
+    registry=REGISTRY,
+)
+ANALYTICS_CACHE = Counter(
+    "fleetpulse_analytics_cache_total",
+    "Analytics cache lookups: hit, miss, or error (computed without the cache).",
+    ["outcome"],
+    registry=REGISTRY,
+)
+ANALYTICS_EXPORTS = Counter(
+    "fleetpulse_analytics_exports_total",
+    "CSV exports: ok, too_large or error.",
+    ["report", "outcome"],
+    registry=REGISTRY,
+)
+#: The values of ``ReportKind``, which cannot be imported here.
+REPORT_NAMES = (
+    "fleet_utilization",
+    "driver_performance",
+    "shipment_delivery",
+    "delay_analysis",
+    "route_performance",
+)
+REPORT_RUNS = Counter(
+    "fleetpulse_report_runs_total",
+    "Scheduled report attempts: succeeded, retry, failed, skipped (switched off meanwhile) "
+    "or lost (lease taken over).",
+    ["report", "outcome"],
+    registry=REGISTRY,
+)
+#: From PostgreSQL, so every notification worker reports the same: use max().
+REPORT_OLDEST_SECONDS = Gauge(
+    "fleetpulse_report_oldest_due_seconds",
+    "Age of the oldest scheduled report that is due and not finished.",
+    registry=REGISTRY,
+)
 BACKGROUND_TASK_SECONDS = Histogram(
     "fleetpulse_background_task_seconds",
     "Duration of periodic background work, by task and result.",
@@ -513,6 +554,7 @@ _ALERTED_COUNTERS: dict[str, tuple[tuple[Counter, tuple[str, ...]], ...]] = {
             (NOTIFICATION_DELIVERIES, ("email", outcome))
             for outcome in ("accepted", "retry", "failed", "dead")
         ),
+        *((REPORT_RUNS, (report, "failed")) for report in REPORT_NAMES),
     ),
 }
 

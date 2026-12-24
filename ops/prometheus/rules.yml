@@ -366,3 +366,28 @@ groups:
         annotations:
           summary: "An event named an organization that does not own its vehicle, shipment or driver"
           description: "It was refused and nobody was notified. Treat it as a possible tenant isolation incident. See docs/runbooks.md (Runbook: Notification events set aside)."
+
+  - name: fleetpulse-analytics
+    rules:
+      - alert: FleetPulseAnalyticsOverloaded
+        # Cancelled by the statement timeout, or refused because too many were running.
+        expr: sum(increase(fleetpulse_analytics_query_seconds_count{outcome=~"timeout|busy"}[15m])) > 5
+        labels: { severity: warning }
+        annotations:
+          summary: "Analytics questions time out or are refused"
+          description: "Fleet operations are not affected: reports have their own limits. See docs/runbooks.md (Runbook: Analytics slow or refused)."
+
+      - alert: FleetPulseReportsFailing
+        expr: sum by (report) (increase(fleetpulse_report_runs_total{outcome="failed"}[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A scheduled {{ $labels.report }} report was given up"
+          description: "Its recipients were told. See docs/runbooks.md (Runbook: Scheduled reports failing or late)."
+
+      - alert: FleetPulseReportsWaiting
+        expr: max(fleetpulse_report_oldest_due_seconds) > 3600
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "A scheduled report has been due for more than an hour"
+          description: "The report loop of the notification worker is failing or overloaded. See docs/runbooks.md (Runbook: Scheduled reports failing or late)."

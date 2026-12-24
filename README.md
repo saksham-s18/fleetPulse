@@ -73,6 +73,9 @@ repository currently contains these milestones:
 - **Notifications (M9)** — in-app notifications and e-mail for fleet events, with
   roles, preferences, retries and delivery tracking, and e-mailed invitations.
   See [`docs/notifications.md`](docs/notifications.md).
+- **Analytics and reports (M10)** — fleet use, delivery performance, drivers, routes
+  and trends from recorded data, with stated denominators and a status history; CSV
+  exports and scheduled reports. See [`docs/analytics.md`](docs/analytics.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -448,8 +451,8 @@ permission is checked.
 | `location:read`, `history:read`, `geofence:read`, `alert:read` | ✓ | ✓ | ✓ | ✓ | – | – |
 | `alert:acknowledge`, `alert:resolve` | – | ✓ | – | – | – | – |
 | `vehicle:write`, `driver:write`, `shipment:write`, `assignment:write`, `geofence:write` | – | – | ✓ | – | – | – |
-| `route:read` | ✓ | ✓ | ✓ | ✓ | – | – |
-| `route:write` | – | – | ✓ | – | – | – |
+| `route:read`, `analytics:read` | ✓ | ✓ | ✓ | ✓ | – | – |
+| `route:write`, `report:manage` | – | – | ✓ | – | – | – |
 | `user:read`, `user:manage`, `audit:read` | – | – | ✓ | – | – | – |
 | `device_credential:read`, `device_credential:manage` | – | – | ✓ | – | – | – |
 | `device:read`, `organization:read` | ✓ | ✓ | ✓ | ✓ | – | – |
@@ -497,6 +500,7 @@ Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 | `GET /audit-events` | `audit:read` |
 | `/organizations`, `/invitations`, `/platform/organizations` | see [`docs/organizations.md`](docs/organizations.md#api) |
 | `/devices`, `/maintenance`, vehicle and driver overviews, activity and pairing | see [`docs/fleet-management.md`](docs/fleet-management.md) |
+| `/analytics` (figures, CSV exports, scheduled reports) | see [`docs/analytics.md`](docs/analytics.md#api-and-permissions) |
 | `GET /metrics` | optional `METRICS_AUTH_TOKEN` (see below) |
 
 Public routes are limited to `/`, `/health/live`, `/health/ready`,
@@ -801,6 +805,8 @@ applying them to a running deployment.
 | `Device`            | Serial number unique per organization, at most one vehicle, status                 |
 | `DriverVehicleAssignment` | Usual driver of a vehicle over time, one open row per vehicle and per driver |
 | `MaintenanceRecord` | Kind, status and times, one in progress per vehicle                                |
+| `StatusChange`      | When a shipment or vehicle changed status; written with the change                |
+| `ReportSchedule`, `ReportRun` | Scheduled reports; one run, with its file, per schedule and period      |
 
 "Unique" means unique within an organization.
 

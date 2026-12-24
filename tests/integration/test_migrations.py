@@ -135,6 +135,12 @@ ORGANIZATION_TABLES = {
     "organization_invitations",
 }
 FLEET_TABLES = {"devices", "driver_vehicle_assignments", "maintenance_records"}
+ANALYTICS_TABLES = {
+    "report_recipients",
+    "report_runs",
+    "report_schedules",
+    "status_changes",
+}
 NOTIFICATION_TABLES = {
     "notifications",
     "notification_deliveries",
@@ -560,6 +566,7 @@ def test_dlq_registry_migration_upgrade_downgrade_reupgrade() -> None:
             | ORGANIZATION_TABLES
             | FLEET_TABLES
             | NOTIFICATION_TABLES
+            | ANALYTICS_TABLES
         )
         assert asyncio.run(vehicle_exists(temporary_dsn, registration))
     finally:
@@ -752,6 +759,7 @@ def test_lineage_and_retention_migrations_upgrade_downgrade_reupgrade() -> None:
             | ORGANIZATION_TABLES
             | FLEET_TABLES
             | NOTIFICATION_TABLES
+            | ANALYTICS_TABLES
         )
         assert doubled not in asyncio.run(constraint_names(temporary_dsn, "dlq_messages"))
         assert lifecycle_rows_present(temporary_dsn, ids)

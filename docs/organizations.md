@@ -82,11 +82,11 @@ to its left.
 | Permission | `analyst` | `dispatcher` | `fleet_manager` | `admin` | `owner` |
 | ---------- | :-------: | :----------: | :-------------: | :-----: | :-----: |
 | `vehicle:read`, `driver:read`, `shipment:read`, `assignment:read`, `route:read`, `geofence:read`, `alert:read`, `device:read` | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `location:read`, `history:read`, `organization:read` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `location:read`, `history:read`, `organization:read`, `analytics:read` | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `shipment:write`, `assignment:write`, `route:write` | – | ✓ | ✓ | ✓ | ✓ |
 | `alert:acknowledge`, `alert:resolve`, `driver:availability` | – | ✓ | ✓ | ✓ | ✓ |
 | `vehicle:write`, `driver:write`, `geofence:write`, `device:write` | – | – | ✓ | ✓ | ✓ |
-| `device_credential:read`, `device_credential:manage`, `member:read` | – | – | ✓ | ✓ | ✓ |
+| `device_credential:read`, `device_credential:manage`, `member:read`, `report:manage` | – | – | ✓ | ✓ | ✓ |
 | `organization:update`, `member:manage`, `audit:read` | – | – | – | ✓ | ✓ |
 | `organization:own` (close, transfer ownership) | – | – | – | – | ✓ |
 

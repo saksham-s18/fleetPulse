@@ -32,6 +32,8 @@ Contents:
 - [Notifications delayed](#runbook-notifications-delayed)
 - [E-mail delivery failing](#runbook-e-mail-delivery-failing)
 - [Notification events set aside](#runbook-notification-events-set-aside)
+- [Analytics slow or refused](#runbook-analytics-slow-or-refused)
+- [Scheduled reports failing or late](#runbook-scheduled-reports-failing-or-late)
 - [ETA calculation failing](#runbook-eta-calculation-failing)
 - [Excessive deviation alerts](#runbook-excessive-deviation-alerts)
 - [Stale or implausible GPS](#runbook-stale-or-implausible-gps)
@@ -341,6 +343,7 @@ worker that waits for a dependency keeps beating and is only *not ready*.
 | `intelligence_sweep` | alert monitor | quiet shipments keep an old ETA and delay status |
 | `notification_dispatch` | notification worker | events wait for their notifications |
 | `notification_conditions` | notification worker | maintenance, license and device conditions are not reported |
+| `report_purge` | notification worker | report files are kept longer than `REPORT_RETENTION_DAYS`; tried again after an hour |
 
 Each run starts from what PostgreSQL holds, so nothing is lost: the next
 successful run catches up. Find the exception type in that worker's log and
@@ -544,6 +547,57 @@ python -m app.workers.notification_worker --requeue-failed
 
 It prints how many events it queued. Repeating it is safe: a notification that
 exists is not created twice.
+
+---
+
+## Runbook: Analytics slow or refused
+
+`FleetPulseAnalyticsOverloaded`. Members see 503 for reports: `database_timeout`
+(a query ran longer than `ANALYTICS_STATEMENT_TIMEOUT_MS`) or
+`service_unavailable` (all `ANALYTICS_MAX_CONCURRENT` slots of the process stayed
+taken for `ANALYTICS_QUEUE_TIMEOUT_SECONDS`). Vehicles, shipments and GPS are not
+affected; that is what these limits are for.
+
+1. **Which report, and why?** Dashboard row *Analytics and reports*, or
+   `fleetpulse_analytics_query_seconds_count` by `report` and `outcome`.
+2. **`timeout`, for one large organization**: long periods over many shipments. Let
+   it ask for shorter periods, or raise the timeout after checking the CPU of
+   PostgreSQL. `ANALYZE shipments, vehicle_trips, vehicle_stops,
+   intelligence_events, status_changes;` helps if a bulk import made the planner's
+   statistics wrong.
+3. **`timeout`, for everybody**: PostgreSQL itself is slow. Continue with
+   [Database errors](#runbook-database-errors-or-exhausted-connection-pool).
+4. **`busy`**: many people at once, or few slow questions. Look at the hit rate of
+   the cache first: `fleetpulse_analytics_cache_total{outcome="error"}` means that
+   Redis is away and every answer is computed. Every slot holds one database
+   connection: keep `ANALYTICS_MAX_CONCURRENT` well below `DB_POOL_SIZE`.
+
+---
+
+## Runbook: Scheduled reports failing or late
+
+`FleetPulseReportsFailing` and `FleetPulseReportsWaiting`. Reports are produced by
+the notification worker, one at a time per replica.
+
+1. List them: `GET /api/v1/analytics/report-runs?status=failed`, per organization.
+   `last_error` is one of:
+
+   | last_error | Meaning | Action |
+   |---|---|---|
+   | `too_many_rows` | longer than `ANALYTICS_EXPORT_MAX_ROWS`; not retried | a more frequent schedule covers a shorter period; or raise the limit |
+   | `database_timeout` | see [Analytics slow or refused](#runbook-analytics-slow-or-refused) | retried `REPORT_MAX_ATTEMPTS` times |
+   | `invalid_period` | the period is longer than `ANALYTICS_MAX_RANGE_DAYS` | set it to 31 or more |
+   | `worker_lost` | the worker died during every attempt | read its logs; look for memory limits |
+   | `internal_error` | a defect | the worker's log names the exception type |
+   | `schedule_disabled`, `organization_inactive` | switched off before it ran | none; not counted as failed |
+
+2. A failed run is not repeated. The same figures are available at any time from
+   `GET /api/v1/analytics/exports/{report}` with that period.
+3. **Late**: does the notification worker run, and does its log show "Notification
+   reports step failed"? After an outage only the latest period of each schedule is
+   produced, on purpose.
+4. The gauge comes from the worker itself. If no notification worker runs at all,
+   this alert is silent; `FleetPulseNotificationWorkerMissing` is the one that fires.
 
 ---
 

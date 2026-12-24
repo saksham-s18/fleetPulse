@@ -31,6 +31,9 @@ from app.models.enums import (
     OrganizationStatus,
     ReplayJobKind,
     ReplayJobStatus,
+    ReportFrequency,
+    ReportKind,
+    ReportRunStatus,
     RetentionPolicyName,
     RetentionPolicyStatus,
     RetentionRunStatus,
@@ -61,9 +64,11 @@ from app.models.organization import (
     OrganizationMembership,
 )
 from app.models.replay_job import ReplayJob
+from app.models.report import ReportRecipient, ReportRun, ReportSchedule
 from app.models.retention import GpsTelemetryArchive, RetentionRun, RetentionRunPolicy
 from app.models.route import Route, RouteRevision, ShipmentRouteAssignment
 from app.models.shipment import Shipment
+from app.models.status_change import StatusChange
 from app.models.telemetry_quarantine import GpsTelemetryQuarantine, TelemetryRemediationRun
 from app.models.user import AuditEvent, RefreshToken, User, UserRole
 from app.models.vehicle import Vehicle
@@ -117,6 +122,12 @@ __all__ = [
     "ReplayJob",
     "ReplayJobKind",
     "ReplayJobStatus",
+    "ReportFrequency",
+    "ReportKind",
+    "ReportRecipient",
+    "ReportRun",
+    "ReportRunStatus",
+    "ReportSchedule",
     "RetentionPolicyName",
     "RetentionPolicyStatus",
     "RetentionRun",
@@ -129,6 +140,7 @@ __all__ = [
     "ShipmentIntelligence",
     "ShipmentRouteAssignment",
     "ShipmentStatus",
+    "StatusChange",
     "TelemetryRemediationRun",
     "User",
     "UserRole",

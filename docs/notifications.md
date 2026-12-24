@@ -39,7 +39,7 @@ flowchart LR
   change it describes. If the change commits, its event cannot be lost; if it
   rolls back, nobody hears of it. There is no second event system and no new
   Kafka topic.
-- **One new process**, `python -m app.workers.notification_worker`, runs three
+- **One new process**, `python -m app.workers.notification_worker`, runs four
   independent loops:
   1. *dispatch*: events become one notification per recipient and, where wanted,
      one queued e-mail;
@@ -47,7 +47,9 @@ flowchart LR
   3. *maintain*: every `NOTIFICATION_SWEEP_INTERVAL_SECONDS` it looks for
      conditions that nobody causes (a licence expires, maintenance becomes due, a
      device falls silent, a credential is refused often) and exports the queue
-     metrics.
+     metrics;
+  4. *reports*: scheduled analytics reports are produced and announced (see
+     [`analytics.md`](analytics.md#scheduled-reports)).
 - **GPS ingestion and shipment evaluation never wait** for a notification. They
   write a row that they would write anyway. If the notification worker is down,
   events queue up in PostgreSQL.
@@ -69,6 +71,8 @@ flowchart LR
 | `maintenance.overdue` | maintenance | warning |
 | `driver.license_expiring` | driver | warning |
 | `driver.license_expired` | driver | critical |
+| `report.ready` | report | info |
+| `report.failed` | report | warning |
 
 No storms:
 
@@ -100,6 +104,7 @@ Within that group the member's preference decides. Without one, the role does:
 | shipment, vehicle | dispatcher, fleet manager |
 | device, maintenance, driver | fleet manager |
 | security | fleet manager, admin, owner |
+| report | the recipients chosen in the schedule, whatever their role |
 
 If nobody in the organization has such a role, owners and admins are told instead,
 so that no event goes unseen. Analysts are told only what they ask for.
