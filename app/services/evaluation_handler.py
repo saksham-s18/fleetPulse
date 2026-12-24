@@ -14,6 +14,8 @@ confirmed transition, without any claim of exactly-once processing.
 A database failure is raised as a retryable :class:`GpsHandlerError` of kind
 ``postgres``; after the configured attempts the consumer service dead-letters
 the message to the evaluation DLQ, so a poison event cannot block the group.
+An event that names a shipment its vehicle does not carry is refused before any
+stage runs (:mod:`app.services.shipment_association`).
 """
 
 import logging
@@ -42,6 +44,10 @@ class IntelligenceEvaluating(Protocol):
     async def evaluate(self, event: GpsEvent) -> IntelligenceResult: ...
 
 
+class AssociationChecking(Protocol):
+    async def check(self, event: GpsEvent) -> None: ...
+
+
 class EvaluationGpsEventHandler:
     """Run geofence, route-deviation and intelligence evaluation for one GPS event."""
 
@@ -50,13 +56,18 @@ class EvaluationGpsEventHandler:
         geofences: GeofenceEvaluating,
         deviations: DeviationEvaluating | None = None,
         intelligence: IntelligenceEvaluating | None = None,
+        *,
+        associations: AssociationChecking | None = None,
     ) -> None:
         self._geofences = geofences
         self._deviations = deviations
         self._intelligence = intelligence
+        self._associations = associations
 
     async def handle(self, event: GpsEvent) -> GpsHandlerResult:
         try:
+            if self._associations is not None:
+                await self._associations.check(event)
             geofence_result = await self._geofences.evaluate(event)
             if self._deviations is not None:
                 await self._deviations.evaluate(event)

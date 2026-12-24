@@ -203,6 +203,10 @@ These are `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
 2. Group by error category. Look for two patterns:
    - A schema or validation failure from one producer means a device
      firmware or simulator bug. Fix the producer, then discard.
+     `error_type` `invalid_shipment` means the event names a shipment its
+     vehicle never carried, or had stopped carrying when the position was
+     recorded. The API refuses such events, so the record came from a direct
+     Kafka producer: check which principals may write to the topic.
    - A transient category (database or Redis errors during an incident)
      means you can replay after the dependency recovers:
      `POST /api/v1/dlq/messages/{id}/replay`. The DLQ replay worker must be

@@ -81,9 +81,9 @@ def classify_failure(error_type: str, consumer: str) -> DlqFailureCategory:
     lowered = error_type.lower()
     if lowered == "invalid_json":
         return DlqFailureCategory.INVALID_MESSAGE
-    if lowered in ("invalid_schema", "invalid_event_time", "invalid_speed"):
-        # Event-time and speed violations are contract violations too; the
-        # precise reason stays in ``error_type``.
+    if lowered in ("invalid_schema", "invalid_event_time", "invalid_speed", "invalid_shipment"):
+        # Event-time, speed and shipment violations are contract violations
+        # too; the precise reason stays in ``error_type``.
         return DlqFailureCategory.SCHEMA_VALIDATION
     if "postgres" in lowered or "database" in lowered or "sqlalchemy" in lowered:
         return DlqFailureCategory.DATABASE

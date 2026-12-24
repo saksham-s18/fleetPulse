@@ -65,9 +65,16 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DEDUPLICATION_CAPACITY = 100_000
 _MAX_ERROR_MESSAGE_LENGTH = 500
-#: Permanent payload failures: quarantined after one attempt, never retried.
+#: The event names a shipment its vehicle does not carry (see ``shipment_association``).
+INVALID_SHIPMENT = "invalid_shipment"
+#: Permanent payload failures: quarantined at once, never retried.
 INVALID_PAYLOAD_ERROR_TYPES = frozenset(
-    {"invalid_json", "invalid_schema", *(violation.value for violation in EventTimeViolation)}
+    {
+        "invalid_json",
+        "invalid_schema",
+        INVALID_SHIPMENT,
+        *(violation.value for violation in EventTimeViolation),
+    }
 )
 
 
@@ -136,6 +143,18 @@ class GpsHandlerError(Exception):
         super().__init__(message)
         self.failure_kind = failure_kind
         self.telemetry_outcome = telemetry_outcome
+
+
+class GpsEventRejectedError(Exception):
+    """A permanent refusal raised by an event handler: quarantine, never retry.
+
+    ``error_type`` is one of :data:`INVALID_PAYLOAD_ERROR_TYPES`. The handler
+    must not have stored anything of the event. The message must stay log-safe.
+    """
+
+    def __init__(self, error_type: str, message: str) -> None:
+        super().__init__(message)
+        self.error_type = error_type
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,6 +502,16 @@ class GpsConsumerService:
         for attempt in range(1, self._max_attempts + 1):
             try:
                 handler_result = await self._handler.handle(event)
+            except GpsEventRejectedError as exc:
+                await self._quarantine(
+                    message,
+                    error_type=exc.error_type,
+                    error_message=str(exc),
+                    event_id=event.event_id,
+                    attempts=attempt,
+                    ingested_at=received_at,
+                )
+                return ConsumeResult(GpsConsumeOutcome.QUARANTINED, event.event_id)
             except Exception as exc:  # explicit handler boundary: retry/quarantine
                 last_error = exc
                 self.stats.handler_failures += 1

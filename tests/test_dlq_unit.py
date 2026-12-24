@@ -91,6 +91,8 @@ def test_bounded_payload_missing_value() -> None:
     [
         ("invalid_json", "gps", DlqFailureCategory.INVALID_MESSAGE),
         ("invalid_schema", "gps", DlqFailureCategory.SCHEMA_VALIDATION),
+        ("invalid_shipment", "gps", DlqFailureCategory.SCHEMA_VALIDATION),
+        ("invalid_shipment", "evaluation", DlqFailureCategory.SCHEMA_VALIDATION),
         ("postgres_error", "gps", DlqFailureCategory.DATABASE),
         ("redis_error", "gps", DlqFailureCategory.REDIS),
         ("handler_error", "gps", DlqFailureCategory.HANDLER),

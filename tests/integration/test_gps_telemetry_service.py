@@ -22,6 +22,7 @@ from app.models import GpsTelemetry, Shipment, Vehicle
 from app.models.enums import ShipmentStatus, VehicleStatus
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 from app.services.gps_telemetry import GpsTelemetryService, GpsTelemetryUnavailableError
+from tests.integration.db_helpers import create_assignment_record
 
 pytestmark = pytest.mark.integration
 
@@ -182,6 +183,9 @@ async def test_shipment_reference_is_persisted_when_present(
     vehicle_id = await create_vehicle(session_factory)
     shipment_id = await create_shipment(session_factory)
     event = make_event(vehicle_id, shipment_id=shipment_id)
+    await create_assignment_record(
+        session_factory, vehicle_id, shipment_id, around=event.recorded_at
+    )
     service = GpsTelemetryService(session_factory)
 
     outcome = await service.persist(event)

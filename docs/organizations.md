@@ -165,7 +165,13 @@ suspended.
    organization's vehicle ids from PostgreSQL and read only those.
 7. **Workers** process all organizations. They take the owner of what they write
    from the vehicle they process; a geofence without a vehicle applies to its own
-   organization's vehicles only.
+   organization's vehicles only. A shipment id in a GPS event is not trusted,
+   because a client that writes to Kafka directly bypasses the API. Both GPS
+   consumers require an assignment of that shipment to that vehicle, in one
+   organization, that had not ended when the position was recorded
+   (`app/services/shipment_association.py`). Otherwise the event is dead-lettered
+   at once with `error_type` `invalid_shipment`, and nothing of it is stored,
+   projected or evaluated. Replaying it repeats the check.
 8. **Business keys** are unique per organization, so a conflict reveals nothing
    about another customer.
 
@@ -238,6 +244,9 @@ Two revisions, both applied by `alembic upgrade head`:
 
 ## Limitations
 
+- Workers cannot tell who produced a Kafka record. A client that may write to the
+  GPS topic can report false positions for any vehicle, though never for a
+  shipment that vehicle did not carry. Restrict the topic with the Kafka ACLs.
 - FleetPulse sends no email. Tokens are delivered by the inviter, and control of
   an address is not verified beyond possession of the token.
 - The service token works for the default organization only. Other organizations

@@ -18,6 +18,7 @@ from app.services.gps_consumer import (
     GpsConsumerError,
     GpsConsumerService,
     GpsEventHandler,
+    GpsEventRejectedError,
     GpsHandlerError,
     GpsHandlerOutcome,
     GpsHandlerResult,
@@ -565,3 +566,48 @@ async def test_a_failed_quarantine_is_counted_as_an_error() -> None:
         await service.process(make_message(b"not json"))
 
     assert consumer_sample("metrics-error", "error") - before == 1.0
+
+
+@pytest.mark.asyncio
+async def test_an_event_the_handler_rejects_is_quarantined_without_retries() -> None:
+    handler = SequenceHandler([GpsEventRejectedError("invalid_shipment", "not assigned")])
+    dead_letters = RecordingDeadLetterPublisher()
+    service = make_service(handler=handler, dead_letters=dead_letters, max_attempts=3)
+    event = make_event(shipment_id=uuid4())
+
+    result = await service.process(make_message(event.model_dump_json().encode()))
+
+    assert result == ConsumeResult(GpsConsumeOutcome.QUARANTINED, event.event_id)
+    assert handler.calls == 1
+    (record,) = dead_letters.records
+    assert (record.error_type, record.error_message) == ("invalid_shipment", "not assigned")
+    assert (record.attempts, record.event_id) == (1, event.event_id)
+    assert (service.stats.invalid, service.stats.retries, service.stats.processed) == (1, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_after_a_transient_failure_reports_both_attempts() -> None:
+    handler = SequenceHandler(
+        [
+            GpsHandlerError("database down", failure_kind="postgres"),
+            GpsEventRejectedError("invalid_shipment", "not assigned"),
+        ]
+    )
+    dead_letters = RecordingDeadLetterPublisher()
+    service = make_service(handler=handler, dead_letters=dead_letters, max_attempts=3)
+
+    await service.process(make_message(event_bytes()))
+
+    assert handler.calls == 2
+    assert dead_letters.records[0].attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_event_is_not_committed_when_the_dlq_is_down() -> None:
+    service = make_service(
+        handler=SequenceHandler([GpsEventRejectedError("invalid_shipment", "not assigned")]),
+        dead_letters=RecordingDeadLetterPublisher(fail=True),
+    )
+
+    with pytest.raises(GpsConsumerError):
+        await service.process(make_message(event_bytes()))
