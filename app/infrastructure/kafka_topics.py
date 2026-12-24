@@ -36,11 +36,14 @@ so settings owned by someone else (``max.message.bytes``, ...) survive.
 
 ``create_topics`` reports per-topic failures in its response instead of
 raising, so each topic error code is checked here; a failed creation is never
-reported as success.
+reported as success. A creation is finished only when every reachable broker
+serves the topic (:func:`_wait_until_visible`), whoever created it: any number of
+processes may start at the same time.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -50,6 +53,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from aiokafka.admin.config_resource import ConfigResource, ConfigResourceType
 from aiokafka.errors import KafkaError, TopicAlreadyExistsError
+from aiokafka.protocol.metadata import MetadataRequest
 
 from app.infrastructure.kafka_security import PLAINTEXT, KafkaSecurity
 from app.observability.metrics import KAFKA_TOPIC_CHECKS
@@ -61,6 +65,10 @@ logger = logging.getLogger(__name__)
 
 TopicConfigMode = Literal["reconcile", "verify"]
 TOPIC_CONFIG_MODES: tuple[str, ...] = ("reconcile", "verify")
+
+#: How long a topic that was just created may take to reach every broker.
+TOPIC_VISIBILITY_TIMEOUT_SECONDS = 60.0
+TOPIC_VISIBILITY_POLL_SECONDS = 0.1
 
 MIN_INSYNC_REPLICAS = "min.insync.replicas"
 RETENTION_MS = "retention.ms"
@@ -418,8 +426,10 @@ async def apply_plan(
                 spec.replication_factor,
                 ", ".join(f"{k}={v}" for k, v in spec.managed_configs().items()) or "defaults",
             )
+            await _wait_until_visible(admin, spec.name)
             return TopicOutcome.CREATED
         # Lost a creation race with another process: check what it created.
+        await _wait_until_visible(admin, spec.name)
         plan = await plan_topic(admin, spec)
         if not plan.exists:  # pragma: no cover - deleted again in between
             raise TopicConfigurationError(f"topic {spec.name} vanished while being created")
@@ -532,6 +542,62 @@ async def _create(admin: Any, spec: TopicSpec) -> bool:
                 f"{error.get('error_message') or 'no message'}"
             )
     return True
+
+
+async def _wait_until_visible(admin: Any, name: str) -> None:
+    """Return once every reachable broker serves ``name`` with a leader per partition.
+
+    The controller answers a creation (or refuses a duplicate) as soon as its
+    own log has the topic. Brokers apply that log asynchronously, and the admin
+    client describes topics on a *random* broker, so right after a creation a
+    describe can truthfully answer "unknown topic". Looking once is therefore a
+    race; asking each broker until all of them know the topic is not.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TOPIC_VISIBILITY_TIMEOUT_SECONDS
+    while True:
+        waiting = await _brokers_without(admin, name)
+        if waiting == []:
+            return
+        if loop.time() >= deadline:
+            raise TopicConfigurationError(
+                f"topic {name} was created but is not known to every broker after "
+                f"{TOPIC_VISIBILITY_TIMEOUT_SECONDS:g}s "
+                f"({'no broker answered' if waiting is None else f'missing on {waiting}'})"
+            )
+        await asyncio.sleep(TOPIC_VISIBILITY_POLL_SECONDS)
+
+
+async def _brokers_without(admin: Any, name: str) -> list[int] | None:
+    """Brokers that cannot serve ``name`` yet; ``None`` when no broker answered."""
+    try:
+        cluster = await admin.describe_cluster()
+    except (KafkaError, OSError):
+        # It asks a random broker, which may just have died. The client then
+        # refreshes its list, and the topic exists: ask again.
+        return None
+    nodes = [int(broker["node_id"]) for broker in cluster.get("brokers") or []]
+
+    async def serves(node_id: int) -> bool | None:
+        try:
+            # The public describe_topics() cannot choose the broker it asks.
+            answer = await admin._send_request(MetadataRequest([name]), node_id)
+        except (KafkaError, OSError):
+            return None  # it cannot serve any client either
+        topic = next(iter(_as_object(answer)["topics"]), None)
+        if topic is None or topic["error_code"] == _UNKNOWN_TOPIC_OR_PARTITION:
+            return False
+        if topic["error_code"] in _AUTHORIZATION_ERRORS:
+            raise TopicConfigurationError(
+                f"describing topic {name} failed with {_error_name(topic['error_code'])}"
+            )
+        partitions = topic["partitions"]
+        return bool(partitions) and all(item["leader"] >= 0 for item in partitions)
+
+    answers = await asyncio.gather(*(serves(node_id) for node_id in nodes))
+    if all(answer is None for answer in answers):
+        return None
+    return [node for node, answer in zip(nodes, answers, strict=True) if answer is False]
 
 
 def _shape_problems(spec: TopicSpec, existing: dict[str, Any]) -> Iterable[str]:

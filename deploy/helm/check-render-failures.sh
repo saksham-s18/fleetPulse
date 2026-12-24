@@ -91,6 +91,25 @@ expect_failure "api.kafkaSasl.existingSecret is required" "${prod[@]}" \
 expect_failure "keda.sasl.username or keda.sasl.usernameKey is required" "${prod[@]}" \
   --set keda.enabled=true --set keda.sasl.username=
 
+# E-mail: never unencrypted, never with a password outside a Secret
+smtp=(--set email.provider=smtp --set email.fromAddress=n@example.com --set email.smtp.host=smtp.example.com)
+expect_failure "email.fromAddress is required" "${prod[@]}" --set email.provider=smtp
+expect_failure "email.smtp.host is required" "${prod[@]}" \
+  --set email.provider=smtp --set email.fromAddress=n@example.com
+expect_failure "sends messages and credentials unencrypted" "${prod[@]}" "${smtp[@]}" \
+  --set email.smtp.security=none
+expect_failure "email.smtp.existingSecret is required" "${prod[@]}" "${smtp[@]}" \
+  --set email.smtp.username=u
+expect_failure "capture sends nothing" "${staging[@]}" \
+  --set email.provider=capture --set email.fromAddress=n@example.com
+expect_failure "needs notificationWorker.enabled=true" "${prod[@]}" "${smtp[@]}" \
+  --set notificationWorker.enabled=false
+expect_failure "config.SMTP_PASSWORD is a secret" "${dev[@]}" --set config.SMTP_PASSWORD=x
+expect_success "${prod[@]}" "${smtp[@]}" --set email.smtp.username=u \
+  --set email.smtp.existingSecret=fleetpulse-smtp
+expect_success "${dev[@]}" --set email.provider=capture --set email.fromAddress=n@example.com
+expect_success "${prod[@]}" --set notificationWorker.enabled=false
+
 # Explicit opt-ins that must keep working
 expect_success "${staging[@]}" --set kafka.security.protocol=PLAINTEXT \
   --set kafka.security.allowPlaintext=true --set kafka.security.sasl.mechanism= \

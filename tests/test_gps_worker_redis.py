@@ -89,7 +89,7 @@ class FakeConsumer:
     async def start(self) -> None:
         self.events.append("start")
 
-    async def run(self, stop_event: Any) -> None:
+    async def run(self, stop_event: Any, **_: Any) -> None:
         del stop_event
         self.events.append("run")
 
@@ -225,7 +225,7 @@ def test_run_closes_resources_when_consumer_fails(
 ) -> None:
     resources, consumer, dead_letters, redis_client, engine = build_fakes()
 
-    async def failing_run(_stop_event: Any) -> None:
+    async def failing_run(_stop_event: Any, **_: Any) -> None:
         raise GpsConsumerError("dlq publish failed")
 
     monkeypatch.setattr(consumer, "run", failing_run)
@@ -301,7 +301,7 @@ def test_the_metrics_endpoint_is_ready_while_the_consumer_runs_and_closed_afterw
         head, _, body = raw.partition("\r\n\r\n")
         return int(head.split()[1]), body
 
-    async def run_and_probe(_stop_event: Any) -> None:
+    async def run_and_probe(_stop_event: Any, **_: Any) -> None:
         seen["ready"] = (await fetch("/health/ready"))[0]
         seen["live"] = (await fetch("/health/live"))[0]
         seen["metrics"] = await fetch("/metrics")

@@ -47,3 +47,8 @@ scrape_configs:
     static_configs:
       - targets: ["host.docker.internal:9106"]
         labels: { service: retention-worker }
+
+  - job_name: fleetpulse-notification-worker
+    static_configs:
+      - targets: ["host.docker.internal:9107"]
+        labels: { service: notification-worker }

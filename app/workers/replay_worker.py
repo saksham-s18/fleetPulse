@@ -137,7 +137,12 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     worker_id = args.worker_id or new_worker_id(ROLE)
     stop_event = asyncio.Event()
     restore_handlers = install_shutdown_handlers(stop_event)
-    observability = WorkerObservability(settings, ROLE, port=args.metrics_port)
+    observability = WorkerObservability(
+        settings,
+        ROLE,
+        port=args.metrics_port,
+        idle_seconds=settings.replay_job_poll_interval_seconds,
+    )
 
     duration_timer: asyncio.TimerHandle | None = None
     if args.duration_seconds > 0:
@@ -155,7 +160,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             session_factory=session_factory,
             client=redis_client.client,
             worker_id=worker_id,
-            should_stop=stop_event.is_set,
+            should_stop=observability.stop_check(stop_event),
         )
         logger.info(
             "Replay worker %s starting: lease=%ds poll=%.1fs max_attempts=%d redis_prefix=%s",

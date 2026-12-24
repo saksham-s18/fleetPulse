@@ -387,7 +387,7 @@ standard error envelope, and paginate with `page` and `page_size`.
 | `GET /shipments/{id}/intelligence` | `shipment:read` | ETA, delay and progress, each with its explanation. |
 | `GET /shipments/{id}/intelligence/events` | `shipment:read` | Optional `event_type` filter. |
 | `GET /vehicles/{id}/intelligence` | `location:read` | Movement state, active trip and active stop. |
-| `GET /vehicles/{id}/intelligence/events` | `history:read` | |
+| `GET /vehicles/{id}/intelligence/events` | `history:read` | Device, credential, maintenance and driver events only with the permission to read those. |
 | `GET /vehicles/{id}/trips`, `GET /vehicles/{id}/stops` | `history:read` | |
 | `GET /trips/{id}` | `history:read` | Includes the trip's stops. |
 

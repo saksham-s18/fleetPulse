@@ -62,7 +62,9 @@ spec:
 {{- $c := dict }}
 {{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
 {{- if $c.enabled }}
-{{- $egressTargets = append $egressTargets (dict "name" $def.name "deps" $def.deps) }}
+{{- $deps := $def.deps }}
+{{- if ne (toString $.Values.email.provider) "smtp" }}{{ $deps = without $deps "smtp" }}{{ end }}
+{{- $egressTargets = append $egressTargets (dict "name" $def.name "deps" $deps) }}
 {{- end }}
 {{- end }}
 {{- if .Values.migrations.enabled }}

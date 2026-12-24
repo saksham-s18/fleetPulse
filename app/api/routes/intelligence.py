@@ -8,7 +8,8 @@ Authorization: access is decided by role permission and by the organization
 the caller acts in. Every read goes through a vehicle or shipment of that
 organization, so an id of another one answers 404 like an unknown id. Positions
 need ``location:read``; trip and stop history ``history:read``, like GPS
-history.
+history. Events about devices, their credentials, maintenance and drivers are
+shown only to callers who may read those.
 """
 
 from datetime import datetime
@@ -19,7 +20,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.api.dependencies import IntelligenceQueryServiceDep, RouteServiceDep
 from app.api.pagination import PageNumber
-from app.api.security import require_permission
+from app.api.security import CurrentPrincipalDep, require_permission
 from app.models.enums import TripStatus
 from app.schemas.common import Page
 from app.schemas.errors import ErrorResponse
@@ -34,6 +35,7 @@ from app.schemas.intelligence import (
 from app.schemas.route import ShipmentRouteAssign, ShipmentRouteRead
 from app.security.permissions import Permission
 from app.services.intelligence.events import EventType
+from app.services.notifications.catalog import hidden_event_types
 
 router = APIRouter(tags=["intelligence"])
 
@@ -139,6 +141,7 @@ async def shipment_intelligence(
 async def shipment_events(
     shipment_id: UUID,
     service: IntelligenceQueryServiceDep,
+    principal: CurrentPrincipalDep,
     event_type: EventType | None = None,
     since: datetime | None = None,
     page: PageNumber = 1,
@@ -148,6 +151,7 @@ async def shipment_events(
         shipment_id=shipment_id,
         event_type=None if event_type is None else event_type.value,
         since=since,
+        hidden=hidden_event_types(principal.permissions),
         page=page,
         page_size=page_size,
     )
@@ -177,6 +181,7 @@ async def vehicle_intelligence(
 async def vehicle_events(
     vehicle_id: UUID,
     service: IntelligenceQueryServiceDep,
+    principal: CurrentPrincipalDep,
     event_type: EventType | None = None,
     since: datetime | None = None,
     page: PageNumber = 1,
@@ -186,6 +191,7 @@ async def vehicle_events(
         vehicle_id=vehicle_id,
         event_type=None if event_type is None else event_type.value,
         since=since,
+        hidden=hidden_event_types(principal.permissions),
         page=page,
         page_size=page_size,
     )

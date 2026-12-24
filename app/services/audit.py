@@ -112,6 +112,7 @@ class AuditAction:
     INVITATION_CREATE = "invitation.create"
     INVITATION_RESEND = "invitation.resend"
     INVITATION_REVOKE = "invitation.revoke"
+    NOTIFICATION_DELIVERY_RETRY = "notification_delivery.retry"
     DRIVER_AVAILABILITY = "driver.availability"
     DRIVER_DEACTIVATE = "driver.deactivate"
     VEHICLE_DEACTIVATE = "vehicle.deactivate"

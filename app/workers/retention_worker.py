@@ -182,7 +182,12 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     worker_id = args.worker_id or new_worker_id(ROLE)
     stop_event = asyncio.Event()
     restore_handlers = install_shutdown_handlers(stop_event)
-    observability = WorkerObservability(settings, ROLE, port=args.metrics_port)
+    observability = WorkerObservability(
+        settings,
+        ROLE,
+        port=args.metrics_port,
+        idle_seconds=settings.retention_poll_interval_seconds,
+    )
 
     duration_timer: asyncio.TimerHandle | None = None
     if args.duration_seconds > 0:
@@ -198,7 +203,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             session_factory=session_factory,
             settings=settings,
             worker_id=worker_id,
-            should_stop=stop_event.is_set,
+            should_stop=observability.stop_check(stop_event),
         )
         logger.info(
             "Retention worker %s starting: enabled=%s interval=%ds batch=%d lease=%ds",

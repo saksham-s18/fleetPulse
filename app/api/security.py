@@ -17,6 +17,7 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
+from app.core.context import bind_log_context
 from app.core.exceptions import (
     AuthenticationError,
     AuthorizationError,
@@ -162,6 +163,7 @@ async def get_current_principal(
         # Services and devices act in one fixed organization.
         raise requested.refusal()
 
+    bind_log_context(organization_id=principal.organization_id, user_id=principal.user_id)
     with (
         actor_scope(
             user_id=principal.user_id,

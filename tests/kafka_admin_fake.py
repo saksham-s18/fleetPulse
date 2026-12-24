@@ -9,7 +9,7 @@ the integration tests against real brokers.
 
 from typing import Any, ClassVar
 
-from aiokafka.errors import TopicAlreadyExistsError
+from aiokafka.errors import KafkaConnectionError, NodeNotReadyError, TopicAlreadyExistsError
 
 
 class FakeAdmin:
@@ -22,6 +22,15 @@ class FakeAdmin:
     topic_configs: ClassVar[dict[str, dict[str, str]]] = {}
     create_error: ClassVar[BaseException | None] = None
     brokers: ClassVar[int] = 1
+    #: broker -> how many more answers it gives before it has heard of new topics
+    metadata_lag: ClassVar[dict[int, int]] = {}
+    #: brokers that do not answer at all
+    unreachable: ClassVar[set[int]] = set()
+    #: how often the cluster is asked for after a creation while the client still
+    #: picks a dead broker
+    cluster_errors: ClassVar[int] = 0
+    #: partitions of every topic have no leader for this many more answers
+    leaderless: ClassVar[int] = 0
 
     def __init__(self, **kwargs: object) -> None:
         self.kwargs = kwargs
@@ -38,6 +47,10 @@ class FakeAdmin:
         cls.topic_configs = {}
         cls.create_error = None
         cls.brokers = 1
+        cls.metadata_lag = {}
+        cls.unreachable = set()
+        cls.leaderless = 0
+        cls.cluster_errors = 0
 
     async def start(self) -> None:
         self.started = True
@@ -46,9 +59,39 @@ class FakeAdmin:
         self.closed = True
 
     async def describe_cluster(self) -> dict[str, Any]:
+        if self.created and FakeAdmin.cluster_errors > 0:
+            FakeAdmin.cluster_errors -= 1
+            raise NodeNotReadyError("node is not ready")
         return {"brokers": [{"node_id": index} for index in range(self.brokers)]}
 
+    def _behind(self, node_id: int) -> bool:
+        """Whether this broker still answers from metadata without the topics."""
+        left = FakeAdmin.metadata_lag.get(node_id, 0)
+        if left > 0:
+            FakeAdmin.metadata_lag[node_id] = left - 1
+        return left > 0
+
+    async def _send_request(self, request: Any, node_id: int | None = None) -> dict[str, Any]:
+        """A metadata request answered by one chosen broker."""
+        assert node_id is not None
+        if node_id in FakeAdmin.unreachable:
+            raise KafkaConnectionError("broker is down")
+        names = list(request._topics)
+        if self._behind(node_id):
+            return {"topics": [{"topic": n, "error_code": 3, "partitions": []} for n in names]}
+        return {"topics": await self._known_topics(names)}
+
     async def describe_topics(self, names: list[str]) -> list[dict[str, Any]]:
+        # The real client asks a random broker; the first one is as good as any.
+        if self._behind(0):
+            return [{"topic": n, "error_code": 3, "partitions": []} for n in names]
+        return await self._known_topics(names)
+
+    async def _known_topics(self, names: list[str]) -> list[dict[str, Any]]:
+        leader = 0
+        if FakeAdmin.leaderless > 0:
+            FakeAdmin.leaderless -= 1
+            leader = -1
         result = []
         for name in names:
             if name not in FakeAdmin.existing_topics:
@@ -60,7 +103,11 @@ class FakeAdmin:
                     "topic": name,
                     "error_code": 0,
                     "partitions": [
-                        {"partition": index, "replicas": list(range(replicas))}
+                        {
+                            "partition": index,
+                            "leader": leader,
+                            "replicas": list(range(replicas)),
+                        }
                         for index in range(partitions)
                     ],
                 }
@@ -73,9 +120,8 @@ class FakeAdmin:
             if isinstance(FakeAdmin.create_error, TopicAlreadyExistsError):
                 # Another process won the race and created the same topic.
                 for topic in new_topics:
-                    FakeAdmin.existing_topics[topic.name] = (
-                        topic.num_partitions,
-                        topic.replication_factor,
+                    FakeAdmin.existing_topics.setdefault(
+                        topic.name, (topic.num_partitions, topic.replication_factor)
                     )
             raise FakeAdmin.create_error
         self.created.extend(new_topics)

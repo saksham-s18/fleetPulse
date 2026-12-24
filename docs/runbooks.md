@@ -19,8 +19,19 @@ Contents:
 - [Consumer lag growing](#runbook-consumer-lag-growing)
 - [Dead letters accumulating](#runbook-dead-letters-accumulating)
 - [Worker crash or crash loop](#runbook-worker-crash-or-crash-loop)
+- [Worker stalled](#runbook-worker-stalled)
+- [API errors or high latency](#runbook-api-errors-or-high-latency)
+- [Database errors or exhausted connection pool](#runbook-database-errors-or-exhausted-connection-pool)
+- [Background task failing](#runbook-background-task-failing)
+- [Data retention failing](#runbook-data-retention-failing)
 - [Migration failure](#runbook-migration-failure)
+- [Database restore](#runbook-database-restore)
 - [Device credential compromise](#runbook-device-credential-compromise)
+- [Lost or stolen device](#runbook-lost-or-stolen-device)
+- [Stop an organization's access](#runbook-stop-an-organizations-access)
+- [Notifications delayed](#runbook-notifications-delayed)
+- [E-mail delivery failing](#runbook-e-mail-delivery-failing)
+- [Notification events set aside](#runbook-notification-events-set-aside)
 - [ETA calculation failing](#runbook-eta-calculation-failing)
 - [Excessive deviation alerts](#runbook-excessive-deviation-alerts)
 - [Stale or implausible GPS](#runbook-stale-or-implausible-gps)
@@ -39,7 +50,9 @@ derived from stays in `gps_telemetry`.
 
 **Signals**
 
-- `GET /health/ready` returns 503.
+- `FleetPulsePostgresUnreachable` fires; `fleetpulse_dependency_up{dependency="database"}` is 0.
+- `GET /health/ready` returns 503. `GET /health/live` stays 200: restarting
+  the API would not bring the database back.
 - A burst of 503 responses with the codes `database_unavailable` or
   `database_timeout` (`fleetpulse_http_requests_total{status="503"}`).
 - `FleetPulseApiServerErrors` fires only if 5xx exceeds 5% of traffic.
@@ -89,10 +102,11 @@ derived from stays in `gps_telemetry`.
 
 **Signals**
 
+- `FleetPulseRedisUnreachable` fires.
 - `FleetPulseRateLimitFallback` fires: limiters fell back to per-process
   budgets for 10 minutes.
 - `fleetpulse_redis_operations_total{outcome="error"}` rises.
-- `fleetpulse_gps_ingest_duplicates_total{result="guard_unavailable"}` rises.
+- `fleetpulse_gps_ingest_duplicates_total{outcome="guard_unavailable"}` rises.
 
 **What clients see**
 
@@ -143,10 +157,13 @@ path is affected.
 
 **Signals**
 
+- `FleetPulseKafkaUnreachable` (API) or `FleetPulseKafkaDisconnected`
+  (a consumer) fires.
 - `POST /api/v1/locations` returns 503 `service_unavailable` once the
   producer delivery timeout (`KAFKA_DELIVERY_TIMEOUT_SECONDS`) expires.
 - `fleetpulse_gps_ingest_total{result="unavailable"}` rises.
-- Workers report `fleetpulse_worker_up 0` or reconnect errors.
+- Kafka workers report `fleetpulse_kafka_connected 0` and are not ready. They
+  stay live and reconnect by themselves.
 
 **What clients see**
 
@@ -155,7 +172,8 @@ path is affected.
 - If an earlier attempt for the same `event_id` is still in flight, the API
   returns 409 `event_in_flight` with `Retry-After: 1`. After a successful
   attempt the resend is acknowledged as a duplicate.
-- Reads are unaffected.
+- Reads are unaffected. So are notifications: they are read from PostgreSQL,
+  not from Kafka.
 
 **Operator actions**
 
@@ -194,8 +212,11 @@ path is affected.
 
 ## Runbook: Dead letters accumulating
 
-These are `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
-`FleetPulseDlqOldestMessageStale`.
+Messages wait: `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
+`FleetPulseDlqOldestMessageStale`. Replaying them fails: `FleetPulseDlqReplayFailures`,
+`FleetPulseDlqReplayPublicationFailures`, `FleetPulseDlqReplayLeaseExpired` and
+`FleetPulseDlqReplayStalled`. They are not listed completely:
+`FleetPulseDlqRegistryDegraded`.
 
 1. List what was dead-lettered: `GET /api/v1/dlq/stats` and
    `GET /api/v1/dlq/messages?status=registered`. Payload inspection
@@ -215,10 +236,25 @@ These are `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
    persisted is a no-op, because of the `event_id` uniqueness.
 4. If `FleetPulseDlqReplayStalled` fires, the replay worker is not running or
    cannot obtain its lease.
+5. `FleetPulseDlqReplayFailures` and `FleetPulseDlqReplayPublicationFailures`:
+   `GET /api/v1/dlq/replays?status=failed` gives the reason of each. Fix it, then
+   request the replay again.
+6. `FleetPulseDlqReplayLeaseExpired`: a replay worker died or paused longer than its
+   lease, and another one took over. Look for crashes and slow database calls.
+7. `FleetPulseDlqRegistryDegraded`: the messages are safe in the dead-letter topic,
+   but PostgreSQL did not record them, so the API does not list them. Restore
+   PostgreSQL, then compare the topic with the list.
 
 ---
 
 ## Runbook: Worker crash or crash loop
+
+- `FleetPulseWorkerRestarting`: the worker started more than twice in 15 minutes.
+- `FleetPulseTargetDown`: Prometheus cannot reach the process, API or worker. If it
+  runs, check the scrape address, `WORKER_METRICS_HOST` and the network policy.
+- `FleetPulseConsumerErrors`: a consumer could neither process a message nor
+  dead-letter it, and stopped without moving its offset. Restore what it needs
+  (PostgreSQL, the dead-letter topic); after its restart it reads the message again.
 
 1. Check the logs of the last terminated container
    (`kubectl logs --previous`). Usual causes:
@@ -234,6 +270,98 @@ These are `FleetPulseDeadLettersGrowing`, `FleetPulseDlqRegistryBacklog` and
    would be redelivered forever. If restarts line up with one offset, take the
    partition and offset from the logs and file a bug. Do not skip offsets by
    hand without recording what was skipped.
+
+---
+
+## Runbook: Worker stalled
+
+`FleetPulseWorkerStalled`: the process answers, but its main loop has made no
+progress for longer than `fleetpulse_worker_stall_limit_seconds`
+(`WORKER_STALL_SECONDS`, or three times the loop's own sleep if that is
+longer). An outage of PostgreSQL, Redis or Kafka does **not** cause this: a
+worker that waits for a dependency keeps beating and is only *not ready*.
+
+1. Under Kubernetes the liveness probe restarts the container. Elsewhere restart
+   the process. This is safe for every worker: Kafka offsets are committed only
+   after the event is stored, and jobs are taken over when their lease expires.
+2. Before you restart it by hand, collect a stack trace if you can
+   (`py-spy dump --pid <pid>`): a stall is a defect, not an operating condition.
+3. If it stalls again on the same event or job, take the event, partition and
+   offset from the last log lines and file a bug.
+
+---
+
+## Runbook: API errors or high latency
+
+`FleetPulseApiServerErrors` (more than 5% of answers are 5xx) and
+`FleetPulseApiLatencyHigh` (p95 above one second for 10 minutes).
+
+1. Split by status: `sum by (status, route) (rate(fleetpulse_http_requests_total{status=~"5.."}[5m]))`.
+   - **503**: a dependency is down. `GET /health/dependencies` names it;
+     follow that dependency's runbook.
+   - **500**: a defect. Search the logs for the `correlation_id` that the
+     response carries in `X-Correlation-ID`.
+2. Split latency by route with `fleetpulse_http_request_duration_seconds`.
+   One slow route points to a query; all routes point to the database, the
+   connection pool or a CPU limit.
+3. Did it start with a release? Roll back (see
+   [Releases and rollback](operations.md#releases-and-rollback)).
+
+---
+
+## Runbook: Database errors or exhausted connection pool
+
+`FleetPulseDatabaseErrors` and `FleetPulseDatabasePoolExhausted`.
+
+1. The `kind` label says what fails:
+
+   | kind | Meaning | Look at |
+   |---|---|---|
+   | `connection` | refused, dropped or out of slots | [PostgreSQL unavailable](#runbook-postgresql-unavailable), `max_connections` |
+   | `timeout` | a statement passed `API_DB_STATEMENT_TIMEOUT_MS` | slow queries in `pg_stat_activity` |
+   | `contention` | lock timeout, deadlock, serialization failure | long transactions, a running migration |
+   | `constraint` | a lost race that the code handles; not alerted | nothing |
+   | `other` | an unexpected SQL error | the component's logs |
+
+2. Pool exhausted (`in_use` / `capacity` above 90%): requests wait for a
+   connection. First look for sessions that hold one for long: `state = 'idle in
+   transaction'` in `pg_stat_activity`. Only then raise `DB_POOL_SIZE` or
+   `DB_MAX_OVERFLOW`, after checking that the sum over **all** processes stays
+   below `max_connections`.
+
+---
+
+## Runbook: Background task failing
+
+`FleetPulseBackgroundTaskFailing`. The `task` label names the work:
+
+| task | Runs in | Effect while it fails |
+|---|---|---|
+| `alert_monitor_cycle` | alert monitor | silent vehicles are not reported |
+| `intelligence_sweep` | alert monitor | quiet shipments keep an old ETA and delay status |
+| `notification_dispatch` | notification worker | events wait for their notifications |
+| `notification_conditions` | notification worker | maintenance, license and device conditions are not reported |
+
+Each run starts from what PostgreSQL holds, so nothing is lost: the next
+successful run catches up. Find the exception type in that worker's log and
+continue with the matching runbook, usually *PostgreSQL unavailable* or
+*Database errors or exhausted connection pool*.
+
+---
+
+## Runbook: Data retention failing
+
+`FleetPulseRetentionRunFailed`, `FleetPulseRetentionPolicyFailures` and
+`FleetPulseRetentionStalled`. Retention deletes in small committed batches: a
+failure leaves expired rows behind, never half a batch.
+
+1. `GET /api/v1/retention/runs?status=failed` shows the error code per policy.
+2. `lock_timeout` or `statement_timeout`: retention competes with ingestion.
+   Run it in a quiet period or lower the batch size.
+3. Status `deferred`: a replay job is reading the telemetry. It is retried when
+   the job ends; cancel the job if it hangs.
+4. No run at all: check that the retention worker runs and that
+   `RETENTION_ENABLED=true`.
 
 ---
 
@@ -257,6 +385,26 @@ blocked migration fails quickly instead of queueing behind long transactions.
      their data. For example, `c3f7a9e2d415` drops `idempotency_keys`.
    - Take a backup first. Never downgrade production without a reviewed plan.
 4. Never edit an applied revision. Write a new one.
+
+---
+
+## Runbook: Database restore
+
+Full procedure, options and measured results: [`docs/backup-recovery.md`](backup-recovery.md).
+In short:
+
+1. Stop every writer: API, GPS worker, evaluation worker, alert monitor,
+   notification worker, replay, DLQ replay and retention workers.
+2. Restore into a **new, empty** database with `ops/backup/restore.sh --hold-email`.
+   It refuses a target that already has tables and verifies checksum, schema
+   revision and row counts.
+3. Reset both GPS consumer groups to the time of the backup, so that Kafka fills
+   the gap.
+4. Point `DATABASE_URL` at the new database, set `EMAIL_PROVIDER=disabled` and
+   start everything. Keep the damaged database until the incident is closed.
+5. When the consumer lag is 0, rebuild the live-location projection in Redis.
+6. Work through [After a restore](backup-recovery.md#after-a-restore) **before**
+   clients get access: revoked access is valid again. Then turn e-mail back on.
 
 ---
 
@@ -309,6 +457,95 @@ blocked migration fails quickly instead of queueing behind long transactions.
 
 An organization whose owner lost access: issue
 `POST /api/v1/platform/organizations/{id}/owner-invitation` for the new owner.
+
+## Runbook: Notifications delayed
+
+`FleetPulseNotificationEventsWaiting` (events), `FleetPulseEmailQueueStuck`
+(messages) and `FleetPulseNotificationWorkerMissing` (no worker reports at all: the
+first two are measured by the worker itself and stay silent without one). GPS ingestion and shipment evaluation are not affected: they only
+write the event row and never wait for a notification.
+
+1. **Does the worker run?** `fleetpulse_worker_up{worker="notification"}`. If
+   not: [Worker crash](#runbook-worker-crash-or-crash-loop). No such series: it is
+   not deployed, scaled to 0 or not scraped. If you do not want notifications, set
+   `NOTIFICATIONS_ENABLED=false`; then no events are queued at all.
+2. **Does it fail?** `fleetpulse_notification_events_total{outcome="retry"}`
+   and the worker's log. A database failure stops the batch; it is repeated
+   completely, without duplicates.
+3. **Is it overloaded?** `fleetpulse_notification_queue{stage="event", state="pending"}`
+   falls steadily while it works off a backlog. More replicas help: rows are
+   claimed with `SKIP LOCKED`.
+4. Only e-mails wait: see [E-mail delivery failing](#runbook-e-mail-delivery-failing).
+   For bulk mail raise `EMAIL_CONCURRENCY`, within the provider's limit.
+5. Events older than `NOTIFICATION_MAX_AGE_HOURS` are dropped as `stale` on
+   purpose: a day-old "vehicle is late" would mislead.
+
+---
+
+## Runbook: E-mail delivery failing
+
+`FleetPulseEmailProviderFailing`, `FleetPulseEmailDeadLettered` and
+`FleetPulseEmailsRefused`. In-app notifications exist independently of e-mail.
+
+1. List them: `GET /api/v1/notification-deliveries?status=dead` (or `failed`),
+   per organization. `last_error` is one of:
+
+   | last_error | Meaning | Action |
+   |---|---|---|
+   | `provider_unreachable`, `tls_failed`, `provider_capability_missing` | network, DNS, certificate, or a relay without STARTTLS or login | check `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, the egress policy |
+   | `provider_auth_failed` | the provider refuses the credentials | rotate the SMTP credentials and restart the worker |
+   | `sender_refused` | the provider does not accept `EMAIL_FROM_ADDRESS` | verify the sender domain with the provider |
+   | `recipient_deferred`, `message_deferred`, `provider_error` | temporary answer | wait: retried with growing pauses |
+   | `recipient_refused`, `invalid_address` | that address does not work | correct the user's address |
+   | `message_refused` | refused for its content or as spam | read the provider's log |
+   | `worker_lost` | the worker died during every attempt | read its logs around the attempts, then retry |
+   | `internal_error` | a defect | the worker's log names the exception type |
+   | `restored` | held back by a database restore | retry it if it still matters |
+
+   `FleetPulseEmailProviderFailing` counts attempts, not messages. If all of them
+   belong to one message with `recipient_deferred`, that one mailbox is the problem
+   (full, or greylisting), not the provider.
+
+2. Temporary errors are retried `EMAIL_MAX_ATTEMPTS` times with growing pauses.
+   No message is lost during an outage that is shorter than that schedule; after
+   it the message is `dead`.
+3. After the cause is fixed, send a given-up message again:
+   `POST /api/v1/notification-deliveries/{id}/retry` (audited). The worker checks
+   membership, preference, age and invitation state again before it sends.
+4. `accepted` means that the provider took the message. SMTP does not report
+   whether it reached the inbox: bounces are in the provider's own log.
+5. A worker killed between the provider's answer and its own commit sends that
+   one message again, with the same `Message-ID`.
+
+---
+
+## Runbook: Notification events set aside
+
+`FleetPulseNotificationEventsSetAside` and
+`FleetPulseNotificationOwnershipMismatch`.
+
+**Ownership mismatch**: an event names an organization that does not own its
+vehicle, shipment or driver. FleetPulse writes the owner itself, from the
+database, so this should be impossible. The event is refused and nobody is
+notified. Treat it as a possible isolation incident:
+
+1. Find the event id in the worker's log (`refused: ownership_mismatch`).
+2. Read that `intelligence_events` row and the owner of its vehicle, shipment and
+   driver. Was a resource moved between organizations by hand, or was the row
+   written outside FleetPulse?
+3. Do not requeue it before that is understood.
+
+**Set aside after repeated errors**: a defect, or data that cannot be rendered.
+Fix the cause (the log names the exception type and the event id), then:
+
+```
+python -m app.workers.notification_worker --requeue-failed
+```
+
+It prints how many events it queued. Repeating it is safe: a notification that
+exists is not created twice.
+
+---
 
 ## Runbook: ETA calculation failing
 
@@ -434,7 +671,9 @@ constantly.
 
 ## Runbook: Alert generation failure / delay surge
 
-Signals: `FleetPulseSevereDelaysSurging`, evaluation DLQ growth
+Signals: `FleetPulseSevereDelaysSurging`, `FleetPulseAlertMonitorFailing` (the alert
+monitor's cycles fail: silent vehicles are not reported and quiet shipments are not
+evaluated again; its log names the exception, usually the database), evaluation DLQ growth
 (`FleetPulseDeadLettersGrowing{consumer="evaluation"}`), or expected
 `SHIPMENT_DELAY` / `PROLONGED_STOP` alerts missing.
 

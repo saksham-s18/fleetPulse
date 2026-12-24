@@ -264,7 +264,7 @@ async def test_the_isolation_matrix_covers_every_route_with_a_resource_id(
     tenants: TenancyHarness,
 ) -> None:
     """A new by-id route must be added to an isolation matrix or justified here."""
-    from tests.integration import test_fleet_isolation
+    from tests.integration import test_fleet_isolation, test_notifications_api
 
     platform_or_organization = re.compile(
         r"^/api/v1/(users|dlq|replay-jobs|retention|platform|organizations)\b"
@@ -275,7 +275,11 @@ async def test_the_isolation_matrix_covers_every_route_with_a_resource_id(
 
     covered = {
         (method, normalise(f"{API}{path}"))
-        for method, path, _body in [*BY_ID, *test_fleet_isolation.BY_ID]
+        for method, path, _body in [
+            *BY_ID,
+            *test_fleet_isolation.BY_ID,
+            *test_notifications_api.BY_ID,
+        ]
     }
     # Live locations are covered by test_live_location_tenancy.py.
     covered.add(("GET", f"{API}/locations/{{}}"))

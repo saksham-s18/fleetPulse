@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context import get_correlation_id
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models.enums import ShipmentStatus
 from app.models.shipment import Shipment
@@ -18,6 +19,8 @@ from app.schemas.shipment import (
     validate_delivery_window,
 )
 from app.services.audit import AuditAction, AuditService
+from app.services.intelligence.engine import delivery_window
+from app.services.intelligence.events import EventType, ShipmentDelivered, record_event
 from app.services.intelligence.lifecycle import close_shipment_intelligence
 from app.services.pagination import build_page
 from app.services.shipment_transitions import validate_transition
@@ -138,6 +141,19 @@ class ShipmentService:
                 shipment,
                 now=datetime.now(UTC),
                 correlation_id=f"shipment-status:{shipment.id}:{status.value}",
+            )
+        if shipment.delivered_at is not None and status is ShipmentStatus.DELIVERED:
+            await record_event(
+                self._session,
+                event_type=EventType.SHIPMENT_DELIVERED,
+                dedupe_key=f"delivered:{shipment.id}",
+                occurred_at=shipment.delivered_at,
+                payload=ShipmentDelivered(
+                    delivered_at=shipment.delivered_at, deadline=delivery_window(shipment).deadline
+                ),
+                vehicle_id=None,
+                shipment_id=shipment.id,
+                correlation_id=get_correlation_id(),
             )
         self._audit.record(
             AuditAction.SHIPMENT_STATUS,

@@ -13,6 +13,7 @@ from app.models.enums import (
     AlertSeverity,
     AlertStatus,
     AlertType,
+    DeliveryStatus,
     DeviceStatus,
     DlqFailureCategory,
     DlqMessageStatus,
@@ -25,6 +26,8 @@ from app.models.enums import (
     MaintenanceKind,
     MaintenanceStatus,
     MembershipStatus,
+    NotificationCategory,
+    NotificationChannel,
     OrganizationStatus,
     ReplayJobKind,
     ReplayJobStatus,
@@ -46,6 +49,11 @@ from app.models.intelligence import (
     VehicleMovement,
     VehicleStop,
     VehicleTrip,
+)
+from app.models.notification import (
+    Notification,
+    NotificationDelivery,
+    NotificationPreference,
 )
 from app.models.organization import (
     Organization,
@@ -69,6 +77,7 @@ __all__ = [
     "AlertType",
     "AuditEvent",
     "Base",
+    "DeliveryStatus",
     "Device",
     "DeviceCredential",
     "DeviceStatus",
@@ -95,6 +104,11 @@ __all__ = [
     "MaintenanceRecord",
     "MaintenanceStatus",
     "MembershipStatus",
+    "Notification",
+    "NotificationCategory",
+    "NotificationChannel",
+    "NotificationDelivery",
+    "NotificationPreference",
     "Organization",
     "OrganizationInvitation",
     "OrganizationMembership",

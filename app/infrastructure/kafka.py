@@ -173,6 +173,14 @@ class KafkaGpsEventPublisher:
             if isinstance(offset, int):
                 span.set_attribute("messaging.kafka.offset", offset)
 
+    async def is_reachable(self) -> bool:
+        """Whether a broker answers a metadata request right now."""
+        try:
+            await self._producer.client.fetch_all_metadata()
+        except (TimeoutError, KafkaError, OSError):
+            return False
+        return self._started
+
     async def close(self) -> None:
         """Stop the producer; safe to call more than once."""
         if self._closed:

@@ -82,6 +82,8 @@ class Permission(StrEnum):
     ORGANIZATION_OWN = "organization:own"
     MEMBER_READ = "member:read"
     MEMBER_MANAGE = "member:manage"
+    #: One's own notifications and preferences.
+    NOTIFICATION_READ = "notification:read"
     #: Create, list, suspend and reactivate organizations of this deployment.
     PLATFORM_ORGANIZATIONS = "platform:organizations"
 
@@ -99,6 +101,7 @@ VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
         Permission.ALERT_READ,
         Permission.DEVICE_READ,
         Permission.ORGANIZATION_READ,
+        Permission.NOTIFICATION_READ,
     }
 )
 

@@ -139,6 +139,7 @@ class RetentionPolicyName(StrEnum):
     DLQ_MESSAGES = "dlq_messages"
     REPLAY_JOBS = "replay_jobs"
     RETENTION_RUNS = "retention_runs"
+    NOTIFICATIONS = "notifications"
 
 
 class RetentionPolicyStatus(StrEnum):
@@ -192,6 +193,41 @@ class AlertSeverity(StrEnum):
     INFO = "info"
     WARNING = "warning"
     CRITICAL = "critical"
+
+
+class NotificationCategory(StrEnum):
+    """What a notification is about; the unit of notification preferences."""
+
+    SHIPMENT = "shipment"
+    VEHICLE = "vehicle"
+    DEVICE = "device"
+    MAINTENANCE = "maintenance"
+    DRIVER = "driver"
+    SECURITY = "security"
+
+
+class NotificationChannel(StrEnum):
+    """Asynchronous channels. In-app needs none: the stored row is the delivery."""
+
+    EMAIL = "email"
+
+
+class DeliveryStatus(StrEnum):
+    """Where one message on one channel is.
+
+    ``accepted`` means that the provider took responsibility for the message,
+    not that the recipient received it: SMTP does not report that.
+    """
+
+    PENDING = "pending"
+    SENDING = "sending"
+    ACCEPTED = "accepted"
+    #: The provider refused it for good (for example an unknown address).
+    FAILED = "failed"
+    #: Every retry failed: the dead-letter state, recoverable by an operator.
+    DEAD = "dead"
+    #: Not sent on purpose; ``last_error`` says why.
+    SUPPRESSED = "suppressed"
 
 
 class AlertStatus(StrEnum):

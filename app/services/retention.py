@@ -55,6 +55,7 @@ _DAYS_SETTING: dict[RetentionPolicyName, str] = {
     RetentionPolicyName.DLQ_MESSAGES: "retention_dlq_messages_days",
     RetentionPolicyName.REPLAY_JOBS: "retention_job_history_days",
     RetentionPolicyName.RETENTION_RUNS: "retention_job_history_days",
+    RetentionPolicyName.NOTIFICATIONS: "retention_notifications_days",
 }
 
 _CATALOG: dict[RetentionPolicyName, tuple[str, tuple[str, ...]]] = {
@@ -75,6 +76,14 @@ _CATALOG: dict[RetentionPolicyName, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     RetentionPolicyName.AUDIT_EVENTS: ("occurred_at", ("minimum period 30 days",)),
+    RetentionPolicyName.NOTIFICATIONS: (
+        "created_at",
+        (
+            "read and unread notifications alike",
+            "notifications whose e-mail is still queued are kept",
+            "e-mail deliveries are deleted with their notification",
+        ),
+    ),
     RetentionPolicyName.DLQ_MESSAGES: (
         "quarantined_at (and last activity)",
         (

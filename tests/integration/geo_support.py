@@ -16,6 +16,7 @@ from app.models import (
     Geofence,
     GeofenceVehicleState,
     GpsTelemetry,
+    IntelligenceEvent,
     Shipment,
 )
 from app.models.enums import ShipmentStatus
@@ -178,6 +179,11 @@ class GeoTracker:
                     delete(AlertTransition).where(AlertTransition.alert_id.in_(alert_ids))
                 )
                 await session.execute(delete(Alert).where(Alert.vehicle_id.in_(self.vehicle_ids)))
+                await session.execute(
+                    delete(IntelligenceEvent).where(
+                        IntelligenceEvent.vehicle_id.in_(self.vehicle_ids)
+                    )
+                )
             if self.telemetry_ids:
                 await session.execute(
                     delete(GpsTelemetry).where(GpsTelemetry.event_id.in_(self.telemetry_ids))

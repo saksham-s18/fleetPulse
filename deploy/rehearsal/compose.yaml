@@ -1,0 +1,129 @@
+# Isolated FleetPulse stack for deployment and recovery rehearsals.
+# Started and removed by rehearse.py; not for development or production.
+#
+# It shares nothing with the repository's compose.yaml: its own project name,
+# network and volumes, no container names, and no host port except the API on a
+# free loopback port. Every credential is generated for one run.
+name: ${REHEARSAL_PROJECT:?started by rehearse.py}
+
+x-app: &app
+  image: ${REHEARSAL_IMAGE:?}
+  # As in the Helm chart: read-only root, no privileges, small /tmp.
+  read_only: true
+  tmpfs: ["/tmp:size=64m,uid=10001,gid=10001"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no" # a crash must be seen, not hidden
+  mem_limit: 384m
+  environment: &env
+    APP_ENV: development
+    LOG_LEVEL: INFO
+    LOG_FORMAT: json
+    DATABASE_URL: postgresql+asyncpg://fleetpulse:${REHEARSAL_DB_KEY:?}@postgres:5432/${REHEARSAL_DATABASE:-fleetpulse}
+    REDIS_URL: redis://redis:6379/0
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    KAFKA_DELIVERY_TIMEOUT_SECONDS: "5" # refuse sooner than the default 30 s
+    AUTH_JWT_SECRET: ${REHEARSAL_JWT_KEY:?}
+    AUTH_BOOTSTRAP_ADMIN_EMAIL: admin@rehearsal.example
+    AUTH_BOOTSTRAP_ADMIN_PASSWORD: ${REHEARSAL_ADMIN_KEY:?}
+    GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS: "true"
+    DEVICE_INGEST_RATE_LIMIT_PER_MINUTE: "6000"
+    DEVICE_INGEST_RATE_LIMIT_BURST: "1000"
+    WORKER_METRICS_HOST: 0.0.0.0
+    WORKER_METRICS_PORT: "9100"
+    ALERT_MONITOR_FLEET_SCOPE: "true"
+    NOTIFICATIONS_ENABLED: "true"
+    EMAIL_PROVIDER: ${REHEARSAL_EMAIL:-capture}
+    EMAIL_CAPTURE_DIR: /tmp/mail
+    EMAIL_FROM_ADDRESS: fleetpulse@rehearsal.example
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fleetpulse
+      POSTGRES_DB: fleetpulse
+      POSTGRES_PASSWORD: ${REHEARSAL_DB_KEY:?}
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U fleetpulse"]
+      interval: 2s
+      retries: 60
+
+  redis:
+    image: redis:7.4.2-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 60
+
+  kafka:
+    image: apache/kafka:3.9.0
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx256m
+      CLUSTER_ID: ZmxlZXQtcmVoZWFyc2FsMQ
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,CONTROLLER://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes: ["kafka:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  migrate:
+    <<: *app
+    profiles: [tools]
+    command: ["alembic", "upgrade", "head"]
+
+  pgtools:
+    image: postgres:16-alpine
+    profiles: [tools]
+    entrypoint: ["bash"]
+    environment:
+      PGHOST: postgres
+      PGUSER: fleetpulse
+      PGPASSWORD: ${REHEARSAL_DB_KEY:?}
+      PGDATABASE: fleetpulse
+    volumes:
+      - ../../ops/backup:/scripts:ro
+      - backups:/backups
+
+  api:
+    <<: *app
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--timeout-graceful-shutdown", "20"]
+    ports: ["127.0.0.1::8000"]
+  gps-worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.gps_worker"]
+  evaluation-worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.evaluation_worker"]
+  alert-monitor:
+    <<: *app
+    command: ["python", "-m", "app.workers.alert_monitor"]
+  replay-worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.replay_worker"]
+  dlq-replay-worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.dlq_replay_worker"]
+  notification-worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.notification_worker"]
+
+volumes:
+  postgres:
+  kafka:
+  backups:

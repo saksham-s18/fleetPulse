@@ -40,6 +40,8 @@ serviceAccount:
 #   METRICS_AUTH_TOKEN             (optional) >= 16 characters
 #   AUTH_BOOTSTRAP_ADMIN_EMAIL     (optional, together with the password)
 #   AUTH_BOOTSTRAP_ADMIN_PASSWORD  (optional)
+# SMTP credentials do NOT belong here: every pod loads this Secret. Use the
+# separate Secret of email.smtp.existingSecret.
 # Create it out of band (External Secrets, Sealed Secrets, Vault, or
 # `kubectl create secret generic`); see deploy/README.md.
 # ---------------------------------------------------------------------------
@@ -462,6 +464,41 @@ retentionWorker:
   strategy:
     type: Recreate
 
+# Notifications: turns recorded events into in-app notifications and sends
+# e-mails (PostgreSQL, plus the SMTP server of `email` below). Rows are claimed
+# with SKIP LOCKED: N replicas are safe. Disabling it also sets
+# NOTIFICATIONS_ENABLED=false, so that events do not queue up for nobody.
+notificationWorker:
+  enabled: true
+  replicaCount: 1
+  command: ["python", "-m", "app.workers.notification_worker"]
+  # Longer than WORKER_SHUTDOWN_GRACE_SECONDS (45): a message handed to the
+  # provider is recorded before the pod ends.
+  terminationGracePeriodSeconds: 60
+
+# ---------------------------------------------------------------------------
+# E-mail (see docs/notifications.md). Sent only by the notification worker,
+# which alone receives the SMTP credentials. The API reads the provider name to
+# refuse e-mailed invitations while e-mail is disabled.
+# ---------------------------------------------------------------------------
+email:
+  # disabled | smtp | capture (development: writes to /tmp/mail, sends nothing)
+  provider: disabled
+  fromAddress: ""
+  fromName: FleetPulse
+  # Where members sign in, shown in e-mails. https in staging/production.
+  publicUrl: ""
+  smtp:
+    host: ""
+    port: 587
+    # starttls | tls | none (refused in staging/production)
+    security: starttls
+    # A literal username, or a key of existingSecret.
+    username: ""
+    usernameKey: ""
+    existingSecret: ""
+    passwordKey: password
+
 # ---------------------------------------------------------------------------
 # Alembic migrations: pre-install/pre-upgrade hook Job (`alembic upgrade head`)
 # with the same image and Secret. Settings are passed inline because the
@@ -599,6 +636,13 @@ networkPolicy:
         to: []
         ports:
           - port: 6379
+            protocol: TCP
+      # Only for the notification worker, and only with email.provider=smtp.
+      smtp:
+        cidrs: []
+        to: []
+        ports:
+          - port: 587
             protocol: TCP
       # Only used when tracing.enabled.
       otlp:

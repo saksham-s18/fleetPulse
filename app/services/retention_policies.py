@@ -69,6 +69,7 @@ from app.models.alert import Alert, AlertTransition
 from app.models.dlq import DlqMessage, DlqReplay
 from app.models.enums import (
     AlertStatus,
+    DeliveryStatus,
     DlqMessageStatus,
     DlqReplayStatus,
     ReplayJobStatus,
@@ -76,6 +77,7 @@ from app.models.enums import (
     RetentionRunStatus,
 )
 from app.models.gps_telemetry import GpsTelemetry
+from app.models.notification import Notification, NotificationDelivery
 from app.models.replay_job import ReplayJob
 from app.models.retention import GpsTelemetryArchive, RetentionRun, RetentionRunPolicy
 from app.models.user import AuditEvent
@@ -508,6 +510,41 @@ class RetentionRunsPolicy(_KeysetPolicy):
         return len(result.all()), 0, cascaded
 
 
+class NotificationsPolicy(_KeysetPolicy):
+    name = RetentionPolicyName.NOTIFICATIONS
+    timestamp_column = Notification.created_at
+    id_column = Notification.id
+
+    def eligible_filter(self, ctx: PolicyContext) -> ColumnElement[bool]:
+        return ~exists(
+            select(literal(1)).where(
+                NotificationDelivery.notification_id == Notification.id,
+                NotificationDelivery.status.in_((DeliveryStatus.PENDING, DeliveryStatus.SENDING)),
+            )
+        )
+
+    async def delete_eligible(
+        self, session: AsyncSession, ctx: PolicyContext, ids: Sequence[UUID]
+    ) -> tuple[int, int, int]:
+        doomed = await self._lock_eligible(session, ctx, ids)
+        if not doomed:
+            return 0, 0, 0
+        deliveries = await session.execute(
+            delete(NotificationDelivery)
+            .where(NotificationDelivery.notification_id.in_(doomed))
+            .returning(NotificationDelivery.id)
+            .execution_options(synchronize_session=False)
+        )
+        cascaded = len(deliveries.all())
+        result = await session.execute(
+            delete(Notification)
+            .where(Notification.id.in_(doomed))
+            .returning(Notification.id)
+            .execution_options(synchronize_session=False)
+        )
+        return len(result.all()), 0, cascaded
+
+
 EXECUTORS: dict[RetentionPolicyName, RetentionPolicyExecutor] = {
     executor.name: executor
     for executor in (
@@ -517,6 +554,7 @@ EXECUTORS: dict[RetentionPolicyName, RetentionPolicyExecutor] = {
         DlqMessagesPolicy(),
         ReplayJobsPolicy(),
         RetentionRunsPolicy(),
+        NotificationsPolicy(),
     )
 }
 

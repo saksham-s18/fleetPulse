@@ -123,6 +123,10 @@ so adding a worker means one entry here plus one values block.
   type: worker
   singleton: true
   deps: [postgresql]
+- name: notification-worker
+  key: notificationWorker
+  type: worker
+  deps: [postgresql, smtp]
 {{- end -}}
 
 {{/*
@@ -162,7 +166,7 @@ Configuration
 
 {{/* Keys that must only ever come from the Secret. */}}
 {{- define "fleetpulse.secretOnlyKeys" -}}
-DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN,AUTH_BOOTSTRAP_ADMIN_EMAIL,AUTH_BOOTSTRAP_ADMIN_PASSWORD,KAFKA_SASL_PASSWORD,KAFKA_SSL_KEY_PASSWORD
+DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN,AUTH_BOOTSTRAP_ADMIN_EMAIL,AUTH_BOOTSTRAP_ADMIN_PASSWORD,KAFKA_SASL_PASSWORD,KAFKA_SSL_KEY_PASSWORD,SMTP_USERNAME,SMTP_PASSWORD
 {{- end -}}
 
 {{/*
@@ -215,6 +219,26 @@ startup, so the mistake surfaces at `helm template` time.
 {{- $_ := set $cfg "KAFKA_SSL_CERTFILE" "/etc/fleetpulse/kafka-tls/tls.crt" -}}
 {{- $_ := set $cfg "KAFKA_SSL_KEYFILE" "/etc/fleetpulse/kafka-tls/tls.key" -}}
 {{- end -}}
+{{- end -}}
+{{- include "fleetpulse.validateEmail" . -}}
+{{- $mail := .Values.email -}}
+{{- /* Without the worker nothing would ever empty the queue. */ -}}
+{{- $_ := set $cfg "NOTIFICATIONS_ENABLED" (toString .Values.notificationWorker.enabled) -}}
+{{- $_ := set $cfg "EMAIL_PROVIDER" (toString $mail.provider) -}}
+{{- if ne (toString $mail.provider) "disabled" -}}
+{{- $_ := set $cfg "EMAIL_FROM_ADDRESS" (toString $mail.fromAddress) -}}
+{{- $_ := set $cfg "EMAIL_FROM_NAME" (toString $mail.fromName) -}}
+{{- end -}}
+{{- if eq (toString $mail.provider) "capture" -}}
+{{- $_ := set $cfg "EMAIL_CAPTURE_DIR" "/tmp/mail" -}}
+{{- end -}}
+{{- if eq (toString $mail.provider) "smtp" -}}
+{{- $_ := set $cfg "SMTP_HOST" (toString $mail.smtp.host) -}}
+{{- $_ := set $cfg "SMTP_PORT" (toString (int $mail.smtp.port)) -}}
+{{- $_ := set $cfg "SMTP_SECURITY" (toString $mail.smtp.security) -}}
+{{- end -}}
+{{- if $mail.publicUrl -}}
+{{- $_ := set $cfg "APP_PUBLIC_URL" (toString $mail.publicUrl) -}}
 {{- end -}}
 {{- $_ := set $cfg "WORKER_METRICS_HOST" "0.0.0.0" -}}
 {{- $_ := set $cfg "TRACING_ENABLED" (toString .Values.tracing.enabled) -}}
@@ -324,6 +348,65 @@ Kafka security / durability rules. Mirrors the application's own validation
 {{- if lt (int64 $k.dlqRetentionMs) 86400000 -}}
 {{- fail "kafka.dlqRetentionMs must be at least 86400000 (1 day)" -}}
 {{- end -}}
+{{- end -}}
+
+{{/* E-mail rules; mirrors app/core/config.py (_validate_email). */}}
+{{- define "fleetpulse.validateEmail" -}}
+{{- $mail := .Values.email -}}
+{{- $provider := toString $mail.provider -}}
+{{- $deployed := has (lower (toString (.Values.config.APP_ENV | default "development"))) (list "staging" "production") -}}
+{{- if not (has $provider (list "disabled" "capture" "smtp")) -}}
+{{- fail (printf "email.provider %q is not one of disabled, capture, smtp" $provider) -}}
+{{- end -}}
+{{- if and (eq $provider "capture") $deployed -}}
+{{- fail "email.provider=capture sends nothing: it is refused in staging/production" -}}
+{{- end -}}
+{{- if ne $provider "disabled" -}}
+{{- if not $mail.fromAddress -}}{{- fail "email.fromAddress is required when e-mail is enabled" -}}{{- end -}}
+{{- if not .Values.notificationWorker.enabled -}}
+{{- fail "email.provider needs notificationWorker.enabled=true: only that worker sends e-mail" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $provider "smtp" -}}
+{{- $smtp := $mail.smtp -}}
+{{- if not $smtp.host -}}{{- fail "email.smtp.host is required for email.provider=smtp" -}}{{- end -}}
+{{- if not (has (toString $smtp.security) (list "starttls" "tls" "none")) -}}
+{{- fail "email.smtp.security must be starttls, tls or none" -}}
+{{- end -}}
+{{- if and (eq (toString $smtp.security) "none") (or $deployed $smtp.existingSecret) -}}
+{{- fail "email.smtp.security=none sends messages and credentials unencrypted" -}}
+{{- end -}}
+{{- if and $smtp.existingSecret (not (or $smtp.username $smtp.usernameKey)) -}}
+{{- fail "email.smtp.username or usernameKey is required with email.smtp.existingSecret" -}}
+{{- end -}}
+{{- if and (or $smtp.username $smtp.usernameKey) (not $smtp.existingSecret) -}}
+{{- fail "email.smtp.existingSecret is required with a username: the password is only ever read from a Secret" -}}
+{{- end -}}
+{{- if and $smtp.username $smtp.usernameKey -}}
+{{- fail "email.smtp.username and usernameKey are mutually exclusive" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* SMTP credentials: for the notification worker only, as Secret references. */}}
+{{- define "fleetpulse.smtpSecretEnv" -}}
+{{- $smtp := .Values.email.smtp -}}
+{{- if and (eq (toString .Values.email.provider) "smtp") $smtp.existingSecret }}
+- name: SMTP_USERNAME
+  {{- if $smtp.usernameKey }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $smtp.existingSecret }}
+      key: {{ $smtp.usernameKey }}
+  {{- else }}
+  value: {{ $smtp.username | quote }}
+  {{- end }}
+- name: SMTP_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $smtp.existingSecret }}
+      key: {{ $smtp.passwordKey | default "password" }}
+{{- end }}
 {{- end -}}
 
 {{/* "true" when a component talks to Kafka (receives credentials/TLS material). */}}
@@ -534,6 +617,11 @@ spec:
         {{- include "fleetpulse.secretEnv" (dict "root" $root) | trim | nindent 8 }}
         {{- if include "fleetpulse.usesKafka" (dict "def" $def) }}
         {{- with include "fleetpulse.kafkaSecretEnv" (dict "root" $root "c" $c "name" $def.key) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- if eq $def.name "notification-worker" }}
+        {{- with include "fleetpulse.smtpSecretEnv" $root | trim }}
         {{- . | nindent 8 }}
         {{- end }}
         {{- end }}

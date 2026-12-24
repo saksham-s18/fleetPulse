@@ -7,7 +7,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.job }} is not being scraped"
-          description: "Prometheus cannot reach {{ $labels.instance }}. The process may be stopped or bound to another address."
+          description: "Prometheus cannot reach {{ $labels.instance }}. The process may be stopped or bound to another address. See docs/runbooks.md (Runbook: Worker crash or crash loop)."
 
       - alert: FleetPulseConsumerLagHigh
         expr: sum by (consumer) (fleetpulse_kafka_consumer_lag) > 10000
@@ -15,21 +15,21 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Consumer {{ $labels.consumer }} is falling behind"
-          description: "More than 10000 records are waiting for the {{ $labels.consumer }} consumer."
+          description: "More than 10000 records are waiting for the {{ $labels.consumer }} consumer. See docs/runbooks.md (Runbook: Consumer lag growing)."
 
       - alert: FleetPulseDeadLettersGrowing
         expr: sum by (consumer) (increase(fleetpulse_consumer_messages_total{outcome="quarantined"}[15m])) > 0
         labels: { severity: warning }
         annotations:
           summary: "Messages are being dead-lettered by {{ $labels.consumer }}"
-          description: "Inspect the dead-letter topic of the {{ $labels.consumer }} consumer."
+          description: "Inspect the dead-letter topic of the {{ $labels.consumer }} consumer. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseConsumerErrors
         expr: sum by (consumer) (increase(fleetpulse_consumer_messages_total{outcome="error"}[5m])) > 0
         labels: { severity: critical }
         annotations:
           summary: "Consumer {{ $labels.consumer }} could not process or quarantine a message"
-          description: "The consumer stops on this error; its offset has not advanced."
+          description: "The consumer stops on this error; its offset has not advanced. See docs/runbooks.md (Runbook: Worker crash or crash loop)."
 
       - alert: FleetPulseDlqRegistryBacklog
         expr: sum by (consumer) (fleetpulse_dlq_registry_messages{status="registered"}) > 100
@@ -37,21 +37,21 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.consumer }} has a growing dead-letter backlog"
-          description: "More than 100 registered dead-letter messages are waiting for inspection or replay."
+          description: "More than 100 registered dead-letter messages are waiting for inspection or replay. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseDlqRegistryDegraded
         expr: sum by (consumer, stage) (increase(fleetpulse_dlq_registry_degraded_total[10m])) > 0
         labels: { severity: warning }
         annotations:
           summary: "DLQ registry writes are failing for {{ $labels.consumer }} ({{ $labels.stage }})"
-          description: "Quarantine envelopes are still published, but registry metadata is missing or incomplete. Restore PostgreSQL and reconcile the DLQ topic."
+          description: "Quarantine envelopes are still published, but registry metadata is missing or incomplete. Restore PostgreSQL and reconcile the DLQ topic. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseDlqReplayFailures
         expr: sum by (status) (increase(fleetpulse_dlq_replays_total{status="failed"}[15m])) > 0
         labels: { severity: critical }
         annotations:
           summary: "Controlled DLQ replays are failing permanently"
-          description: "At least one replay failed in the last 15 minutes. Check GET /api/v1/dlq/replays?status=failed."
+          description: "At least one replay failed in the last 15 minutes. Check GET /api/v1/dlq/replays?status=failed. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseDlqReplayStalled
         expr: sum by (consumer) (fleetpulse_dlq_registry_messages{status="replay_requested"}) > 0
@@ -59,7 +59,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Replay requests for {{ $labels.consumer }} are not being processed"
-          description: "Requested replays have been queued for 30 minutes. Verify the dlq_replay_worker is running and can reach Kafka."
+          description: "Requested replays have been queued for 30 minutes. Verify the dlq_replay_worker is running and can reach Kafka. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseDlqOldestMessageStale
         expr: max by (consumer) (fleetpulse_dlq_oldest_message_age_seconds) > 86400
@@ -67,7 +67,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Oldest dead letter for {{ $labels.consumer }} is older than 24h"
-          description: "Unresolved dead-letter messages have waited more than a day. Review the registry backlog or adjust the documented retention policy."
+          description: "Unresolved dead-letter messages have waited more than a day. Review the registry backlog or adjust the documented retention policy. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseDlqReplayLeaseExpired
         expr: sum by (phase) (increase(fleetpulse_dlq_replay_lease_expirations_total[15m])) > 0
@@ -75,14 +75,14 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "DLQ replay workers are losing leases ({{ $labels.phase }})"
-          description: "A replay lease expired and another worker took the replay over. Check worker logs for crashes, long pauses or database timeouts."
+          description: "A replay lease expired and another worker took the replay over. Check worker logs for crashes, long pauses or database timeouts. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseDlqReplayPublicationFailures
         expr: sum by (reason) (increase(fleetpulse_dlq_replay_publication_failures_total{reason!="transient"}[15m])) > 0
         labels: { severity: critical }
         annotations:
           summary: "Controlled DLQ replays failed ({{ $labels.reason }})"
-          description: "A replay could not be published or validated. Inspect GET /api/v1/dlq/replays?status=failed."
+          description: "A replay could not be published or validated. Inspect GET /api/v1/dlq/replays?status=failed. See docs/runbooks.md (Runbook: Dead letters accumulating)."
 
       - alert: FleetPulseApiServerErrors
         expr: sum(rate(fleetpulse_http_requests_total{status=~"5.."}[5m])) / sum(rate(fleetpulse_http_requests_total[5m])) > 0.05
@@ -90,6 +90,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "More than 5% of API requests fail with a 5xx status"
+          description: "The status label tells an outage (503) from a defect (500). See docs/runbooks.md (Runbook: API errors or high latency)."
 
       - alert: FleetPulseRateLimitFallback
         expr: sum by (limiter) (increase(fleetpulse_rate_limit_backend_fallbacks_total[5m])) > 0
@@ -104,6 +105,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "The inactivity monitor keeps failing"
+          description: "Silent vehicles are not reported and quiet shipments are not re-evaluated. See docs/runbooks.md (Runbook: Alert generation failure / delay surge)."
 
   - name: fleetpulse-data-lifecycle
     rules:
@@ -112,14 +114,14 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "A {{ $labels.mode }} retention run failed"
-          description: "Inspect GET /api/v1/retention/runs?status=failed; per-policy error codes are stored with the run. Nothing outside a committed batch was deleted."
+          description: "Inspect GET /api/v1/retention/runs?status=failed; per-policy error codes are stored with the run. Nothing outside a committed batch was deleted. See docs/runbooks.md (Runbook: Data retention failing)."
 
       - alert: FleetPulseRetentionPolicyFailures
         expr: sum by (policy, reason) (increase(fleetpulse_retention_failures_total[1h])) > 3
         labels: { severity: warning }
         annotations:
           summary: "Retention batches for {{ $labels.policy }} keep failing ({{ $labels.reason }})"
-          description: "Lock or statement timeouts usually mean retention competes with heavy ingestion; the batch was rolled back and retried."
+          description: "Lock or statement timeouts usually mean retention competes with heavy ingestion; the batch was rolled back and retried. See docs/runbooks.md (Runbook: Data retention failing)."
 
       - alert: FleetPulseRetentionStalled
         # Only for policies that are enabled (period > 0 and RETENTION_ENABLED=true).
@@ -131,7 +133,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Retention policy {{ $labels.policy }} has not completed for 3 days"
-          description: "Check that the retention worker runs and that no replay job keeps deferring telemetry retention (status 'deferred')."
+          description: "Check that the retention worker runs and that no replay job keeps deferring telemetry retention (status 'deferred'). See docs/runbooks.md (Runbook: Data retention failing)."
 
   - name: fleetpulse-intelligence
     rules:
@@ -205,3 +207,162 @@ groups:
         annotations:
           summary: "90% of delivered shipments' last ETA is off by more than an hour"
           description: "Review planning speed and route plans (straight-line fallbacks under-estimate road distance). See docs/runbooks.md (Runbook: ETA calculation failing)."
+
+  - name: fleetpulse-platform
+    rules:
+      - alert: FleetPulseWorkerStalled
+        # Each worker exports its own limit: some sleep long between steps.
+        expr: |
+          (time() - fleetpulse_worker_heartbeat_timestamp_seconds)
+          > on (job, instance, worker) fleetpulse_worker_stall_limit_seconds
+        labels: { severity: critical }
+        annotations:
+          summary: "The {{ $labels.worker }} worker is running but makes no progress"
+          description: "Its main loop passed the stall limit; liveness fails, so an orchestrator restarts it. See docs/runbooks.md (Runbook: Worker stalled)."
+
+      - alert: FleetPulseWorkerRestarting
+        expr: max by (job, worker) (changes(fleetpulse_worker_start_timestamp_seconds[15m])) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: "The {{ $labels.worker }} worker restarted more than twice in 15 minutes"
+          description: "It is probably in a crash loop. See docs/runbooks.md (Runbook: Worker crash or crash loop)."
+
+      - alert: FleetPulseKafkaDisconnected
+        expr: min by (consumer) (fleetpulse_kafka_connected) == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "Consumer {{ $labels.consumer }} cannot reach a Kafka broker"
+          description: "Nothing is consumed; offsets stay where they are. See docs/runbooks.md (Runbook: Kafka unavailable)."
+
+      - alert: FleetPulsePostgresUnreachable
+        expr: min(fleetpulse_dependency_up{dependency="database"}) == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "An API process cannot reach PostgreSQL"
+          description: "Almost every request fails with 503. See docs/runbooks.md (Runbook: PostgreSQL unavailable)."
+
+      - alert: FleetPulseKafkaUnreachable
+        expr: min(fleetpulse_dependency_up{dependency="kafka"}) == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "An API process cannot reach Kafka"
+          description: "GPS ingestion answers 503 and devices must retry. See docs/runbooks.md (Runbook: Kafka unavailable)."
+
+      - alert: FleetPulseRedisUnreachable
+        expr: min(fleetpulse_dependency_up{dependency="redis"}) == 0
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: "An API process cannot reach Redis"
+          description: "Live-location reads answer 503; ingestion continues. See docs/runbooks.md (Runbook: Redis unavailable)."
+
+      - alert: FleetPulseDatabaseErrors
+        # Constraint errors are left out: a lost race is expected and handled.
+        expr: sum by (component, kind) (increase(fleetpulse_database_errors_total{kind=~"connection|timeout|other"}[10m])) > 10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.component }} keeps getting database errors ({{ $labels.kind }})"
+          description: "See docs/runbooks.md (Runbook: Database errors or exhausted connection pool)."
+
+      - alert: FleetPulseDatabasePoolExhausted
+        expr: |
+          max by (job, instance, component) (fleetpulse_db_pool_connections{state="in_use"})
+          / max by (job, instance, component) (fleetpulse_db_pool_connections{state="capacity"}) > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.component }} on {{ $labels.instance }} uses more than 90% of its database connections"
+          description: "Requests start to queue for a connection. See docs/runbooks.md (Runbook: Database errors or exhausted connection pool)."
+
+      - alert: FleetPulseApiLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(fleetpulse_http_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "The p95 latency of the API is above one second"
+          description: "See docs/runbooks.md (Runbook: API errors or high latency)."
+
+      - alert: FleetPulseBackgroundTaskFailing
+        expr: sum by (task) (increase(fleetpulse_background_task_seconds_count{outcome="error"}[30m])) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: "The periodic task {{ $labels.task }} keeps failing"
+          description: "See docs/runbooks.md (Runbook: Background task failing)."
+
+  - name: fleetpulse-notifications
+    rules:
+      - alert: FleetPulseNotificationEventsWaiting
+        # max: every notification worker reads the same tables.
+        expr: max(fleetpulse_notification_oldest_pending_seconds{stage="event"}) > 300
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Fleet events wait more than five minutes for their notifications"
+          description: "The dispatcher is stopped, failing or overloaded. See docs/runbooks.md (Runbook: Notifications delayed)."
+
+      - alert: FleetPulseNotificationWorkerMissing
+        # The queue gauges come from the notification worker itself: without one
+        # there is no gauge, and without a scrape target nothing else fires.
+        expr: |
+          (sum(increase(fleetpulse_notification_events_queued_total[30m])) > 0)
+          unless on ()
+          (max(fleetpulse_worker_up{worker="notification"}) >= 0)
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Fleet events are queued, but no notification worker is running"
+          description: "Nobody is told about them. See docs/runbooks.md (Runbook: Notifications delayed)."
+
+      - alert: FleetPulseEmailQueueStuck
+        expr: max(fleetpulse_notification_oldest_pending_seconds{stage="delivery"}) > 900
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "E-mails that are due have waited more than 15 minutes"
+          description: "See docs/runbooks.md (Runbook: Notifications delayed)."
+
+      - alert: FleetPulseEmailProviderFailing
+        # Several attempts and not one accepted message. A single message makes four
+        # in its first minutes, so this also works where few e-mails are sent.
+        expr: |
+          (sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}[15m])) > 3)
+          unless on ()
+          (sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="accepted"}[15m])) > 0)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "The e-mail provider accepts nothing"
+          description: "Messages stay queued and are retried; in-app notifications are not affected. See docs/runbooks.md (Runbook: E-mail delivery failing)."
+
+      - alert: FleetPulseEmailDeadLettered
+        expr: sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="dead"}[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "E-mails used all their attempts and were given up"
+          description: "They can be sent again after the cause is fixed. See docs/runbooks.md (Runbook: E-mail delivery failing)."
+
+      - alert: FleetPulseEmailsRefused
+        expr: sum(increase(fleetpulse_notification_deliveries_total{channel="email", outcome="failed"}[1h])) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: "The provider refused more than 20 messages for good in an hour"
+          description: "Single refusals are wrong addresses; many point to the sender identity. See docs/runbooks.md (Runbook: E-mail delivery failing)."
+
+      - alert: FleetPulseNotificationEventsSetAside
+        expr: max(fleetpulse_notification_queue{stage="event", state="dead"}) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} fleet events could not be turned into notifications"
+          description: "They used all their attempts and wait for an operator. See docs/runbooks.md (Runbook: Notification events set aside)."
+
+      - alert: FleetPulseNotificationOwnershipMismatch
+        expr: sum(increase(fleetpulse_notification_events_total{outcome="ownership_mismatch"}[1h])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "An event named an organization that does not own its vehicle, shipment or driver"
+          description: "It was refused and nobody was notified. Treat it as a possible tenant isolation incident. See docs/runbooks.md (Runbook: Notification events set aside)."

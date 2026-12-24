@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 import ipaddress
+import re
 import secrets
 from functools import lru_cache
 from typing import Literal
@@ -37,6 +38,7 @@ RETENTION_MINIMUM_DAYS: dict[str, int] = {
     "retention_audit_events_days": 30,
     "retention_dlq_messages_days": 1,
     "retention_job_history_days": 1,
+    "retention_notifications_days": 7,
 }
 _INSECURE_SECRET_MARKERS = (
     "change-me",
@@ -47,6 +49,12 @@ _INSECURE_SECRET_MARKERS = (
     "test-secret",
     "secret-key",
 )
+_EMAIL_ADDRESS = re.compile(r"[^\s@<>,;:\"\\()\[\]]{1,64}@[A-Za-z0-9.-]{1,250}\.[A-Za-z0-9-]{2,63}")
+
+
+def is_email_address(value: str) -> bool:
+    """Whether ``value`` can be used as an envelope address as it stands."""
+    return value.isascii() and _EMAIL_ADDRESS.fullmatch(value) is not None
 
 
 class Settings(BaseSettings):
@@ -80,6 +88,15 @@ class Settings(BaseSettings):
     metrics_enabled: bool = True
     worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
     worker_metrics_port: int = Field(default=0, ge=0, le=65535)
+    # A worker whose main loop made no progress for this long is wedged: its
+    # liveness probe fails so the orchestrator restarts it. Retrying an
+    # unavailable dependency counts as progress. Must exceed the slowest single
+    # step (one message with all its retries, one batch of a job).
+    worker_stall_seconds: int = Field(default=300, ge=30, le=86_400)
+    # After SIGTERM a consumer gets this long to finish and commit the message in
+    # flight; then it is abandoned and redelivered. Keep it below the
+    # orchestrator's grace period.
+    worker_shutdown_grace_seconds: float = Field(default=45.0, gt=0, le=3600)
 
     # SecretStr keeps the DSN (and its password) out of reprs and log output.
     # The local default has no password; set DATABASE_URL in `.env` for Docker.
@@ -263,6 +280,7 @@ class Settings(BaseSettings):
     retention_audit_events_days: int = Field(default=365, ge=0, le=36_500)
     retention_dlq_messages_days: int = Field(default=90, ge=0, le=36_500)
     retention_job_history_days: int = Field(default=30, ge=0, le=36_500)
+    retention_notifications_days: int = Field(default=90, ge=0, le=36_500)
 
     # Operational alerts. A vehicle is inactive when its newest telemetry is at
     # least this old. Route deviation compares a position with the straight
@@ -437,6 +455,50 @@ class Settings(BaseSettings):
     # resend of the same event; must exceed the Kafka delivery timeout.
     gps_ingest_dedupe_claim_seconds: int = Field(default=60, ge=5, le=3_600)
 
+    # Notifications. Events are queued in PostgreSQL with the change they
+    # describe; `python -m app.workers.notification_worker` turns them into
+    # in-app notifications and e-mails. false stops queueing (API and workers).
+    notifications_enabled: bool = True
+    notification_poll_interval_seconds: float = Field(default=2.0, gt=0, le=60)
+    notification_batch_size: int = Field(default=100, ge=1, le=1_000)
+    # An event that could not be processed for this long (worker down) is no
+    # longer news: it creates no notification, and its e-mail is not sent.
+    notification_max_age_hours: int = Field(default=24, ge=1, le=720)
+    # Attempts to turn one event into notifications before it is set aside.
+    notification_event_max_attempts: int = Field(default=5, ge=1, le=50)
+    # How often maintenance dates, licences and devices are checked.
+    notification_sweep_interval_seconds: float = Field(default=300.0, ge=10, le=86_400)
+    notification_maintenance_due_days: int = Field(default=3, ge=0, le=90)
+
+    # E-mail delivery. "disabled" queues no e-mail; "capture" writes messages to
+    # EMAIL_CAPTURE_DIR and sends nothing (development and test only); "smtp"
+    # sends through SMTP_HOST. Credentials come from the environment only.
+    email_provider: Literal["disabled", "capture", "smtp"] = "disabled"
+    email_from_address: str | None = Field(default=None, max_length=320)
+    email_from_name: str = Field(default="FleetPulse", min_length=1, max_length=100)
+    email_capture_dir: str | None = None
+    smtp_host: str | None = Field(default=None, max_length=255)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    # starttls: upgrade a plain connection (587); tls: encrypted from the start
+    # (465); none: unencrypted, refused in staging/production.
+    smtp_security: Literal["starttls", "tls", "none"] = "starttls"
+    smtp_username: str | None = Field(default=None, max_length=320)
+    smtp_password: SecretStr | None = None
+    smtp_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    # Messages sent at the same time (one connection each).
+    email_concurrency: int = Field(default=4, ge=1, le=50)
+    email_max_attempts: int = Field(default=12, ge=1, le=50)
+    email_retry_backoff_seconds: float = Field(default=30.0, gt=0, le=3_600)
+    email_retry_backoff_max_seconds: float = Field(default=3_600.0, gt=0, le=86_400)
+    # A delivery whose worker died is taken over after this long.
+    email_lease_seconds: int = Field(default=120, ge=10, le=3_600)
+    # Per recipient; the excess stays in the inbox and is not e-mailed.
+    email_max_per_recipient_per_hour: int = Field(default=30, ge=1, le=10_000)
+    # Invitations one organization may have e-mailed in 24 hours.
+    email_max_invitations_per_day: int = Field(default=100, ge=1, le=100_000)
+    # Shown in e-mails as the place to sign in; never carries a token.
+    app_public_url: str | None = Field(default=None, max_length=500)
+
     # Degraded mode for the shared (Redis) rate limits. When Redis is
     # unavailable each API process enforces a local budget equal to the
     # configured limit divided by this number, so the fleet-wide total stays
@@ -539,6 +601,7 @@ class Settings(BaseSettings):
                 "ALERT_INACTIVITY_THRESHOLD_SECONDS"
             )
         self._validate_intelligence()
+        self._validate_email()
         if self.monitor_vehicle_ids and self.alert_monitor_fleet_scope:
             raise ValueError(
                 "ALERT_MONITOR_VEHICLE_IDS and ALERT_MONITOR_FLEET_SCOPE are mutually exclusive"
@@ -623,6 +686,47 @@ class Settings(BaseSettings):
         except ValueError as exc:
             raise ValueError(f"invalid INTELLIGENCE_* settings: {exc}") from exc
 
+    def _validate_email(self) -> None:
+        deployed = self.app_env in ("staging", "production")
+        if (self.smtp_username is None) != (self.smtp_password is None):
+            raise ValueError("SMTP_USERNAME and SMTP_PASSWORD must be configured together")
+        if self.email_retry_backoff_max_seconds < self.email_retry_backoff_seconds:
+            raise ValueError(
+                "EMAIL_RETRY_BACKOFF_MAX_SECONDS must not be shorter than "
+                "EMAIL_RETRY_BACKOFF_SECONDS"
+            )
+        if self.email_lease_seconds <= 2 * self.smtp_timeout_seconds:
+            raise ValueError(
+                "EMAIL_LEASE_SECONDS must exceed twice SMTP_TIMEOUT_SECONDS: a lease that "
+                "expires while a message is being sent would send it twice"
+            )
+        if self.app_public_url is not None and not self.app_public_url.startswith(
+            ("https://",) if deployed else ("http://", "https://")
+        ):
+            raise ValueError("APP_PUBLIC_URL must be an https URL (http only in development)")
+        if self.email_provider == "disabled":
+            return
+        if self.email_from_address is None or not is_email_address(self.email_from_address):
+            raise ValueError(
+                f"EMAIL_PROVIDER={self.email_provider} needs a valid EMAIL_FROM_ADDRESS"
+            )
+        if self.email_provider == "capture":
+            if deployed:
+                raise ValueError(
+                    "EMAIL_PROVIDER=capture sends nothing and stores messages in plain text: "
+                    "it is refused in staging/production"
+                )
+            if not self.email_capture_dir:
+                raise ValueError("EMAIL_PROVIDER=capture needs EMAIL_CAPTURE_DIR")
+            return
+        if self.smtp_host is None:
+            raise ValueError("EMAIL_PROVIDER=smtp needs SMTP_HOST")
+        if self.smtp_security == "none" and (deployed or self.smtp_username is not None):
+            raise ValueError(
+                "SMTP_SECURITY=none sends messages and credentials unencrypted: use starttls "
+                "or tls in staging/production and whenever SMTP_USERNAME is set"
+            )
+
     def _validate_trusted_proxies(self) -> None:
         """Refuse proxy trust that would let any client choose its address."""
         for entry in self.trusted_proxy_list:
@@ -648,10 +752,16 @@ class Settings(BaseSettings):
         "kafka_ssl_certfile",
         "kafka_ssl_keyfile",
         "kafka_ssl_key_password",
+        "email_from_address",
+        "email_capture_dir",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "app_public_url",
         mode="before",
     )
     @classmethod
-    def _empty_kafka_option_is_unset(cls, value: object) -> object:
+    def _empty_option_is_unset(cls, value: object) -> object:
         # KAFKA_SASL_USERNAME= in an env file means "not configured".
         if isinstance(value, str) and not value.strip():
             return None

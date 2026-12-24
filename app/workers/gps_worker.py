@@ -46,7 +46,7 @@ from app.services.gps_consumer import (
 from app.services.gps_telemetry import GpsTelemetryService
 from app.services.live_location import LiveLocationService
 from app.services.live_location_handler import LiveLocationGpsEventHandler
-from app.workers.runtime import WorkerObservability
+from app.workers.runtime import WorkerObservability, run_until_stopped
 from app.workers.runtime import install_shutdown_handlers as _install_shutdown_handlers
 
 logger = logging.getLogger(__name__)
@@ -209,7 +209,11 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         await resources.consumer.start()
         await observability.start()
         observability.set_ready(True)
-        await resources.consumer.run(stop_event)
+        await run_until_stopped(
+            resources.consumer.run(stop_event, on_health=observability.set_ready),
+            stop_event,
+            grace_seconds=settings.worker_shutdown_grace_seconds,
+        )
     except DatabaseUnavailableError as exc:
         logger.error(
             "GPS worker cannot start because PostgreSQL is unavailable (%s); "

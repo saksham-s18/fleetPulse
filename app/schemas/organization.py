@@ -203,15 +203,30 @@ class MemberRead(BaseModel):
         )
 
 
+SendEmail = Annotated[
+    bool,
+    Field(
+        description="Also e-mail the invitation to this address, with a code of its own. The "
+        "token in the response works either way. Refused when the deployment sends no e-mail."
+    ),
+]
+
+
 class InvitationCreate(RequestModel):
     email: Email
     role: OrganizationRole
+    send_email: SendEmail = False
 
     _invitee = field_validator("email", mode="before")(_email)
 
 
+class InvitationResend(RequestModel):
+    send_email: SendEmail = False
+
+
 class OwnerInvitationCreate(RequestModel):
     email: Email
+    send_email: SendEmail = False
 
     _invitee = field_validator("email", mode="before")(_email)
 
@@ -245,6 +260,8 @@ class InvitationIssued(InvitationRead):
     """Returned once, to the inviter. The token cannot be retrieved again."""
 
     token: str
+    #: An e-mail was queued as well; follow it in ``/notification-deliveries``.
+    email_queued: bool = False
 
 
 class InvitationToken(RequestModel):
@@ -270,6 +287,7 @@ class InvitationPreview(BaseModel):
 
 class PlatformOrganizationCreate(OrganizationProfile):
     owner_email: Email
+    send_email: SendEmail = False
 
     _owner = field_validator("owner_email", mode="before")(_email)
 

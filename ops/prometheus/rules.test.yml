@@ -1,0 +1,206 @@
+# promtool test rules ops/prometheus/rules.test.yml
+#
+# Each new alert must fire for its condition and stay quiet next to it. The
+# join and "accepted nothing" expressions are the ones that are easy to get
+# wrong without anyone noticing.
+rule_files: [rules.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a worker is stalled only past its own limit
+    interval: 1m
+    input_series:
+      # Both hearts stop at time 0; only the limits differ.
+      - series: fleetpulse_worker_heartbeat_timestamp_seconds{job="a", instance="1", worker="gps"}
+        values: "0x20"
+      - series: fleetpulse_worker_stall_limit_seconds{job="a", instance="1", worker="gps"}
+        values: "300x20"
+      - series: fleetpulse_worker_heartbeat_timestamp_seconds{job="b", instance="1", worker="retention"}
+        values: "0x20"
+      - series: fleetpulse_worker_stall_limit_seconds{job="b", instance="1", worker="retention"}
+        values: "3600x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FleetPulseWorkerStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: FleetPulseWorkerStalled
+        exp_alerts:
+          - exp_labels: { severity: critical, job: a, instance: "1", worker: gps }
+            exp_annotations:
+              summary: "The gps worker is running but makes no progress"
+              description: "Its main loop passed the stall limit; liveness fails, so an orchestrator restarts it. See docs/runbooks.md (Runbook: Worker stalled)."
+
+  - name: a crash loop, not a single deployment restart
+    interval: 1m
+    input_series:
+      - series: fleetpulse_worker_start_timestamp_seconds{job="a", worker="gps"}
+        values: "1 1 2 2 3 3 4 4 4"
+      - series: fleetpulse_worker_start_timestamp_seconds{job="b", worker="evaluation"}
+        values: "1 1 1 1 2 2 2 2 2"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FleetPulseWorkerRestarting
+        exp_alerts:
+          - exp_labels: { severity: warning, job: a, worker: gps }
+            exp_annotations:
+              summary: "The gps worker restarted more than twice in 15 minutes"
+              description: "It is probably in a crash loop. See docs/runbooks.md (Runbook: Worker crash or crash loop)."
+
+  - name: dependencies are told apart
+    interval: 1m
+    input_series:
+      - series: fleetpulse_dependency_up{dependency="database", instance="1"}
+        values: "1 0x10"
+      - series: fleetpulse_dependency_up{dependency="database", instance="2"}
+        values: "1x11"
+      - series: fleetpulse_dependency_up{dependency="redis", instance="1"}
+        values: "1x11"
+      - series: fleetpulse_kafka_connected{consumer="gps"}
+        values: "1 0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FleetPulsePostgresUnreachable
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "An API process cannot reach PostgreSQL"
+              description: "Almost every request fails with 503. See docs/runbooks.md (Runbook: PostgreSQL unavailable)."
+      - eval_time: 10m
+        alertname: FleetPulseRedisUnreachable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: FleetPulseKafkaDisconnected
+        exp_alerts:
+          - exp_labels: { severity: critical, consumer: gps }
+            exp_annotations:
+              summary: "Consumer gps cannot reach a Kafka broker"
+              description: "Nothing is consumed; offsets stay where they are. See docs/runbooks.md (Runbook: Kafka unavailable)."
+
+  - name: a full connection pool
+    interval: 1m
+    input_series:
+      - series: fleetpulse_db_pool_connections{job="a", instance="1", component="api", state="in_use"}
+        values: "10x10"
+      - series: fleetpulse_db_pool_connections{job="a", instance="1", component="api", state="capacity"}
+        values: "10x10"
+      - series: fleetpulse_db_pool_connections{job="a", instance="2", component="api", state="in_use"}
+        values: "5x10"
+      - series: fleetpulse_db_pool_connections{job="a", instance="2", component="api", state="capacity"}
+        values: "10x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FleetPulseDatabasePoolExhausted
+        exp_alerts:
+          - exp_labels: { severity: warning, job: a, instance: "1", component: api }
+            exp_annotations:
+              summary: "api on 1 uses more than 90% of its database connections"
+              description: "Requests start to queue for a connection. See docs/runbooks.md (Runbook: Database errors or exhausted connection pool)."
+
+  - name: a provider that accepts nothing, although no accepted series exists yet
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}
+        values: "0+2x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FleetPulseEmailProviderFailing
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "The e-mail provider accepts nothing"
+              description: "Messages stay queued and are retried; in-app notifications are not affected. See docs/runbooks.md (Runbook: E-mail delivery failing)."
+
+  - name: a few deferred messages next to accepted ones
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}
+        values: "0+2x30"
+      - series: fleetpulse_notification_deliveries_total{channel="email", outcome="accepted"}
+        values: "0+1x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FleetPulseEmailProviderFailing
+        exp_alerts: []
+
+  - name: notification backlog, set-aside events and a forged owner
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_oldest_pending_seconds{stage="event", instance="1"}
+        values: "0+60x20"
+      - series: fleetpulse_notification_oldest_pending_seconds{stage="delivery", instance="1"}
+        values: "10x20"
+      - series: fleetpulse_notification_queue{stage="event", state="dead", instance="1"}
+        values: "2x20"
+      - series: fleetpulse_notification_events_total{outcome="ownership_mismatch"}
+        values: "0x5 1x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FleetPulseNotificationEventsWaiting
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Fleet events wait more than five minutes for their notifications"
+              description: "The dispatcher is stopped, failing or overloaded. See docs/runbooks.md (Runbook: Notifications delayed)."
+      - eval_time: 20m
+        alertname: FleetPulseEmailQueueStuck
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FleetPulseNotificationEventsSetAside
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "2 fleet events could not be turned into notifications"
+              description: "They used all their attempts and wait for an operator. See docs/runbooks.md (Runbook: Notification events set aside)."
+      - eval_time: 10m
+        alertname: FleetPulseNotificationOwnershipMismatch
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "An event named an organization that does not own its vehicle, shipment or driver"
+              description: "It was refused and nobody was notified. Treat it as a possible tenant isolation incident. See docs/runbooks.md (Runbook: Notification events set aside)."
+
+  - name: events are queued and no notification worker runs
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_events_queued_total{job="workers", instance="evaluation"}
+        values: "0+1x40"
+      # The worker is removed after ten minutes; its series end.
+      - series: fleetpulse_worker_up{job="workers", instance="notification", worker="notification"}
+        values: "1x10 _x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FleetPulseNotificationWorkerMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: FleetPulseNotificationWorkerMissing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Fleet events are queued, but no notification worker is running"
+              description: "Nobody is told about them. See docs/runbooks.md (Runbook: Notifications delayed)."
+
+  - name: no notification worker, and nothing for it to do
+    interval: 1m
+    input_series:
+      - series: fleetpulse_notification_events_queued_total{job="workers", instance="evaluation"}
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: FleetPulseNotificationWorkerMissing
+        exp_alerts: []
+
+  - name: one message in a quiet organization meets a provider that is down
+    interval: 1m
+    input_series:
+      # Attempts at 0, 0.5, 1.5, 3.5 and 7.5 minutes, then ever more rarely.
+      - series: fleetpulse_notification_deliveries_total{channel="email", outcome="retry"}
+        values: "0 2 3 3 4 4 4 4 5x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FleetPulseEmailProviderFailing
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "The e-mail provider accepts nothing"
+              description: "Messages stay queued and are retried; in-app notifications are not affected. See docs/runbooks.md (Runbook: E-mail delivery failing)."

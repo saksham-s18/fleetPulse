@@ -1,7 +1,10 @@
 """Organization invitations: issue, resend, revoke, preview and accept.
 
-FleetPulse does not send e-mail. The token is returned once to the inviter,
-who delivers it. Holding the token is what proves the right to join, so:
+The token is returned once to the inviter, who delivers it. With ``send_email``
+FleetPulse also mails the invitee a second token: the worker that sends the
+message creates it (:mod:`app.services.notifications.delivery`), so no token is
+ever stored or queued, only digests are. Both tokens open the same invitation and
+end with it. Holding a token is what proves the right to join, so:
 
 - an address that already has an account can only be joined by that signed-in
   account; a token never sets the password of an existing account;
@@ -15,6 +18,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.exceptions import AuthorizationError, ConflictError, NotFoundError
 from app.models.enums import InvitationStatus, MembershipStatus, OrganizationStatus
 from app.models.organization import (
@@ -46,6 +50,7 @@ from app.security.permissions import OrganizationRole, can_manage_role
 from app.security.principal import Principal
 from app.services.audit import AuditAction, AuditService
 from app.services.auth import AuthService
+from app.services.notifications.outbox_admin import queue_invitation_email
 from app.services.organizations import current_role, new_organization, settings_of
 from app.services.pagination import build_page
 from app.services.tenant_resolution import ORGANIZATION_NOT_FOUND
@@ -68,8 +73,9 @@ def _now() -> datetime:
 
 
 class InvitationService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, settings: Settings) -> None:
         self._session = session
+        self._settings = settings
         self._organizations = OrganizationRepository(session)
         self._members = MembershipRepository(session)
         self._invitations = InvitationRepository(session)
@@ -86,20 +92,27 @@ class InvitationService:
         principal: Principal,
         *,
         invitation_id: UUID | None = None,
+        send_email: bool = False,
     ) -> InvitationIssued:
         organization = await self._lock(organization_id)
         actor = await current_role(self._members, organization_id, principal)
         if not can_manage_role(actor, role):
             raise AuthorizationError(f"Your role may not invite a member as {role.value}.")
-        issued = await self._issue(organization, email, role, invitation_id=invitation_id)
+        issued = await self._issue(
+            organization, email, role, invitation_id=invitation_id, send_email=send_email
+        )
         await commit_session(self._session)
         return issued
 
-    async def create_owner_invitation(self, organization_id: UUID, email: str) -> InvitationIssued:
+    async def create_owner_invitation(
+        self, organization_id: UUID, email: str, *, send_email: bool = False
+    ) -> InvitationIssued:
         """Platform operation: replace a lost or unanswered owner invitation."""
         organization = await self._lock(organization_id)
         await self._invitations.revoke_pending(organization_id, _now(), role=OrganizationRole.OWNER)
-        issued = await self._issue(organization, email, OrganizationRole.OWNER)
+        issued = await self._issue(
+            organization, email, OrganizationRole.OWNER, send_email=send_email
+        )
         await commit_session(self._session)
         return issued
 
@@ -116,7 +129,9 @@ class InvitationService:
             details={"name": organization.name, "slug": organization.slug},
             organization_id=organization.id,
         )
-        issued = await self._issue(organization, data.owner_email, OrganizationRole.OWNER)
+        issued = await self._issue(
+            organization, data.owner_email, OrganizationRole.OWNER, send_email=data.send_email
+        )
         await commit_session(self._session)
         await self._session.refresh(organization)
         return PlatformOrganizationCreated(
@@ -124,17 +139,25 @@ class InvitationService:
         )
 
     async def resend(
-        self, organization_id: UUID, invitation_id: UUID, principal: Principal
+        self,
+        organization_id: UUID,
+        invitation_id: UUID,
+        principal: Principal,
+        *,
+        send_email: bool = False,
     ) -> InvitationIssued:
-        """Replace the token and restart the lifetime; the old token stops working."""
+        """Replace the token and restart the lifetime; the old tokens stop working."""
         organization, invitation = await self._manage(organization_id, invitation_id, principal)
         now = _now()
         token = new_invitation_token()
         invitation.token_hash = _digest(token)
+        invitation.email_token_hash = None
         invitation.expires_at = now + self._lifetime(organization)
-        self._record(AuditAction.INVITATION_RESEND, invitation)
+        self._record(AuditAction.INVITATION_RESEND, invitation, email_queued=send_email)
+        if send_email:
+            await queue_invitation_email(self._session, self._settings, invitation)
         await commit_session(self._session)
-        return _issued(invitation, token, now)
+        return _issued(invitation, token, now, email_queued=send_email)
 
     async def revoke(
         self, organization_id: UUID, invitation_id: UUID, principal: Principal
@@ -289,6 +312,7 @@ class InvitationService:
         role: OrganizationRole,
         *,
         invitation_id: UUID | None = None,
+        send_email: bool = False,
     ) -> InvitationIssued:
         now = _now()
         user = await self._users.get_by_email(email)
@@ -314,16 +338,24 @@ class InvitationService:
             expires_at=now + self._lifetime(organization),
         )
         self._invitations.add(invitation)
-        self._record(AuditAction.INVITATION_CREATE, invitation)
+        self._record(AuditAction.INVITATION_CREATE, invitation, email_queued=send_email)
         await flush_session(self._session)
-        return _issued(invitation, token, now)
+        if send_email:
+            await queue_invitation_email(self._session, self._settings, invitation)
+        return _issued(invitation, token, now, email_queued=send_email)
 
-    def _record(self, action: str, invitation: OrganizationInvitation) -> None:
+    def _record(
+        self, action: str, invitation: OrganizationInvitation, *, email_queued: bool = False
+    ) -> None:
         self._audit.record(
             action,
             resource_type="invitation",
             resource_id=invitation.id,
-            details={"email": invitation.email, "role": invitation.role.value},
+            details={
+                "email": invitation.email,
+                "role": invitation.role.value,
+                **({"email_queued": True} if email_queued else {}),
+            },
             organization_id=invitation.organization_id,
         )
 
@@ -334,5 +366,11 @@ def _digest(token: str) -> str:
     return digest
 
 
-def _issued(invitation: OrganizationInvitation, token: str, now: datetime) -> InvitationIssued:
-    return InvitationIssued(**InvitationRead.build(invitation, now).model_dump(), token=token)
+def _issued(
+    invitation: OrganizationInvitation, token: str, now: datetime, *, email_queued: bool
+) -> InvitationIssued:
+    return InvitationIssued(
+        **InvitationRead.build(invitation, now).model_dump(),
+        token=token,
+        email_queued=email_queued,
+    )

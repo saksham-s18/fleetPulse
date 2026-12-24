@@ -52,7 +52,11 @@ from app.services.intelligence.config import IntelligenceConfig
 from app.services.intelligence.engine import IntelligenceEngine
 from app.services.route_deviation import RouteDeviationConfig, RouteDeviationEvaluator
 from app.services.shipment_association import ShipmentAssociationGuard
-from app.workers.runtime import WorkerObservability, install_shutdown_handlers
+from app.workers.runtime import (
+    WorkerObservability,
+    install_shutdown_handlers,
+    run_until_stopped,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +184,11 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         await resources.consumer.start()
         await observability.start()
         observability.set_ready(True)
-        await resources.consumer.run(stop_event)
+        await run_until_stopped(
+            resources.consumer.run(stop_event, on_health=observability.set_ready),
+            stop_event,
+            grace_seconds=settings.worker_shutdown_grace_seconds,
+        )
     except DatabaseUnavailableError as exc:
         logger.error(
             "Evaluation worker cannot start because PostgreSQL is unavailable (%s); "

@@ -53,6 +53,7 @@ from app.observability.metrics import (
     MONITOR_CYCLES,
 )
 from app.repositories.alert import AlertRepository, NewAlert
+from app.services.intelligence.events import EventType, VehicleInactive, record_event
 
 logger = logging.getLogger(__name__)
 
@@ -202,21 +203,21 @@ class InactivityMonitor:
                     result.inactive_vehicles += 1
                     last_seen: datetime = row.last_seen_at
                     silent_for = (datetime.now(UTC) - last_seen).total_seconds()
+                    episode = f"inactive:{row.vehicle_id}:{int(last_seen.timestamp() * 1000)}"
+                    noticed_at = last_seen + timedelta(seconds=self._threshold)
                     created = await alerts.create_if_absent(
                         NewAlert(
                             type=AlertType.VEHICLE_INACTIVE,
                             severity=AlertSeverity.WARNING,
                             vehicle_id=row.vehicle_id,
                             shipment_id=row.shipment_id,
-                            dedupe_key=(
-                                f"inactive:{row.vehicle_id}:{int(last_seen.timestamp() * 1000)}"
-                            ),
+                            dedupe_key=episode,
                             title="Vehicle stopped reporting",
                             message=(
                                 f"No GPS data from vehicle {row.vehicle_id} since "
                                 f"{last_seen.isoformat()} (threshold {self._threshold} s)."
                             ),
-                            occurred_at=last_seen + timedelta(seconds=self._threshold),
+                            occurred_at=noticed_at,
                             details={
                                 "last_seen_at": last_seen.isoformat(),
                                 "last_recorded_at": row.last_recorded_at.isoformat(),
@@ -227,6 +228,19 @@ class InactivityMonitor:
                     )
                     if created is not None:
                         created_count += 1
+                        # Same transaction: announced if and only if it is raised.
+                        await record_event(
+                            session,
+                            event_type=EventType.VEHICLE_INACTIVE,
+                            dedupe_key=episode,
+                            occurred_at=noticed_at,
+                            payload=VehicleInactive(
+                                last_seen_at=last_seen, threshold_seconds=self._threshold
+                            ),
+                            vehicle_id=row.vehicle_id,
+                            shipment_id=row.shipment_id,
+                            correlation_id=f"alert:{created}",
+                        )
                         if len(result.would_alert) < SAMPLE_LIMIT:
                             result.would_alert.append(row.vehicle_id)
                 await self._finish_transaction(session)

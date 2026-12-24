@@ -69,6 +69,8 @@ JOBS = RetentionPolicyName.REPLAY_JOBS
 RUNS = RetentionPolicyName.RETENTION_RUNS
 
 TABLES = (
+    "notification_deliveries",
+    "notifications",
     "gps_telemetry_archive",
     "gps_telemetry",
     "alert_transitions",
@@ -509,6 +511,47 @@ async def test_cutoff_is_absolute_whatever_the_offset_or_session_time_zone(db: D
     assert await db.count("gps_telemetry", "event_id = :id", id=older_id) == 0
     assert await db.count("gps_telemetry", "event_id = :id", id=younger_id) == 1
     assert (await _read(db, run_id)).status is RetentionRunStatus.SUCCEEDED
+
+
+async def test_notifications_policy_keeps_recent_ones_and_queued_email(db: Db) -> None:
+    settings = db.settings(retention_notifications_days=30)
+    user = uuid4()
+    await db.sql(
+        "INSERT INTO users (id, email, password_hash) VALUES (:id, :email, 'x')",
+        id=user,
+        email=f"{user}@example.test",
+    )
+
+    async def notification(age: str, delivery: str | None = None) -> UUID:
+        identifier = uuid4()
+        await db.sql(
+            "INSERT INTO notifications (id, user_id, event_id, event_type, category, severity, "
+            "title, body, occurred_at, created_at) VALUES (:id, :user, :event, 'x', 'shipment', "
+            "'info', 't', 'b', now(), now() - CAST(CAST(:age AS text) AS interval))",
+            id=identifier,
+            user=user,
+            event=uuid4(),
+            age=age,
+        )
+        if delivery is not None:
+            await db.sql(
+                "INSERT INTO notification_deliveries (id, notification_id, channel, status, "
+                "accepted_at) VALUES (:id, :notification, 'email', CAST(:status AS varchar), "
+                "CASE WHEN CAST(:status AS varchar) = 'accepted' THEN now() END)",
+                id=uuid4(),
+                notification=identifier,
+                status=delivery,
+            )
+        return identifier
+
+    old, sent = await notification("31 days"), await notification("31 days", "accepted")
+    queued, young = await notification("31 days", "pending"), await notification("29 days")
+    run_id = await _request(db, settings, policies=[RetentionPolicyName.NOTIFICATIONS])
+    await _drain(_runner(db, settings))
+    row = _policy(await _read(db, run_id), RetentionPolicyName.NOTIFICATIONS)
+    assert (row.deleted, row.cascaded) == (2, 1)
+    left = set(await db.scalar("SELECT array_agg(id) FROM notifications"))
+    assert left == {queued, young} and not left & {old, sent}
 
 
 async def test_alerts_audit_dlq_jobs_and_run_history_policies(db: Db) -> None:
