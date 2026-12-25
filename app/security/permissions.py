@@ -84,6 +84,11 @@ class Permission(StrEnum):
     MEMBER_MANAGE = "member:manage"
     #: One's own notifications and preferences.
     NOTIFICATION_READ = "notification:read"
+    #: Aggregated figures and CSV exports; each report also needs the read
+    #: permission of what it is about.
+    ANALYTICS_READ = "analytics:read"
+    #: Create, change and delete scheduled reports.
+    REPORT_MANAGE = "report:manage"
     #: Create, list, suspend and reactivate organizations of this deployment.
     PLATFORM_ORGANIZATIONS = "platform:organizations"
 
@@ -102,6 +107,7 @@ VIEWER_PERMISSIONS: frozenset[Permission] = frozenset(
         Permission.DEVICE_READ,
         Permission.ORGANIZATION_READ,
         Permission.NOTIFICATION_READ,
+        Permission.ANALYTICS_READ,
     }
 )
 
@@ -130,6 +136,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         Permission.RETENTION_EXECUTE,
         Permission.DEVICE_WRITE,
         Permission.DRIVER_AVAILABILITY_WRITE,
+        Permission.REPORT_MANAGE,
         # In the default organization a fleet_admin acts as an owner.
         Permission.ORGANIZATION_UPDATE,
         Permission.ORGANIZATION_OWN,
@@ -183,6 +190,7 @@ _FLEET_MANAGER = _DISPATCHER | {
     Permission.DEVICE_CREDENTIAL_READ,
     Permission.DEVICE_CREDENTIAL_MANAGE,
     Permission.MEMBER_READ,
+    Permission.REPORT_MANAGE,
 }
 _ADMIN = _FLEET_MANAGER | {
     Permission.ORGANIZATION_UPDATE,

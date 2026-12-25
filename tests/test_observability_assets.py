@@ -150,6 +150,13 @@ def test_alerts_on_a_first_occurrence_watch_counters_that_start_at_zero() -> Non
     assert len(checked) >= 7, checked
 
 
+def test_every_kind_of_report_has_a_counter_that_starts_at_zero() -> None:
+    from app.models.enums import ReportKind
+    from app.observability.metrics import REPORT_NAMES
+
+    assert set(REPORT_NAMES) == {kind.value for kind in ReportKind}
+
+
 def test_every_alert_leads_to_a_runbook_that_exists() -> None:
     rules = load_yaml(OPS / "prometheus" / "rules.yml")
     text = (ROOT / "docs" / "runbooks.md").read_text(encoding="utf-8")
@@ -280,6 +287,7 @@ def _emitted_label_values() -> dict[tuple[str, str], set[str]]:
         DelayStatus,
         DeliveryStatus,
         NotificationChannel,
+        ReportKind,
     )
     from app.observability.dependencies import DependencyName
     from app.services.gps_consumer import GpsConsumeOutcome
@@ -321,6 +329,17 @@ def _emitted_label_values() -> dict[tuple[str, str], set[str]]:
             s.value for s in DeliveryStatus if s not in (DeliveryStatus.PENDING, "sending")
         }
         | {"retry"},
+        ("fleetpulse_analytics_query_seconds_count", "outcome"): {"ok", "timeout", "busy", "error"},
+        ("fleetpulse_analytics_cache_total", "outcome"): {"hit", "miss", "error"},
+        ("fleetpulse_analytics_exports_total", "outcome"): {"ok", "too_large", "error"},
+        ("fleetpulse_report_runs_total", "report"): {kind.value for kind in ReportKind},
+        ("fleetpulse_report_runs_total", "outcome"): {
+            "succeeded",
+            "retry",
+            "failed",
+            "skipped",
+            "lost",
+        },
         ("fleetpulse_notification_queue", "stage"): {"event", "delivery"},
         ("fleetpulse_notification_queue", "state"): {"pending", "sending", "failed", "dead"},
         ("fleetpulse_notification_oldest_pending_seconds", "stage"): {"event", "delivery"},

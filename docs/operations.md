@@ -152,25 +152,32 @@ events are stored but never overwrite a newer state.
    only add, and the new columns have defaults that suit the old code.
 4. Watch the dashboard until consumer lag is back to normal.
 
-*This release* adds revision `a4d9c1e7b256` and one new process, the notification
+*This release* adds revision `b7e2f4a90c13` and no new process. The migration reads
+`shipments` to build two indexes and blocks writes to it meanwhile; its head describes
+how to avoid that on a large table. Status changes made through old pods during the
+upgrade are missing from the status history
+([`analytics.md`](analytics.md#migration-and-deployment)). Scheduled reports are
+produced by the notification worker and exist only where somebody creates them.
+
+*Coming from a release before M9*, revision `a4d9c1e7b256` also adds the notification
 worker. Events recorded before the upgrade, or by old pods during it, notify
 nobody. If you do not deploy the worker, set `NOTIFICATIONS_ENABLED=false`.
-E-mail stays off until `EMAIL_PROVIDER` is set. The migration reads
+E-mail stays off until `EMAIL_PROVIDER` is set. That migration reads
 `intelligence_events` once to build an index and blocks writes to it meanwhile; the
 head of the migration file describes how to avoid that on a large table.
 
 **Rollback.** Roll back the *application* only and leave the schema: the previous
 release works with the new columns and tables. (Checked for this release: the
-previous release passes 139 of its own integration tests, covering tenancy,
-organizations, intelligence, silent vehicles and retention, on the new schema.)
+previous release passes 238 of its own integration tests, covering tenancy,
+organizations, intelligence, notifications and retention, on the new schema.)
 
 ```bash
 helm rollback fleetpulse <revision> --wait
 ```
 
-Rolling back the schema (`alembic downgrade f2b6d8e04a31`) is needed only to remove
-the feature for good. It refuses, changing nothing, while notifications,
-deliveries, preferences or their retention history exist, because the older schema
+Rolling back the schema (`alembic downgrade a4d9c1e7b256`) is needed only to remove
+the feature for good. It refuses, changing nothing, while recorded status changes,
+report schedules or notifications about reports exist, because the older schema
 cannot hold them. Never downgrade without a fresh backup.
 
 ## Production configuration checklist

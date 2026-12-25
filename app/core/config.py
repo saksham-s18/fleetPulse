@@ -499,6 +499,31 @@ class Settings(BaseSettings):
     # Shown in e-mails as the place to sign in; never carries a token.
     app_public_url: str | None = Field(default=None, max_length=500)
 
+    # Analytics. Every report covers at most this many days.
+    analytics_max_range_days: int = Field(default=366, ge=1, le=1_100)
+    # One analytics statement; replaces API_DB_STATEMENT_TIMEOUT_MS for these
+    # queries. Over it the request is answered with 503 ``database_timeout``.
+    analytics_statement_timeout_ms: int = Field(default=10_000, ge=100, le=600_000)
+    # Reports computed at the same time in one API process. The others wait
+    # without a database connection, so analytics never starves the rest.
+    analytics_max_concurrent: int = Field(default=3, ge=1, le=50)
+    analytics_queue_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    # How long an answer is reused (Redis, per organization). 0 disables it.
+    analytics_cache_ttl_seconds: int = Field(default=60, ge=0, le=3_600)
+    # Drivers and routes with fewer measured deliveries get counts but no rate.
+    analytics_min_sample_size: int = Field(default=5, ge=1, le=1_000)
+    # A larger export is refused, never cut off.
+    analytics_export_max_rows: int = Field(default=50_000, ge=1, le=500_000)
+
+    # Scheduled reports, produced by the notification worker.
+    report_max_schedules_per_organization: int = Field(default=20, ge=1, le=1_000)
+    report_max_attempts: int = Field(default=5, ge=1, le=50)
+    report_retry_backoff_seconds: float = Field(default=60.0, gt=0, le=3_600)
+    # A report whose worker died is taken over after this long.
+    report_lease_seconds: int = Field(default=300, ge=10, le=3_600)
+    # Finished reports are deleted with their files after this many days.
+    report_retention_days: int = Field(default=90, ge=1, le=3_650)
+
     # Degraded mode for the shared (Redis) rate limits. When Redis is
     # unavailable each API process enforces a local budget equal to the
     # configured limit divided by this number, so the fleet-wide total stays

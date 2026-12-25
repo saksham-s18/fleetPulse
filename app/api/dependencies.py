@@ -14,8 +14,12 @@ from app.infrastructure.kafka_dlq import KafkaDlqPayloadReader
 from app.repositories.live_location import LiveLocationRepository
 from app.repositories.vehicle import VehicleRepository
 from app.security.rate_limit import FailureLimiter, RequestLimiter
-from app.security.tenancy import DEFAULT_ORGANIZATION_ID
+from app.security.tenancy import DEFAULT_ORGANIZATION_ID, NO_ORGANIZATION_ID
 from app.services.alert import AlertService
+from app.services.analytics.cache import AnalyticsCache
+from app.services.analytics.exports import ReportExporter
+from app.services.analytics.schedules import ReportScheduleService
+from app.services.analytics.service import AnalyticsService
 from app.services.assignment import AssignmentService
 from app.services.audit import AuditService
 from app.services.auth import AuthService
@@ -134,6 +138,26 @@ def get_notification_inbox(
     principal: CurrentPrincipalDep,
 ) -> NotificationInbox:
     return NotificationInbox(session, settings, principal)
+
+
+def get_analytics_service(
+    request: Request,
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    principal: CurrentPrincipalDep,
+) -> AnalyticsService:
+    """Bound to the caller's organization; there is no way to name another one."""
+    return AnalyticsService(
+        session,
+        settings,
+        principal.organization_id or NO_ORGANIZATION_ID,
+        cache=AnalyticsCache(
+            request.app.state.shared_redis(),
+            prefix=settings.redis_key_prefix,
+            ttl_seconds=settings.analytics_cache_ttl_seconds,
+        ),
+        gate=request.app.state.analytics_gate,
+    )
 
 
 def get_delivery_administration(session: SessionDep) -> DeliveryAdministration:
@@ -317,6 +341,33 @@ DeviceServiceDep = Annotated[DeviceService, Depends(get_device_service)]
 DriverPairingServiceDep = Annotated[DriverPairingService, Depends(get_driver_pairing_service)]
 MaintenanceServiceDep = Annotated[MaintenanceService, Depends(get_maintenance_service)]
 FleetOverviewServiceDep = Annotated[FleetOverviewService, Depends(get_fleet_overview_service)]
+AnalyticsServiceDep = Annotated[AnalyticsService, Depends(get_analytics_service)]
+
+
+def get_report_exporter(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    analytics: AnalyticsServiceDep,
+) -> ReportExporter:
+    return ReportExporter(session, settings, analytics)
+
+
+def get_report_schedule_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    principal: CurrentPrincipalDep,
+) -> ReportScheduleService:
+    return ReportScheduleService(
+        session,
+        settings,
+        principal.organization_id or NO_ORGANIZATION_ID,
+        principal.user_id,
+        principal.permissions,
+    )
+
+
+ReportExporterDep = Annotated[ReportExporter, Depends(get_report_exporter)]
+ReportScheduleServiceDep = Annotated[ReportScheduleService, Depends(get_report_schedule_service)]
 DriverServiceDep = Annotated[DriverService, Depends(get_driver_service)]
 ShipmentServiceDep = Annotated[ShipmentService, Depends(get_shipment_service)]
 AssignmentServiceDep = Annotated[AssignmentService, Depends(get_assignment_service)]

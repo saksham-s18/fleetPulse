@@ -47,6 +47,9 @@ CATEGORIES: dict[NotificationCategory, CategoryRule] = {
     NotificationCategory.SECURITY: CategoryRule(
         Permission.DEVICE_CREDENTIAL_READ, _FLEET | FALLBACK_AUDIENCE
     ),
+    # Only the chosen recipients of a scheduled report are told, whatever their
+    # role (see ``ReportRunner``); a preference of theirs still decides.
+    NotificationCategory.REPORT: CategoryRule(Permission.ANALYTICS_READ, _FLEET),
 }
 
 

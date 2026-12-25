@@ -683,6 +683,8 @@ PROBES: dict[Permission, tuple[str, str, Any]] = {
         "/organizations/{org}/ownership-transfer",
         {"membership_id": "{id}"},
     ),
+    Permission.ANALYTICS_READ: ("GET", "/analytics/fleet", None),
+    Permission.REPORT_MANAGE: ("PATCH", "/analytics/report-schedules/{id}", {"name": "X"}),
     Permission.USER_READ: ("GET", "/users", None),
     Permission.USER_MANAGE: ("PATCH", "/users/{id}", {"is_active": False}),
     Permission.DLQ_READ: ("GET", "/dlq/messages", None),

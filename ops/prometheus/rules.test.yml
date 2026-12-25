@@ -204,3 +204,51 @@ tests:
             exp_annotations:
               summary: "The e-mail provider accepts nothing"
               description: "Messages stay queued and are retried; in-app notifications are not affected. See docs/runbooks.md (Runbook: E-mail delivery failing)."
+
+  - name: analytics time out, a report is given up and another one waits
+    interval: 1m
+    input_series:
+      - series: fleetpulse_analytics_query_seconds_count{job="fleetpulse-api", report="fleet", outcome="timeout"}
+        values: "0x10 0+1x20"
+      - series: fleetpulse_analytics_query_seconds_count{job="fleetpulse-api", report="fleet", outcome="ok"}
+        values: "0+100x30"
+      - series: fleetpulse_report_runs_total{job="workers", report="delay_analysis", outcome="failed"}
+        values: "0x10 1x20"
+      # Refused leases, retries and switched-off schedules are not failures.
+      - series: fleetpulse_report_runs_total{job="workers", report="fleet_utilization", outcome="retry"}
+        values: "0+1x30"
+      - series: fleetpulse_report_runs_total{job="workers", report="fleet_utilization", outcome="skipped"}
+        values: "0+1x30"
+      - series: fleetpulse_report_oldest_due_seconds{job="workers"}
+        values: "3000+60x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FleetPulseAnalyticsOverloaded
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: FleetPulseAnalyticsOverloaded
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Analytics questions time out or are refused"
+              description: "Fleet operations are not affected: reports have their own limits. See docs/runbooks.md (Runbook: Analytics slow or refused)."
+      - eval_time: 9m
+        alertname: FleetPulseReportsFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FleetPulseReportsFailing
+        exp_alerts:
+          - exp_labels: { severity: warning, report: delay_analysis }
+            exp_annotations:
+              summary: "A scheduled delay_analysis report was given up"
+              description: "Its recipients were told. See docs/runbooks.md (Runbook: Scheduled reports failing or late)."
+      - eval_time: 15m
+        alertname: FleetPulseReportsWaiting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: FleetPulseReportsWaiting
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "A scheduled report has been due for more than an hour"
+              description: "The report loop of the notification worker is failing or overloaded. See docs/runbooks.md (Runbook: Scheduled reports failing or late)."

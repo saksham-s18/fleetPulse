@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -39,6 +40,18 @@ class Shipment(TenantScoped, Base):
         UniqueConstraint("organization_id", "reference", name="uq_shipments_reference"),
         UniqueConstraint("organization_id", "id", name="uq_shipments_org_id"),
         Index("ix_shipments_org_created_at", "organization_id", "created_at"),
+        # Analytics: what was delivered, and what was due, in a period.
+        Index(
+            "ix_shipments_org_delivered_at",
+            "organization_id",
+            "delivered_at",
+            postgresql_where=text("delivered_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_shipments_org_deadline",
+            "organization_id",
+            text("COALESCE(latest_delivery_at, expected_delivery_at)"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

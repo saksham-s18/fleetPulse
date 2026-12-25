@@ -204,6 +204,7 @@ class NotificationCategory(StrEnum):
     MAINTENANCE = "maintenance"
     DRIVER = "driver"
     SECURITY = "security"
+    REPORT = "report"
 
 
 class NotificationChannel(StrEnum):
@@ -366,3 +367,29 @@ class InvitationStatus(StrEnum):
 def enum_values(enum_type: type[Enum]) -> list[str]:
     """Return the persisted string values for an enum type."""
     return [str(member.value) for member in enum_type]
+
+
+class ReportKind(StrEnum):
+    """An analytics report that can be exported and scheduled."""
+
+    FLEET_UTILIZATION = "fleet_utilization"
+    DRIVER_PERFORMANCE = "driver_performance"
+    SHIPMENT_DELIVERY = "shipment_delivery"
+    DELAY_ANALYSIS = "delay_analysis"
+    ROUTE_PERFORMANCE = "route_performance"
+
+
+class ReportFrequency(StrEnum):
+    """Each covers the last complete day, week (from Monday) or month."""
+
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    MONTHLY = "monthly"
+
+
+class ReportRunStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    #: Attempts used up, or it can never succeed (``last_error`` says why).
+    FAILED = "failed"

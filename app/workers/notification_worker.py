@@ -4,13 +4,14 @@ Run it with::
 
     python -m app.workers.notification_worker
 
-Three loops share the process, so that a slow e-mail provider never delays the
-inbox:
+Four loops share the process, so that neither a slow e-mail provider nor a long
+report delays the inbox:
 
 - *dispatch* turns pending events into notifications and queued e-mails;
 - *deliver* hands due e-mails to ``EMAIL_PROVIDER`` (absent when ``disabled``);
 - *maintain* looks for conditions that arise by themselves (silent devices, due
-  maintenance, expiring licences) and publishes the queue gauges.
+  maintenance, expiring licences) and publishes the queue gauges;
+- *reports* produces scheduled analytics reports, one at a time.
 
 It needs PostgreSQL only: no Kafka, no Redis. Any number may run at once: rows
 are claimed with ``SKIP LOCKED``, creation is idempotent and deliveries are
@@ -45,6 +46,7 @@ from app.infrastructure.database import (
 )
 from app.infrastructure.email import EmailProvider, email_provider
 from app.observability.metrics import observe_task
+from app.services.analytics.reports import ReportRunner
 from app.services.notifications.conditions import ConditionSweeper
 from app.services.notifications.delivery import DeliveryRunner
 from app.services.notifications.dispatcher import NotificationDispatcher, requeue_failed_events
@@ -63,6 +65,7 @@ logger = logging.getLogger(__name__)
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 ROLE = "notification"
 GAUGE_INTERVAL_SECONDS = 15.0
+REPORT_PURGE_INTERVAL_SECONDS = 3600.0
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -112,9 +115,11 @@ class NotificationWorker:
             if provider is not None
             else None
         )
+        self._reports = ReportRunner(session_factory, settings, worker_id=worker_id)
         self._loops: dict[str, Callable[[], Awaitable[bool]]] = {
             "dispatch": self._dispatch,
             "maintain": self._maintain,
+            "reports": self._report,
         }
         if self._delivery is not None:
             self._loops["deliver"] = self._deliver
@@ -124,6 +129,7 @@ class NotificationWorker:
         )
         self._next_sweep = 0.0
         self._next_gauges = 0.0
+        self._next_purge = 0.0
 
     def _sweep_should_stop(self) -> bool:
         self._health("maintain", True)  # one more organization is done
@@ -158,6 +164,15 @@ class NotificationWorker:
                 await self._sweeper.run()
         return False
 
+    async def _report(self) -> bool:
+        now = asyncio.get_running_loop().time()
+        if now >= self._next_purge:
+            # First: a purge that fails is tried again later, not before every report.
+            self._next_purge = now + REPORT_PURGE_INTERVAL_SECONDS
+            with observe_task("report_purge"):
+                await self._reports.purge()
+        return await self._reports.run_batch()
+
     async def run(self) -> None:
         """Run every loop until stopped; a failing step is retried, never fatal."""
         async with asyncio.TaskGroup() as group:
@@ -188,10 +203,12 @@ class NotificationWorker:
                 await sleep_or_stop(self._stop, self._poll)
 
     async def run_once(self) -> None:
-        """What is due now: conditions, then events, then e-mails."""
+        """What is due now: conditions, events and reports, then e-mails."""
         self._next_sweep = self._next_gauges = 0.0
         await self._maintain()
         while await self._dispatch() and not self._stop.is_set():
+            pass
+        while await self._report() and not self._stop.is_set():
             pass
         if self._delivery is not None:
             while await self._deliver() and not self._stop.is_set():
