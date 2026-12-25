@@ -553,3 +553,28 @@ def test_assignment_not_found_responses(client: TestClient) -> None:
 
     response = client.get(f"/api/v1/shipments/{uuid4()}/assignments")
     assert response.status_code == 404
+
+
+def test_shipments_can_be_found_by_part_of_their_reference(client: TestClient) -> None:
+    marker = unique("Find%Me")
+    wanted = create_shipment(client, reference=f"{marker}-A")
+    other_status = create_shipment(client, reference=f"{marker}-B")
+    create_shipment(client, reference=unique("FindXMe"))
+    client.patch(f"/api/v1/shipments/{other_status['id']}/status", json={"status": "cancelled"})
+
+    def found(**params: str) -> set[str]:
+        response = client.get("/api/v1/shipments", params=params)
+        assert response.status_code == 200, response.text
+        assert response.json()["total"] == len(response.json()["items"])
+        return {item["id"] for item in response.json()["items"]}
+
+    # Case-insensitive, and LIKE wildcards in the text are plain characters.
+    assert found(q=marker.lower()) == {wanted["id"], other_status["id"]}
+    assert found(q=f"{marker}-A") == {wanted["id"]}
+    assert found(q=marker, status="cancelled") == {other_status["id"]}
+    assert found(q=unique("absent")) == set()
+
+
+@pytest.mark.parametrize("q", ["", "x" * 65])
+def test_shipment_search_text_is_validated(client: TestClient, q: str) -> None:
+    assert client.get("/api/v1/shipments", params={"q": q}).status_code == 422

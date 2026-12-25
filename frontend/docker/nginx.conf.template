@@ -1,0 +1,57 @@
+# Filled from the environment at start: FLEETPULSE_API_URL, MAP_TILE_ORIGIN.
+
+# TLS usually ends at an ingress in front, which then says what the browser used.
+map $http_x_forwarded_proto $original_scheme {
+    default $http_x_forwarded_proto;
+    "" $scheme;
+}
+
+server {
+    listen 8080;
+    server_name _;
+    server_tokens off;
+    root /usr/share/nginx/html;
+
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    # `add_header` is inherited only by locations without one of their own, so the
+    # caching is set with `expires` and these headers are stated once.
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: ${MAP_TILE_ORIGIN}; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=()" always;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location /api/ {
+        proxy_pass ${FLEETPULSE_API_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        # The API reads the client's address from here once TRUSTED_PROXY_CIDRS names
+        # this proxy; the sign-in limits depend on it.
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $original_scheme;
+        proxy_read_timeout 90s;
+    }
+
+    # The names contain a hash of the content, so a file never changes.
+    location /assets/ {
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    # Pages are drawn in the browser: every other address is the application, which
+    # must be asked for again after a release.
+    location / {
+        expires -1;
+        try_files $uri /index.html;
+    }
+}

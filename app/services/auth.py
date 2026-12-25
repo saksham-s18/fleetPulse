@@ -322,6 +322,17 @@ class AuthService:
             refresh_expires_in=self._settings.auth_refresh_token_ttl_seconds,
         )
 
+    async def logout_session(self, refresh_token: str) -> None:
+        """Log out the user whose live session ``refresh_token`` is.
+
+        A token that is unknown, expired or already replaced ends nothing: only
+        the holder of the current one may sign the user out.
+        """
+        row = await self._refresh_tokens.get_by_hash(hash_refresh_token(refresh_token))
+        if row is None or row.revoked_at is not None or row.expires_at <= datetime.now(UTC):
+            return
+        await self.logout(row.user_id, refresh_token)
+
     async def logout(self, user_id: UUID, refresh_token: str | None) -> None:
         # Users row first, then refresh_tokens rows (see refresh()).
         user = await self._users.get(user_id, for_update=True)

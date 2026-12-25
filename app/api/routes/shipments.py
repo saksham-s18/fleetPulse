@@ -53,11 +53,16 @@ async def list_shipments(
     page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[ShipmentStatus | None, Query(alias="status")] = None,
+    q: Annotated[
+        str | None,
+        Query(min_length=1, max_length=64, description="Part of the shipment reference."),
+    ] = None,
 ) -> Page[ShipmentRead]:
     return await service.list(
         page=page,
         page_size=page_size,
         status=status_filter,
+        search=q,
     )
 
 

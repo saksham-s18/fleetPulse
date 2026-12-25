@@ -1,9 +1,14 @@
 """Authentication request and response schemas."""
 
+from uuid import UUID
+
 from pydantic import BaseModel, Field, field_validator
 
+from app.models.enums import OrganizationStatus
 from app.schemas.common import RequestModel
+from app.schemas.user import UserRead
 from app.security.email import InvalidEmailError, normalize_email
+from app.security.permissions import OrganizationRole, Permission
 
 
 def _normalise_email(value: object) -> object:
@@ -45,3 +50,24 @@ class TokenPair(BaseModel):
     token_type: str = "bearer"
     expires_in: int = Field(ge=1)
     refresh_expires_in: int = Field(ge=1)
+
+
+class AccessToken(BaseModel):
+    """What the web application receives: its refresh token stays in the cookie."""
+
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int = Field(ge=1)
+
+
+class SessionAccess(BaseModel):
+    """The signed-in user and their effective access in the selected organization."""
+
+    user: UserRead
+    #: ``None`` when the user must choose first, or belongs to no organization.
+    organization_id: UUID | None
+    #: ``None`` when access comes from a platform role alone.
+    organization_role: OrganizationRole | None
+    organization_status: OrganizationStatus
+    organization_choice_required: bool
+    permissions: list[Permission]

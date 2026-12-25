@@ -384,6 +384,10 @@ class Settings(BaseSettings):
     auth_jwt_audience: str = Field(default="fleetpulse-api", min_length=1, max_length=100)
     auth_access_token_ttl_seconds: int = Field(default=900, ge=60, le=86_400)
     auth_refresh_token_ttl_seconds: int = Field(default=604_800, ge=300, le=31_536_000)
+    # The web application's session cookie (``/auth/session``). Browsers accept
+    # Secure cookies on http://localhost, so this stays on in development too;
+    # it is only needed off for plain HTTP under another host name.
+    auth_session_cookie_secure: bool = True
     auth_password_min_length: int = Field(default=12, ge=8, le=128)
     # Failed-login limiter. With Redis enabled the budget is shared by every
     # API replica (Redis keys under ``<REDIS_KEY_PREFIX>:ratelimit:``); if
@@ -652,6 +656,8 @@ class Settings(BaseSettings):
                     "AUTH_JWT_SECRET must be configured in staging/production; "
                     "the ephemeral development secret is not persisted"
                 )
+            if not self.auth_session_cookie_secure:
+                raise ValueError("AUTH_SESSION_COOKIE_SECURE must be true in staging/production")
         if self.auth_access_token_ttl_seconds >= self.auth_refresh_token_ttl_seconds:
             raise ValueError(
                 "AUTH_ACCESS_TOKEN_TTL_SECONDS must be shorter than AUTH_REFRESH_TOKEN_TTL_SECONDS"

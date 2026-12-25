@@ -76,6 +76,9 @@ repository currently contains these milestones:
 - **Analytics and reports (M10)** — fleet use, delivery performance, drivers, routes
   and trends from recorded data, with stated denominators and a status history; CSV
   exports and scheduled reports. See [`docs/analytics.md`](docs/analytics.md).
+- **Control tower (M11)** — the web application for dispatchers, fleet managers and
+  analysts: overview, live map, shipments, fleet, alerts, notifications, analytics and
+  reports, by role and organization. See [`docs/frontend.md`](docs/frontend.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -99,6 +102,8 @@ intentionally out of scope.
 | Static typing      | Mypy (strict)                           |
 | Testing            | Pytest + pytest-asyncio + TestClient    |
 | GPS simulation     | Python asyncio + standard-library HTTP  |
+| Web application    | React 19, TypeScript, Vite, TanStack Query, Leaflet |
+| Web tests          | Vitest, Testing Library, Playwright, axe |
 | Project config     | `pyproject.toml`                        |
 
 ## Prerequisites
@@ -107,6 +112,7 @@ intentionally out of scope.
 - Python 3.12 installed and available as `py -3.12` or `python`
 - Docker Desktop with Docker Compose v2
 - Git
+- Node.js 22.12 or later, for the web application
 
 Optional: [uv](https://docs.astral.sh/uv/) for faster environment and dependency
 management.
@@ -127,6 +133,7 @@ fleetpulse/
 |   |       |-- assignments.py   # Assignment endpoints and history
 |   |       |-- audit.py         # GET /audit-events (audit:read)
 |   |       |-- auth.py          # Register, login, refresh, logout, me
+|   |       |-- browser_session.py # Cookie session of the web application
 |   |       |-- devices.py       # Device registry, provisioning, health
 |   |       |-- drivers.py       # Driver endpoints
 |   |       |-- fleet.py         # Overviews, activity, pairing, maintenance
@@ -296,6 +303,7 @@ fleetpulse/
 |       |-- test_live_location_redis.py # Real Redis hashes, GEO, paging and freshness
 |       |-- test_live_location_api_redis.py # Read API smoke tests against Redis
 |       `-- test_models.py       # Constraints and relationship tests
+|-- frontend/                    # Web application, its tests and container image
 |-- ops/
 |   |-- prometheus/              # prometheus.yml (scrape targets), rules.yml
 |   `-- grafana/                 # Provisioned datasource and dashboard
@@ -395,6 +403,7 @@ logs and representations.
 | `AUTH_JWT_AUDIENCE` | `fleetpulse-api` | `aud` claim; tokens for another audience are rejected |
 | `AUTH_ACCESS_TOKEN_TTL_SECONDS` | `900` | Access-token lifetime (60 s … 24 h) |
 | `AUTH_REFRESH_TOKEN_TTL_SECONDS` | `604800` | Refresh-token lifetime (5 min … 1 year); must exceed the access TTL |
+| `AUTH_SESSION_COOKIE_SECURE` | `true` | `Secure` flag of the web application's session cookie. Staging/production refuse `false` |
 | `AUTH_PASSWORD_MIN_LENGTH` | `12` | Minimum password length for registration and provisioning |
 | `AUTH_LOGIN_RATE_LIMIT_ENABLED` | `true` | Enable the in-process login failure limiter |
 | `AUTH_LOGIN_RATE_LIMIT_ATTEMPTS` | `5` | Failed logins per `client_ip\|email` key before `429` |
@@ -505,8 +514,9 @@ Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 
 Public routes are limited to `/`, `/health/live`, `/health/ready`,
 `/api/v1/auth/register` (only when explicitly enabled), `/api/v1/auth/login`,
-`/api/v1/auth/refresh`, `/api/v1/organizations/register` (only when explicitly
-enabled), `/api/v1/invitations/preview` and `/api/v1/invitations/register` (both
+`/api/v1/auth/refresh`, `POST /api/v1/auth/session` and
+`POST /api/v1/auth/session/refresh` (the web application's sign-in),
+`/api/v1/organizations/register` (only when explicitly enabled), `/api/v1/invitations/preview` and `/api/v1/invitations/register` (both
 need an invitation token), and the OpenAPI/docs routes when `APP_ENV=development`.
 `/api/v1/auth/logout` and `/api/v1/auth/me` require a valid bearer token.
 `/metrics` stays compatible with an unauthenticated Prometheus scrape by
@@ -527,6 +537,9 @@ database leak does not expose usable sessions.
   `token_version` is incremented, invalidating outstanding access tokens too.
   Clients must serialize refresh calls: two concurrent uses of one token are
   indistinguishable from replay and revoke every session.
+- `/auth/session` offers the same to the web application, with the refresh token in an
+  `HttpOnly` cookie instead of a response body; see
+  [`docs/frontend.md`](docs/frontend.md#sessions-and-security).
 - `POST /auth/logout` revokes the current refresh token and bumps
   `token_version`, so the presented access token stops working immediately.
 - Deactivating a user bumps `token_version` and revokes all their refresh
@@ -1118,7 +1131,7 @@ All business endpoints are versioned under `/api/v1`. List endpoints accept
 | PATCH  | `/api/v1/drivers/{driver_id}`             | Update a driver                              |
 | PATCH  | `/api/v1/drivers/{driver_id}/status`      | Change driver status                         |
 | POST   | `/api/v1/shipments`                       | Create a shipment                            |
-| GET    | `/api/v1/shipments`                       | List shipments; filter `status`              |
+| GET    | `/api/v1/shipments`                       | List shipments; filter `status`, search `q` in the reference |
 | GET    | `/api/v1/shipments/{shipment_id}`         | Get a shipment                               |
 | GET    | `/api/v1/shipments/{shipment_id}/locations/history` | Shipment GPS history from PostgreSQL |
 | PATCH  | `/api/v1/shipments/{shipment_id}`         | Update a shipment                            |
@@ -2557,7 +2570,8 @@ isolation are still part of the deployment:
 - **Host header allow-list.** `ALLOWED_HOSTS` (comma separated, default `*`) enables
   Starlette's trusted-host check; `*` is **rejected at startup** when `APP_ENV` is
   `staging` or `production`. No CORS headers are sent, so browsers cannot call the
-  API cross-origin; add a CORS policy at the proxy if a browser UI needs one.
+  API cross-origin. The web application is served with `/api` under one origin
+  ([`docs/frontend.md`](docs/frontend.md#deploy)).
 - **Interactive docs** (`/docs`, `/redoc`, `/openapi.json`) exist only when
   `APP_ENV=development`.
 - **Input limits.** Geofence polygons are limited in vertices, circles in radius,
@@ -2839,6 +2853,17 @@ The API listens on <http://127.0.0.1:8000> by default.
 
 A `503 Service Unavailable` readiness response means the API process is alive
 but cannot reach PostgreSQL. Database errors are not exposed in the response.
+
+### Web application
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+It listens on <http://localhost:5173> and forwards `/api` to the API above. Configuration,
+architecture, tests and deployment: [`docs/frontend.md`](docs/frontend.md).
 
 ## Test, lint and type-check
 

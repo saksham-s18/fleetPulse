@@ -199,7 +199,8 @@ Your decision; FleetPulse cannot check it:
 
 - **TLS** ends at the ingress. The API speaks HTTP and must not be reachable
   around the ingress.
-- **`TRUSTED_PROXY_CIDRS`** must name exactly the ingress addresses. Empty: all
+- **`TRUSTED_PROXY_CIDRS`** must name exactly the ingress addresses, and those of the
+  [web application's proxy](frontend.md#deploy) if it forwards `/api`. Empty: all
   clients share one address for rate limits. Too wide: clients can forge theirs.
 - **`DATABASE_URL`, `REDIS_URL`**: use TLS (`?ssl=verify-full`, `rediss://`) if the
   connection leaves a trusted network.
