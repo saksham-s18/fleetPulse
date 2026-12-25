@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Optional: a minimal Prometheus in namespace `monitoring` that scrapes every
-# FleetPulse pod with deploy/prometheus/scrape-config.yaml, then checks that
+# FleetPulse pod with deploy/prometheus/scrape-config.yaml and evaluates the
+# alert rules, with kube-state-metrics for the Kubernetes ones; then checks that
 # all targets are up (API under its pod DNS name, so TrustedHost accepts it).
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 require_tools "${KUBECTL}" "${KIND}" "${DOCKER}"
@@ -31,11 +32,15 @@ rm -f "${workdir}/token"
 
 sed "s/names: \[fleetpulse\]/names: [${NAMESPACE}]/" "${REPO_ROOT}/deploy/prometheus/scrape-config.yaml" \
   > "${workdir}/prometheus.yml"
-k -n monitoring create configmap prometheus-config --from-file=prometheus.yml="${workdir}/prometheus.yml" \
+cp "${REPO_ROOT}/ops/prometheus/rules.yml" "${workdir}/rules.yml"
+sed "s/namespace=\"fleetpulse\"/namespace=\"${NAMESPACE}\"/g" "${REPO_ROOT}/deploy/prometheus/kubernetes-rules.yml" \
+  > "${workdir}/kubernetes-rules.yml"
+k -n monitoring create configmap prometheus-config --from-file="${workdir}" \
   --dry-run=client -o yaml | k apply -f -
-sed "s/namespace: fleetpulse$/namespace: ${NAMESPACE}/" "${KIND_DIR}/monitoring.yaml" | k apply -f -
+sed -e "s/namespace: fleetpulse$/namespace: ${NAMESPACE}/" -e "s/--namespaces=fleetpulse$/--namespaces=${NAMESPACE}/" "${KIND_DIR}/monitoring.yaml" | k apply -f -
 k -n monitoring rollout restart deploy/prometheus >/dev/null
 k -n monitoring rollout status deploy/prometheus --timeout=180s
+k -n monitoring rollout status deploy/kube-state-metrics --timeout=180s
 
 log "Waiting for every FleetPulse target to be scraped successfully"
 # Targets start as "unknown" until their first scrape (interval 15 s).

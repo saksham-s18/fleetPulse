@@ -40,13 +40,20 @@ export function networkError(): ApiError {
   return new ApiError(0, 'network', 'FleetPulse cannot be reached. Check your connection.')
 }
 
+/** When the fault is ours: under which name support finds the request in the logs. */
+function reference(response: Response): string {
+  const id = response.headers.get('X-Correlation-ID')
+  return response.status >= 500 && id ? ` Reference for support: ${id}` : ''
+}
+
 /** Reads the API's error envelope; a proxy in between may answer without one. */
 export function toApiError(response: Response, body: unknown): ApiError {
   const retry = Number(response.headers.get('Retry-After'))
   const retryAfter = response.headers.has('Retry-After') && Number.isFinite(retry) ? retry : null
   const error = isRecord(body) && isRecord(body.error) ? body.error : null
   if (error && typeof error.code === 'string' && typeof error.message === 'string') {
-    return new ApiError(response.status, error.code, error.message, error.details, retryAfter)
+    const message = error.message + reference(response)
+    return new ApiError(response.status, error.code, message, error.details, retryAfter)
   }
   return new ApiError(
     response.status,

@@ -47,6 +47,9 @@ page="$(curl -fsSi "${base}/vehicles/any/address")"
 grep -q '<div id="root">' <<<"${page}" || fail "a deep link does not open the application"
 grep -qi "^content-security-policy: default-src 'none'; script-src 'self'" <<<"${page}" || fail "no content security policy"
 grep -qi "tiles.example.test" <<<"${page}" || fail "the tile origin is not in the policy"
+grep -qi "^strict-transport-security" <<<"${page}" && fail "promises HTTPS over plain HTTP"
+curl -fsSI -H "X-Forwarded-Proto: https" "${base}/" | grep -qi "^strict-transport-security: max-age=31536000" ||
+  fail "browsers are not told to stay on HTTPS"
 grep -qi "^x-content-type-options: nosniff" <<<"${page}" || fail "no nosniff"
 grep -qi "^cache-control: no-cache" <<<"${page}" || fail "the page would be cached"
 

@@ -79,6 +79,10 @@ repository currently contains these milestones:
 - **Control tower (M11)** — the web application for dispatchers, fleet managers and
   analysts: overview, live map, shipments, fleet, alerts, notifications, analytics and
   reports, by role and organization. See [`docs/frontend.md`](docs/frontend.md).
+- **Production readiness (M12)** — one Helm release with control tower, Ingress and
+  verified scheduled backups, alerts from Kubernetes, security scans, and a test that
+  installs, upgrades, rolls back, loses and recovers a release. See
+  [`docs/releases.md`](docs/releases.md).
 
 Authentication, retention, partitioning and Kubernetes manifests remain
 intentionally out of scope.
@@ -335,7 +339,7 @@ logs and representations.
 | Variable                   | Default                                                  | Notes                                      |
 | -------------------------- | -------------------------------------------------------- | ------------------------------------------ |
 | `APP_NAME`                 | `FleetPulse API`                                         | FastAPI title                              |
-| `APP_VERSION`              | `0.1.0`                                                  | Reported by the API and OpenAPI            |
+| `APP_VERSION`              | `0.12.0`                                                 | Reported by the API and OpenAPI            |
 | `APP_ENV`                  | `development`                                            | `development`, `staging`, `production`, `test` |
 | `LOG_LEVEL`                | `INFO`                                                   | `DEBUG` … `CRITICAL`                       |
 | `DATABASE_URL`             | `postgresql+asyncpg://fleetpulse@localhost:5432/fleetpulse` | Async DSN; set a password in `.env`     |
@@ -2000,12 +2004,13 @@ Grafana are unchanged. Nothing requires a cloud account.
 
 ## Kubernetes, Helm, KEDA and Kind
 
-A Dockerfile (non-root, read-only root filesystem compatible) and a Helm chart
-for the API, GPS worker, evaluation worker, alert monitor, replay worker, DLQ
-replay worker and retention worker live under [`deploy/`](deploy/README.md),
-together with KEDA lag-based autoscaling (GPS and evaluation consumer groups
-only, capped at the partition count) and Kind scripts for a local cluster
-with smoke tests. See [deploy/README.md](deploy/README.md).
+A Dockerfile (non-root, read-only root filesystem compatible) and a Helm chart for
+the API, all workers, the control tower, the Ingress and scheduled backups live under
+[`deploy/`](deploy/README.md), together with KEDA lag-based autoscaling (GPS and
+evaluation consumer groups only, capped at the partition count) and Kind scripts for a
+local cluster with smoke tests. Installation, upgrades, rollback and the
+release-readiness checklist: [`docs/releases.md`](docs/releases.md). Details:
+[deploy/README.md](deploy/README.md).
 
 ## Redis live-location projection (Milestones 6.1–6.3)
 

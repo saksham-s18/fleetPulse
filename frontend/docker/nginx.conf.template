@@ -6,6 +6,12 @@ map $http_x_forwarded_proto $original_scheme {
     "" $scheme;
 }
 
+# Browsers that came over HTTPS stay on it. An empty header is not sent.
+map $original_scheme $strict_transport_security {
+    https "max-age=31536000";
+    default "";
+}
+
 server {
     listen 8080;
     server_name _;
@@ -20,6 +26,7 @@ server {
     # `add_header` is inherited only by locations without one of their own, so the
     # caching is set with `expires` and these headers are stated once.
     add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: ${MAP_TILE_ORIGIN}; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+    add_header Strict-Transport-Security $strict_transport_security always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;

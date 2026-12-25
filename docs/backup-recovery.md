@@ -26,12 +26,70 @@ These periods are a starting point. Decide them with whoever answers for the dat
 and remember that a backup keeps personal data beyond the deletion periods in
 FleetPulse's own retention settings.
 
-FleetPulse ships the scripts, not a schedule: run them from a CronJob or your backup
-system, and alert when no new dump has appeared for 26 hours.
+On Kubernetes the chart makes the daily dump ([below](#scheduled-backups-in-kubernetes)).
+Elsewhere, run `ops/backup/scheduled.sh` from cron or your backup system, and alert when
+it fails or when no new dump has appeared for 26 hours.
 
 **Store dumps** encrypted, outside the database's own account or region, and
 readable by few people. They contain e-mail addresses, positions, password hashes
 and credential hashes. The scripts create the files readable by their owner only.
+
+## Recovery targets
+
+| | Target | Rests on |
+|---|---|---|
+| Positions lost (RPO) | None, if Kafka survives and the backup is younger than `KAFKA_GPS_RETENTION_MS` (7 days) | Tested: [release test](#release-test) and [rehearsal](#recorded-rehearsal) |
+| Everything else lost (RPO), from a dump | Up to 26 hours: shipments, vehicles, members, preferences since the last dump | The daily schedule, and the alert on a missing backup |
+| Everything else lost (RPO), with continuous archiving | What your provider guarantees | **Not part of FleetPulse and not tested here** |
+| Time to recover (RTO) | 1 hour for a database of up to 10 GB | A target, not a measurement. Tests had a few megabytes. Measure it with your own data |
+
+If losing a day of shipments is not acceptable, you need continuous archiving. FleetPulse
+does not provide point-in-time recovery or high availability of PostgreSQL, Kafka or Redis;
+the services you connect have to.
+
+## Scheduled backups in Kubernetes
+
+`backup.enabled=true` installs a CronJob (default 02:30 UTC). Every run
+
+1. dumps the database with a role that can only read,
+2. restores the dump into a PostgreSQL server that exists only inside the pod, and compares
+   checksum, schema revision and the rows of every table,
+3. marks the dump as verified, and only then deletes what retention no longer needs.
+
+Any failure fails the job and deletes nothing. `FleetPulseBackupFailed` reports it, and
+`FleetPulseBackupMissing` reports 26 hours without a success
+([runbook](runbooks.md#runbook-backup-failed-or-missing)). Both need kube-state-metrics.
+
+Once, before you enable it:
+
+```sql
+CREATE ROLE fleetpulse_backup LOGIN PASSWORD '...';
+GRANT pg_read_all_data TO fleetpulse_backup;
+```
+
+Put the connection into the Secret `fleetpulse-backup` (`PGHOST`, `PGDATABASE`, `PGUSER`,
+`PGPASSWORD`; optionally `PGPORT` and `PGSSLMODE`), and create the volume with
+[`deploy/backup/claim.yaml`](../deploy/backup/claim.yaml):
+
+```bash
+kubectl apply -f deploy/backup/claim.yaml   # choose storage class and size first
+```
+
+The claim does not belong to the Helm release on purpose: upgrades, rollbacks and
+`helm uninstall` cannot touch the backups.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `backup.schedule` | `30 2 * * *` | UTC |
+| `backup.keep.daily`, `weekly`, `monthly` | 7, 4, 12 | The newest verified dump of so many days, weeks and months |
+| `backup.verify` | `true` | Restore every dump once |
+| `backup.workVolume.sizeLimit` | `20Gi` | Room for the restored database |
+| `backup.tls.caSecret` | none | Certificate authority of the server; turns on `verify-full` |
+
+**One volume is one place.** It protects against a damaged or deleted database, not
+against the loss of the cluster or the account. Copy the directory to storage elsewhere
+(volume snapshots into another account, or an object-storage sync). FleetPulse does not
+do that, and does not notice when it stops.
 
 ## Make a backup
 
@@ -85,6 +143,7 @@ contains any table.
    ```bash
    PGDATABASE=fleetpulse_restored ops/backup/restore.sh --hold-email /backups/<file>.dump
    ```
+   In Kubernetes, do this [from the backup volume](#restore-from-the-backup-volume).
    With point-in-time recovery, use the provider's procedure instead and continue
    with step 4.
 4. **Check the schema** with the release you are about to start: `alembic current`,
@@ -93,10 +152,34 @@ contains any table.
 5. **Fill the gap from Kafka** ([below](#fill-the-gap-from-kafka)), while the
    consumers are still stopped.
 6. **Point `DATABASE_URL`** at the new database, and set `EMAIL_PROVIDER=disabled`
-   for now.
+   for now. **Point the backups there too** (`PGDATABASE` in `fleetpulse-backup`), or they
+   go on saving the damaged database, without an error.
 7. **Start** the API and the workers. Wait until the lag of both consumer groups is 0.
 8. **[Rebuild Redis](#rebuild-redis-from-postgresql)**.
 9. Work through [After a restore](#after-a-restore). Then turn e-mail on again.
+
+### Restore from the backup volume
+
+In Kubernetes, steps 1 and 3 are:
+
+```bash
+kubectl -n fleetpulse scale deploy --replicas=0 -l app.kubernetes.io/instance=fleetpulse
+kubectl -n fleetpulse create secret generic fleetpulse-restore --from-env-file=restore.env
+kubectl apply -f deploy/backup/restore-job.yaml
+kubectl -n fleetpulse logs -f job/fleetpulse-restore
+```
+
+`restore.env` holds `PGHOST`, `PGUSER` and `PGPASSWORD` of the role that owns the
+application's database; the role for backups can only read. The job lists the volume and
+restores the newest verified dump into `fleetpulse_restored`. To take another one, set
+`DUMP` in [`restore-job.yaml`](../deploy/backup/restore-job.yaml).
+
+Start the applications again (steps 6 and 7) with the usual `helm upgrade`, after
+changing `DATABASE_URL` in `fleetpulse-secrets` and `PGDATABASE` in `fleetpulse-backup`.
+Backups are named after their database, so retention leaves those of the old one alone;
+delete them by hand when you no longer need them. It runs the migrations and brings back
+the replicas. Afterwards delete the job, the Secret and `restore.env`. The
+[release test](#release-test) follows exactly these steps.
 
 ### Fill the gap from Kafka
 
@@ -189,12 +272,29 @@ equal. `ops/backup/check.sh` also confirms that a non-empty target, a missing
 manifest, a damaged file and differing row counts are refused, and that a backup from
 before the notification tables can be restored with `--hold-email`.
 
+## Release test
+
+25 December 2026, [`deploy/kind/release_test.py`](../deploy/kind/release_test.py) in
+Kubernetes, with the Helm chart and the manifests of `deploy/backup`. The pods of
+PostgreSQL and Redis were deleted with everything in them, 20 events after the last backup.
+
+| | Measured |
+|---|---|
+| Backup job, with verification | 5 to 10 s |
+| Restored from the volume | 44 of 64 events, as at the time of the backup |
+| After Kafka filled the gap | 64 of 64, each stored once. No position lost |
+| From the loss to serving requests again | 36 s, without the time a person needs to notice and decide |
+| Live positions rebuilt in Redis | 33 s later |
+| Next backup | Of the new database |
+
+The database had a few megabytes. The time to restore grows with its size.
+
 ## Limitations
 
-- FleetPulse does not schedule backups and exports no metric about them, so none of
-  its alerts notices a missing or failed backup. Your scheduler has to report a
-  non-zero exit code of `backup.sh`, and an alert on the age of the newest dump has to
-  come from the storage.
+- The dump is the only copy that FleetPulse makes, on one volume. Copying it elsewhere,
+  and noticing when that stops, is up to you.
+- Outside Kubernetes nothing reports a missing or failed backup except the exit code of
+  `scheduled.sh`.
 - These databases were small and local. Do not derive a recovery time for production
   from them; rehearse with your own data.
 - `restore.sh` restores in a single transaction, which rules out parallel restore. For

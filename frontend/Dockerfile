@@ -9,7 +9,9 @@
 # Everything about running it: docs/frontend.md.
 
 ARG NODE_IMAGE=node:24-alpine
-ARG NGINX_IMAGE=nginxinc/nginx-unprivileged:1.29-alpine
+# The stable branch, without the modules (and curl, libxml2, ...) that nothing here uses.
+# The official image, because it gets security releases within days.
+ARG NGINX_IMAGE=nginx:1.30-alpine-slim
 
 FROM ${NODE_IMAGE} AS builder
 WORKDIR /build
@@ -33,6 +35,13 @@ COPY --from=builder /build/dist /usr/share/nginx/html
 # Without map tiles of a third party; mount another file here to change that.
 COPY docker/config.json /usr/share/nginx/html/config.json
 
-USER 101
+COPY docker/nginx.conf /etc/nginx/nginx.conf
+# Security updates that are newer than the base image. At start, the template above is
+# written to conf.d.
+RUN apk upgrade --no-cache \
+ && rm /etc/nginx/conf.d/default.conf \
+ && chown nginx /etc/nginx/conf.d
+
+USER 101:101
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO /dev/null http://127.0.0.1:8080/healthz || exit 1

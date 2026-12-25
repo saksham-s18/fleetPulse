@@ -1,5 +1,6 @@
 # Helm values for the local Kind cluster (deploy/kind/). Dev only.
-# The scripts add `--set image.tag=<content tag>` for the locally built image.
+# The scripts add `--set image.tag=<content tag>` (and web.image.tag) for the
+# locally built images.
 
 image:
   repository: fleetpulse
@@ -11,6 +12,14 @@ secret:
   # Created by deploy/kind/scripts/create-dev-secret.sh from random values.
   existingSecret: fleetpulse-secrets
   create: false
+
+web:
+  replicaCount: 1
+  image:
+    pullPolicy: Never
+  resources:
+    requests: {cpu: 10m, memory: 16Mi}
+    limits: {cpu: 200m, memory: 64Mi}
 
 kafka:
   bootstrapServers: "kafka.fleetpulse-deps.svc.cluster.local:9092"

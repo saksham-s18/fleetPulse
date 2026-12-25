@@ -26,6 +26,9 @@ Contents:
 - [Data retention failing](#runbook-data-retention-failing)
 - [Migration failure](#runbook-migration-failure)
 - [Database restore](#runbook-database-restore)
+- [Backup failed or missing](#runbook-backup-failed-or-missing)
+- [Component unavailable](#runbook-component-unavailable)
+- [Release failed](#runbook-release-failed)
 - [Device credential compromise](#runbook-device-credential-compromise)
 - [Lost or stolen device](#runbook-lost-or-stolen-device)
 - [Stop an organization's access](#runbook-stop-an-organizations-access)
@@ -403,11 +406,103 @@ In short:
    revision and row counts.
 3. Reset both GPS consumer groups to the time of the backup, so that Kafka fills
    the gap.
-4. Point `DATABASE_URL` at the new database, set `EMAIL_PROVIDER=disabled` and
+4. Point `DATABASE_URL` and the backups (`PGDATABASE` in the Secret
+   `fleetpulse-backup`) at the new database, set `EMAIL_PROVIDER=disabled` and
    start everything. Keep the damaged database until the incident is closed.
 5. When the consumer lag is 0, rebuild the live-location projection in Redis.
 6. Work through [After a restore](backup-recovery.md#after-a-restore) **before**
    clients get access: revoked access is valid again. Then turn e-mail back on.
+
+---
+
+## Runbook: Backup failed or missing
+
+**Signals**
+
+- `FleetPulseBackupFailed`: the last run of the backup job ended with an error.
+- `FleetPulseBackupMissing`: no success for 26 hours.
+
+FleetPulse goes on working. Until this is solved, losing the database loses everything
+since the last good backup, except positions that Kafka still holds. A failed run
+deletes nothing.
+
+1. Read the reason. The last line that starts with `ERROR` names it:
+   ```bash
+   kubectl -n fleetpulse get jobs -l app.kubernetes.io/component=backup
+   kubectl -n fleetpulse logs job/<name of the failed job>
+   ```
+2. Act on it:
+
+   | Message or state | Cause | Do |
+   |---|---|---|
+   | `password authentication failed`, `permission denied` | The role or `fleetpulse-backup` was changed | Correct the Secret; the role needs `pg_read_all_data` |
+   | `could not translate host name`, a timeout | PostgreSQL or the network policy | [PostgreSQL unavailable](#runbook-postgresql-unavailable); `networkPolicy.egress.destinations.postgresql` |
+   | `No space left on device` | The backup volume is full | Enlarge the claim, or keep fewer (`backup.keep`). Delete by hand only what `prune.sh --dry-run` names |
+   | Pod evicted | The restored database does not fit in `backup.workVolume.sizeLimit` | Raise it |
+   | `server version mismatch` | The server is newer than the tools | Raise `backup.image.tag` |
+   | `differs from the manifest`, `cannot be read back` | **The backup is not usable** | Keep the file, look for storage errors, run again |
+   | Pod `Pending` | The claim or the node | `kubectl describe pod` |
+   | No job at all | The schedule is suspended or was missed | `kubectl get cronjob` (`SUSPEND`, `LAST SCHEDULE`) |
+3. Run it again without waiting for the night, and follow it:
+   ```bash
+   kubectl -n fleetpulse create job fleetpulse-backup-manual --from=cronjob/fleetpulse-backup
+   kubectl -n fleetpulse logs -f job/fleetpulse-backup-manual
+   ```
+   Both alerts end when a run succeeds, also one started this way.
+
+---
+
+## Runbook: Component unavailable
+
+**Signals**
+
+- `FleetPulseComponentUnavailable`: a component has had no ready pod for 5 minutes.
+  For `fleetpulse-web` this is the only alert: people see an error of the ingress, while
+  devices and workers go on.
+- `FleetPulseContainerRestarting`: a container restarts again and again.
+- `FleetPulseKubernetesStateMissing`: kube-state-metrics cannot be read, so the two
+  alerts above, and the ones about backups and releases, are blind. Repair it first.
+
+1. `kubectl -n fleetpulse get pods` and `kubectl -n fleetpulse describe pod <pod>`:
+
+   | State | Do |
+   |---|---|
+   | `ImagePullBackOff` | The tag or digest does not exist, or `imagePullSecrets` is wrong. `helm rollback` |
+   | `CreateContainerConfigError` | A key is missing in a Secret; the event names it |
+   | `Pending` | No node has room for the requests, or a volume is not available |
+   | `CrashLoopBackOff` | `kubectl logs --previous`. An invalid setting is named in the last line |
+   | `OOMKilled` | Raise the memory limit, and find out what grew |
+   | Running, not ready | A dependency: `/health/dependencies` and the dependency alerts |
+2. The control tower writes `host not found in upstream` when the Service of the API does
+   not exist. Its pods need the API only at `/api`, not to start or to be ready.
+3. If all pods are ready but the address does not answer: the Ingress
+   (`kubectl describe ingress`), the certificate, the ingress controller, and
+   `networkPolicy.ingress.api.from`, which has to select that controller.
+
+---
+
+## Runbook: Release failed
+
+**Signals**
+
+- `helm upgrade` ends with an error, or a release stays in `pending-upgrade`.
+- `FleetPulseReleaseHookFailed`: the migration or the topic job failed. Nothing was
+  rolled out then; the previous version runs on the previous schema.
+
+1. `helm -n fleetpulse status fleetpulse` and `helm history fleetpulse` show where it is.
+2. **The migration failed**: `kubectl logs job/fleetpulse-migrations`, then
+   [Migration failure](#runbook-migration-failure). Repeat `helm upgrade`.
+3. **Pods do not become ready**: [Component unavailable](#runbook-component-unavailable).
+   Old pods keep serving meanwhile, because a rolling update removes none before a new
+   one is ready.
+4. **Go back** to the last good revision. The schema stays: every release works with the
+   schema of the next one.
+   ```bash
+   helm -n fleetpulse rollback fleetpulse <revision> --wait
+   ```
+   This is also the way out of `pending-upgrade`.
+5. Release again only when the cause is known. Rules and order:
+   [`docs/releases.md`](releases.md).
 
 ---
 

@@ -9,6 +9,7 @@ NAMESPACE="${NAMESPACE:-fleetpulse}"
 DEPS_NAMESPACE="${DEPS_NAMESPACE:-fleetpulse-deps}"
 RELEASE="${RELEASE:-fleetpulse}"
 IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-fleetpulse}"
+WEB_IMAGE_REPOSITORY="${WEB_IMAGE_REPOSITORY:-fleetpulse-web}"
 # Tools can be overridden, e.g. KIND=/path/to/kind.exe HELM=/path/to/helm.exe
 KIND="${KIND:-kind}"
 HELM="${HELM:-helm}"
@@ -65,12 +66,12 @@ secret_value() {
   fi
 }
 
-# Content-addressed tag of the locally built image, so a rebuild changes the
+# Content-addressed tag of a locally built image ($1 = repository), so a rebuild changes the
 # Deployment spec and pods roll automatically (pullPolicy is Never).
 image_tag() {
-  local id
-  id="$("${DOCKER}" image inspect "${IMAGE_REPOSITORY}:dev" --format '{{.Id}}' 2>/dev/null)" \
-    || die "image ${IMAGE_REPOSITORY}:dev not found (run build-load-image.sh)"
+  local id repository="${1:-${IMAGE_REPOSITORY}}"
+  id="$("${DOCKER}" image inspect "${repository}:dev" --format '{{.Id}}' 2>/dev/null)" \
+    || die "image ${repository}:dev not found (run build-load-image.sh)"
   id="${id#sha256:}"
   printf 'sha-%s' "${id:0:12}"
 }

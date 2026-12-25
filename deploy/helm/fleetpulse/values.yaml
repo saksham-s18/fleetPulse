@@ -60,6 +60,17 @@ secret:
   stringData: {}
 
 # ---------------------------------------------------------------------------
+# PostgreSQL. The address is in the Secret (DATABASE_URL). With maxConnections
+# the chart refuses to render when the pools of all processes, at their largest
+# number of replicas and during a rolling update, need more than the server has.
+# ---------------------------------------------------------------------------
+database:
+  # `SHOW max_connections;` of the server. 0 = not checked.
+  maxConnections: 0
+  # Left for administrators, monitoring and replication.
+  reservedConnections: 20
+
+# ---------------------------------------------------------------------------
 # Kafka. Feeds the ConfigMap and the KEDA ScaledObjects so both always agree.
 # ---------------------------------------------------------------------------
 kafka:
@@ -209,7 +220,8 @@ config:
   # no proxy (client = TCP peer). Behind an ingress, leaving it empty makes
   # every client share the ingress address for rate limiting and lockouts;
   # setting it too wide lets clients forge their address. The operator must
-  # supply the real range; the chart ships no default. See deploy/README.md.
+  # supply the real range; the chart ships no default, and with ingress.enabled
+  # staging and production refuse to render without it. See deploy/README.md.
   TRUSTED_PROXY_CIDRS: ""
   # Retention of Idempotency-Key records (hours).
   IDEMPOTENCY_KEY_TTL_HOURS: "24"
@@ -334,6 +346,178 @@ api:
     whenUnsatisfiable: ScheduleAnyway
 
 # ---------------------------------------------------------------------------
+# Control tower (frontend/): the web application, served by nginx. An image of
+# its own; no Secret, no access to any backend except the API.
+# ---------------------------------------------------------------------------
+web:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: fleetpulse-web
+    # Defaults to image.tag, then to the chart appVersion: both images of one
+    # release carry the same tag.
+    tag: ""
+    digest: ""
+    # Defaults to image.pullPolicy.
+    pullPolicy: ""
+  # Map tiles of a third party, e.g.
+  #   url: https://tiles.example.com/{z}/{x}/{y}.png
+  # Empty: built-in country outlines. A tile server learns which places are
+  # looked at. Its origin is added to the content security policy.
+  mapTiles:
+    url: ""
+    attribution: ""
+  # How often the live map asks for positions (at least 5).
+  liveRefreshSeconds: 15
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  probes:
+    startup:
+      path: /healthz
+      periodSeconds: 2
+      timeoutSeconds: 2
+      failureThreshold: 30
+    liveness:
+      path: /healthz
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      path: /healthz
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+  preStopSleepSeconds: 5
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  # The user of the nginx-unprivileged image.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    privileged: false
+    capabilities:
+      drop: ["ALL"]
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpread:
+    enabled: false
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+# ---------------------------------------------------------------------------
+# Ingress: one host for browsers and devices. /api goes to the API, everything
+# else to the control tower; /metrics, /health and /docs are not reachable.
+# Works with any controller (set className). The host is added to ALLOWED_HOSTS
+# and becomes APP_PUBLIC_URL unless email.publicUrl is set.
+# ---------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: ""
+  # e.g. fleetpulse.example.com
+  host: ""
+  # e.g. cert-manager.io/cluster-issuer: letsencrypt
+  annotations: {}
+  tls:
+    # Secret (kubernetes.io/tls) with the certificate of `host`. Required in
+    # staging and production.
+    secretName: ""
+
+# ---------------------------------------------------------------------------
+# Scheduled PostgreSQL backups (docs/backup-recovery.md): pg_dump, a restore
+# into a throwaway server inside the pod to prove the dump, then retention.
+# A second line of defence next to the provider's continuous archiving, which
+# FleetPulse does not set up.
+# ---------------------------------------------------------------------------
+backup:
+  enabled: false
+  # Cron, in UTC. The alert on a missing backup expects one a day.
+  schedule: "30 2 * * *"
+  # Secret with PGHOST, PGDATABASE, PGUSER and PGPASSWORD of a role that may
+  # only read (GRANT pg_read_all_data); optionally PGPORT and PGSSLMODE.
+  existingSecret: ""
+  tls:
+    # Secret with the CA of the server: turns on PGSSLMODE=verify-full.
+    caSecret: ""
+    caKey: ca.crt
+  image:
+    # Its tools must be at least as new as the PostgreSQL server.
+    repository: postgres
+    tag: 16-alpine
+    digest: ""
+    pullPolicy: IfNotPresent
+  # PersistentVolumeClaim for the backups. Create it once, like the Secrets: the
+  # release neither creates nor removes it. Best on storage that survives the
+  # loss of the database, its provider account and this cluster.
+  existingClaim: ""
+  # Newest verified backup of so many days, weeks and months.
+  keep:
+    daily: 7
+    weekly: 4
+    monthly: 12
+  # Restores every backup once. Needs room for the whole database.
+  verify: true
+  workVolume:
+    sizeLimit: 20Gi
+  startingDeadlineSeconds: 21600
+  backoffLimit: 1
+  activeDeadlineSeconds: 7200
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  # The postgres user of the Alpine image; verification starts a server.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    privileged: false
+    capabilities:
+      drop: ["ALL"]
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+
+# ---------------------------------------------------------------------------
 # Defaults shared by every worker. A worker block below inherits each
 # top-level key it does not define (shallow: a worker that defines `probes`
 # replaces the whole probes block). Workers serve /metrics, /health/live and
@@ -343,6 +527,11 @@ api:
 workerDefaults:
   metricsPort: 9100
   args: []
+  # Workers do one thing at a time and need few connections; the API's pool is
+  # config.DB_POOL_SIZE and DB_MAX_OVERFLOW.
+  dbPool:
+    size: 2
+    maxOverflow: 3
   resources:
     requests:
       cpu: 50m
@@ -472,6 +661,10 @@ notificationWorker:
   enabled: true
   replicaCount: 1
   command: ["python", "-m", "app.workers.notification_worker"]
+  # Four loops, and EMAIL_CONCURRENCY (4) messages with a lease each.
+  dbPool:
+    size: 2
+    maxOverflow: 10
   # Longer than WORKER_SHUTDOWN_GRACE_SECONDS (45): a message handed to the
   # provider is recorded before the pod ends.
   terminationGracePeriodSeconds: 60
@@ -487,6 +680,7 @@ email:
   fromAddress: ""
   fromName: FleetPulse
   # Where members sign in, shown in e-mails. https in staging/production.
+  # Defaults to ingress.host when the ingress is enabled.
   publicUrl: ""
   smtp:
     host: ""
@@ -586,7 +780,8 @@ keda:
 networkPolicy:
   enabled: true
   ingress:
-    # Who may call the API (port api.port). Standard NetworkPolicy peers.
+    # Who may call the API (port api.port) and the control tower: the ingress
+    # controller. Standard NetworkPolicy peers; adjust to your controller.
     api:
       from:
         - namespaceSelector:

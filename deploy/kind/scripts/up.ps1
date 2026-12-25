@@ -22,20 +22,25 @@ else {
 }
 Invoke-K wait --for=condition=Ready nodes --all --timeout=120s
 
-# 2. Image
-Write-Step "Building ${ImageRepo}:dev"
-Invoke-Native $Docker build --provenance=false --sbom=false -t "${ImageRepo}:dev" $RepoRoot
-$tag = Get-ImageTag
-Invoke-Native $Docker tag "${ImageRepo}:dev" "${ImageRepo}:$tag"
-Write-Step "Loading ${ImageRepo}:$tag into the kind node"
-& $Kind load docker-image "${ImageRepo}:$tag" --name $ClusterName
-if ($LASTEXITCODE -ne 0) {
-    $archive = [System.IO.Path]::GetTempFileName()
-    try {
-        Invoke-Native $Docker save -o $archive "${ImageRepo}:$tag"
-        Invoke-Native $Kind load image-archive $archive --name $ClusterName
-    } finally { Remove-Item -Force $archive -ErrorAction SilentlyContinue }
+# 2. Images
+foreach ($image in @(@($ImageRepo, $RepoRoot), @($WebImageRepo, (Join-Path $RepoRoot 'frontend')))) {
+    $repository, $context = $image
+    Write-Step "Building ${repository}:dev"
+    Invoke-Native $Docker build --provenance=false --sbom=false -t "${repository}:dev" $context
+    $imageTag = Get-ImageTag $repository
+    Invoke-Native $Docker tag "${repository}:dev" "${repository}:$imageTag"
+    Write-Step "Loading ${repository}:$imageTag into the kind node"
+    & $Kind load docker-image "${repository}:$imageTag" --name $ClusterName
+    if ($LASTEXITCODE -ne 0) {
+        $archive = [System.IO.Path]::GetTempFileName()
+        try {
+            Invoke-Native $Docker save -o $archive "${repository}:$imageTag"
+            Invoke-Native $Kind load image-archive $archive --name $ClusterName
+        } finally { Remove-Item -Force $archive -ErrorAction SilentlyContinue }
+    }
 }
+$tag = Get-ImageTag
+$webTag = Get-ImageTag $WebImageRepo
 
 # 3. Dependencies (dev-only, ephemeral)
 Write-Step "Dev dependencies in $DepsNamespace"
@@ -86,7 +91,8 @@ if ($WithKeda) {
 # 6. FleetPulse
 Write-Step 'helm upgrade --install fleetpulse'
 $helmArgs = @('upgrade', '--install', $Release, $ChartDir, '--namespace', $Namespace, '--create-namespace',
-    '-f', (Join-Path $KindDir 'values-kind.yaml'), '--set', "image.tag=$tag", '--wait', '--timeout', '10m')
+    '-f', (Join-Path $KindDir 'values-kind.yaml'), '--set', "image.repository=$ImageRepo", '--set', "image.tag=$tag",
+    '--set', "web.image.repository=$WebImageRepo", '--set', "web.image.tag=$webTag", '--wait', '--timeout', '10m')
 if ($WithKeda) { $helmArgs += @('--set', 'keda.enabled=true') }
 if ($EnableRetentionWorker -and (Test-Path (Join-Path $RepoRoot 'app\workers\retention_worker.py'))) {
     # Deploys the worker only; RETENTION_ENABLED (deleting data) stays false.
@@ -99,6 +105,7 @@ if (-not $SkipSmoke) { & (Join-Path $PSScriptRoot 'smoke-test.ps1') }
 Write-Host @"
 
 FleetPulse is running in kind cluster '$ClusterName' (context $Context).
+  Web:     kubectl --context $Context -n $Namespace port-forward svc/$Release-web 8080:8080   (http://localhost:8080)
   API:     kubectl --context $Context -n $Namespace port-forward svc/$Release-api 8000:8000
   Re-test: powershell -File deploy\kind\scripts\smoke-test.ps1
   Remove:  powershell -File deploy\kind\scripts\cleanup.ps1   (deletes ONLY the kind cluster)

@@ -228,8 +228,9 @@ bash frontend/docker/check.sh fleetpulse-web:1     # headers, caching, proxy, re
 - **One origin.** The API sends no CORS headers, so the application and `/api` must be
   served under the same origin. If your ingress routes `/api` to the API itself, the
   image only has to serve the files.
-- **HTTPS is required** outside localhost, or browsers drop the session cookie. TLS and
-  `Strict-Transport-Security` belong to your ingress.
+- **HTTPS is required** outside localhost, or browsers drop the session cookie. TLS ends at
+  your ingress; the image adds `Strict-Transport-Security` when the ingress says so with
+  `X-Forwarded-Proto: https`.
 - **`TRUSTED_PROXY_CIDRS`** of the API must cover this proxy and the ingress. Otherwise all
   users share one address for the [sign-in limit](reliability.md).
 - **Health:** `GET /healthz`. The root file system can be read-only if `/tmp` and
@@ -237,7 +238,10 @@ bash frontend/docker/check.sh fleetpulse-web:1     # headers, caching, proxy, re
 - **Map tiles:** mount your own file over `/usr/share/nginx/html/config.json` and set
   `MAP_TILE_ORIGIN` to the origin in it.
 
-The Helm chart does not contain the application yet.
+On Kubernetes the Helm chart does all of this (`web` and `ingress`): the Ingress sends
+`/api` to the API and everything else to this image, so the image needs no entry of its own
+in `TRUSTED_PROXY_CIDRS`. Map tiles are the values `web.mapTiles.url` and `attribution`.
+See [`releases.md`](releases.md#first-installation).
 
 ## Limits
 

@@ -17,6 +17,8 @@ metadata:
   labels:
     {{- include "fleetpulse.componentLabels" (dict "root" $ "name" $def.name) | nindent 4 }}
 spec:
+  # A pod that is broken anyway must not block the drain of its node.
+  unhealthyPodEvictionPolicy: AlwaysAllow
   {{- if hasKey $c.pdb "minAvailable" }}
   minAvailable: {{ $c.pdb.minAvailable }}
   {{- else }}

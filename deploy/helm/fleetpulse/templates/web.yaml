@@ -1,0 +1,170 @@
+{{- /*
+The control tower (frontend/): static files served by an unprivileged nginx. It has
+an image, a user and settings of its own and no Secret, so it is not part of the
+component registry in _helpers.tpl. Browsers reach /api on the same origin: through
+the Ingress directly, or through this nginx when there is none (port-forward).
+*/ -}}
+{{- if .Values.web.enabled }}
+{{- $w := .Values.web }}
+{{- $name := include "fleetpulse.componentFullname" (dict "root" . "name" "web") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.webLabels" . | nindent 4 }}
+# Read by every browser: never put a secret here.
+data:
+  config.json: |
+    {{- include "fleetpulse.webConfig" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.webLabels" . | nindent 4 }}
+spec:
+  replicas: {{ $w.replicaCount }}
+  revisionHistoryLimit: 5
+  {{- with $w.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "web") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fleetpulse.webLabels" . | nindent 8 }}
+        {{- with $w.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include "fleetpulse.webConfig" . | sha256sum }}
+        {{- with $w.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "fleetpulse.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $w.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds }}
+      containers:
+        - name: web
+          image: {{ include "fleetpulse.webImage" . }}
+          imagePullPolicy: {{ $w.image.pullPolicy | default .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: FLEETPULSE_API_URL
+              value: {{ printf "http://%s:%d" (include "fleetpulse.componentFullname" (dict "root" . "name" "api")) (int .Values.api.service.port) | quote }}
+            - name: MAP_TILE_ORIGIN
+              value: {{ include "fleetpulse.mapTileOrigin" . | quote }}
+            {{- with $w.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- range $kind := list "startup" "liveness" "readiness" }}
+          {{- with index $w.probes $kind }}
+          {{ $kind }}Probe:
+            {{- include "fleetpulse.probe" (dict "probe" . "port" "http" "host" "") | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          {{- with $w.preStopSleepSeconds }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ . | toString | quote }}]
+          {{- end }}
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $w.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "fleetpulse.tmpVolumeMount" . | nindent 12 }}
+            # The image writes its configuration here from the variables above.
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+            - name: config
+              mountPath: /usr/share/nginx/html/config.json
+              subPath: config.json
+              readOnly: true
+      volumes:
+        {{- include "fleetpulse.tmpVolume" . | nindent 8 }}
+        - name: nginx-conf
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: config
+          configMap:
+            name: {{ $name }}
+      {{- with $w.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $w.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ $w.topologySpread.maxSkew }}
+          topologyKey: {{ $w.topologySpread.topologyKey }}
+          whenUnsatisfiable: {{ $w.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "web") | nindent 14 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.webLabels" . | nindent 4 }}
+  {{- with $w.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $w.service.type }}
+  selector:
+    {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "web") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $w.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if $w.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.webLabels" . | nindent 4 }}
+spec:
+  # A pod that is broken anyway must not block the drain of its node.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  maxUnavailable: {{ $w.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "web") | nindent 6 }}
+{{- end }}
+{{- end }}

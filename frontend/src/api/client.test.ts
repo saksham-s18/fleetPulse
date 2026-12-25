@@ -63,6 +63,26 @@ describe('calling the API', () => {
     expect(tokens[0]).not.toBe(tokens[1])
   })
 
+  it.each([
+    { status: 500, code: 'internal_error', text: 'Broken. Reference for support: c0ffee-1' },
+    { status: 409, code: 'conflict', text: 'Broken.' },
+  ])(
+    'names the request in the logs when the fault is ours: $status',
+    async ({ status, code, text }) => {
+      issue()
+      server.use(
+        http.get('*/api/v1/roles', () =>
+          HttpResponse.json(
+            { error: { code, message: 'Broken.', details: null } },
+            { status, headers: { 'X-Correlation-ID': 'c0ffee-1' } },
+          ),
+        ),
+      )
+
+      await expect(call(api.GET('/api/v1/roles'))).rejects.toThrow(new ApiError(status, code, text))
+    },
+  )
+
   it('turns an error answer into an ApiError with the problems per field', async () => {
     issue()
     const problem = { location: ['body', 'email'], message: 'Not an e-mail.', type: 'value_error' }

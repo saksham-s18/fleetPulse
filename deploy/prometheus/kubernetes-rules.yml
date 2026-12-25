@@ -1,0 +1,77 @@
+# Alerts about what only Kubernetes knows: scheduled backups, unavailable pods and
+# failed releases. Needs kube-state-metrics (>= 2.10), scraped with
+# `honor_labels: true` as in scrape-config.yaml, and is loaded next to
+# ops/prometheus/rules.yml.
+#
+# Replace "fleetpulse" (namespace of the release) if yours differs. Thresholds of
+# the backup alerts expect one backup a day (backup.schedule of the chart).
+groups:
+  - name: fleetpulse-kubernetes
+    rules:
+      - alert: FleetPulseBackupFailed
+        # A failed job started after the last success, or nothing ever succeeded.
+        expr: |
+          max by (namespace) (
+            kube_job_status_start_time{namespace="fleetpulse", job_name=~".+-backup-.+"}
+            and on (namespace, job_name) kube_job_failed{condition="true"} == 1
+          )
+          unless on (namespace)
+          (
+            max by (namespace) (kube_cronjob_status_last_successful_time{namespace="fleetpulse", cronjob=~".+-backup"})
+            > on (namespace)
+            max by (namespace) (
+              kube_job_status_start_time{namespace="fleetpulse", job_name=~".+-backup-.+"}
+              and on (namespace, job_name) kube_job_failed{condition="true"} == 1
+            )
+          )
+        labels: { severity: critical }
+        annotations:
+          summary: "The last PostgreSQL backup failed or could not be restored"
+          description: "The backup job ended with an error, so there may be no new backup that is known to work. Older ones were not deleted. See docs/runbooks.md (Runbook: Backup failed or missing)."
+
+      - alert: FleetPulseBackupMissing
+        # 26 hours since the last success; since the schedule was created if none.
+        expr: |
+          (
+            time() - max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace="fleetpulse", cronjob=~".+-backup"})
+            or
+            time() - max by (namespace, cronjob) (kube_cronjob_created{namespace="fleetpulse", cronjob=~".+-backup"})
+              unless on (namespace, cronjob) kube_cronjob_status_last_successful_time
+          ) > 26 * 3600
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "No verified PostgreSQL backup for more than 26 hours"
+          description: "{{ $labels.cronjob }} last succeeded {{ $value | humanizeDuration }} ago: it is suspended, cannot start, or keeps failing. See docs/runbooks.md (Runbook: Backup failed or missing)."
+
+      - alert: FleetPulseComponentUnavailable
+        expr: |
+          kube_deployment_status_replicas_available{namespace="fleetpulse"} == 0
+          and on (namespace, deployment) kube_deployment_spec_replicas > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.deployment }} has no available pod"
+          description: "None of its pods has been ready for 5 minutes. For the control tower this is the only alert. See docs/runbooks.md (Runbook: Component unavailable)."
+
+      - alert: FleetPulseContainerRestarting
+        expr: increase(kube_pod_container_status_restarts_total{namespace="fleetpulse"}[30m]) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.pod }} keeps restarting"
+          description: "Container {{ $labels.container }} restarted {{ $value | humanize }} times in 30 minutes. See docs/runbooks.md (Runbook: Component unavailable)."
+
+      - alert: FleetPulseReleaseHookFailed
+        expr: kube_job_failed{namespace="fleetpulse", job_name=~".+-(migrations|kafka-topics)", condition="true"} == 1
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job_name }} failed: the release was not rolled out"
+          description: "The previous version keeps running. See docs/runbooks.md (Runbook: Release failed)."
+
+      - alert: FleetPulseKubernetesStateMissing
+        expr: absent(up{job="kube-state-metrics"} == 1)
+        for: 15m
+        labels: { severity: critical }
+        annotations:
+          summary: "kube-state-metrics is not being scraped"
+          description: "Without it no alert about backups, unavailable pods or failed releases can fire. See docs/runbooks.md (Runbook: Component unavailable)."

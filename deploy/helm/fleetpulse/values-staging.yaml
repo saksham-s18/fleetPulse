@@ -1,6 +1,7 @@
 # Staging: production-like configuration at reduced scale.
-# Requires: Secret `fleetpulse-secrets` (see deploy/README.md) and real
-# PostgreSQL / Kafka / Redis endpoints below.
+# Requires: Secrets `fleetpulse-secrets`, `fleetpulse-backup` and
+# `fleetpulse-tls` (see deploy/README.md) and real PostgreSQL / Kafka / Redis
+# endpoints below.
 
 image:
   # Pin an immutable tag (or image.digest) per deployment.
@@ -46,6 +47,30 @@ config:
   ALLOWED_HOSTS: "fleetpulse-api.staging.example.internal,fleetpulse-api,fleetpulse-api.fleetpulse.svc,fleetpulse-api.fleetpulse.svc.cluster.local"
   # GPS only from per-device credentials (no shared-credential ingestion).
   GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS: "true"
+  # The addresses of the ingress controller's pods (or of its load balancer).
+  TRUSTED_PROXY_CIDRS: "10.0.32.0/24"
+
+database:
+  maxConnections: 200
+
+ingress:
+  enabled: true
+  className: ""   # empty: the default class of the cluster
+  host: staging.fleetpulse.example.internal
+  tls:
+    secretName: fleetpulse-tls
+
+backup:
+  enabled: true
+  existingSecret: fleetpulse-backup
+  existingClaim: fleetpulse-backup
+  keep:
+    daily: 3
+    weekly: 1
+    monthly: 0
+
+web:
+  replicaCount: 1
 
 api:
   # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).

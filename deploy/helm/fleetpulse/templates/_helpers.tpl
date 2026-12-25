@@ -80,6 +80,35 @@ app.kubernetes.io/component: {{ .name }}
 {{- end -}}
 {{- end -}}
 
+{{/* The control tower and the backup tools have images of their own. */}}
+{{- define "fleetpulse.webTag" -}}
+{{- .Values.web.image.tag | default .Values.image.tag | default .Chart.AppVersion -}}
+{{- end -}}
+
+{{- define "fleetpulse.webImage" -}}
+{{- $image := .Values.web.image -}}
+{{- if $image.digest -}}
+{{- printf "%s@%s" $image.repository $image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $image.repository (include "fleetpulse.webTag" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "fleetpulse.webLabels" -}}
+{{- $labels := include "fleetpulse.componentLabels" (dict "root" . "name" "web") | fromYaml -}}
+{{- $_ := set $labels "app.kubernetes.io/version" (include "fleetpulse.webTag" .) -}}
+{{- toYaml $labels -}}
+{{- end -}}
+
+{{- define "fleetpulse.backupImage" -}}
+{{- $image := .Values.backup.image -}}
+{{- if $image.digest -}}
+{{- printf "%s@%s" $image.repository $image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $image.repository $image.tag -}}
+{{- end -}}
+{{- end -}}
+
 {{/* ======================================================================
 Component registry. One entry per process; every per-component template
 (Deployments, Services, PDBs, NetworkPolicies, KEDA) ranges over this list,
@@ -169,6 +198,113 @@ Configuration
 DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN,AUTH_BOOTSTRAP_ADMIN_EMAIL,AUTH_BOOTSTRAP_ADMIN_PASSWORD,KAFKA_SASL_PASSWORD,KAFKA_SSL_KEY_PASSWORD,SMTP_USERNAME,SMTP_PASSWORD
 {{- end -}}
 
+{{/* "true" for the environments in which unsafe settings are refused. */}}
+{{- define "fleetpulse.deployed" -}}
+{{- if has (lower (toString (.Values.config.APP_ENV | default "development"))) (list "staging" "production") -}}true{{- end -}}
+{{- end -}}
+
+{{/* /config.json of the control tower: public, read by every browser. */}}
+{{- define "fleetpulse.webConfig" -}}
+{{- $tiles := .Values.web.mapTiles -}}
+{{- if ne (not $tiles.url) (not $tiles.attribution) -}}
+{{- fail "web.mapTiles needs url and attribution: tile servers require the attribution to be shown" -}}
+{{- end -}}
+{{- if and $tiles.url (not (hasPrefix "https://" $tiles.url)) -}}
+{{- fail "web.mapTiles.url must be an https address" -}}
+{{- end -}}
+{{- $map := ternary (dict "url" $tiles.url "attribution" $tiles.attribution) nil (not (empty $tiles.url)) -}}
+{{- dict "mapTiles" $map "liveRefreshSeconds" (int .Values.web.liveRefreshSeconds) | toPrettyJson -}}
+{{- end -}}
+
+{{/* Origin of the tile server for the content security policy ({s} is a subdomain). */}}
+{{- define "fleetpulse.mapTileOrigin" -}}
+{{- with .Values.web.mapTiles.url -}}
+{{- regexFind "^https://[^/]+" . | replace "{s}" "*" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Everything about being reachable from outside: one host for the control tower and
+/api, over HTTPS, with the client's address taken from the ingress controller only.
+*/}}
+{{- define "fleetpulse.validateIngress" -}}
+{{- $deployed := include "fleetpulse.deployed" . -}}
+{{- $config := .Values.config -}}
+{{- if $deployed -}}
+{{- if eq (lower (toString $config.AUTH_ENABLED)) "false" -}}
+{{- fail "config.AUTH_ENABLED must not be false in staging/production" -}}
+{{- end -}}
+{{- if eq (lower (toString $config.AUTH_SESSION_COOKIE_SECURE)) "false" -}}
+{{- fail "config.AUTH_SESSION_COOKIE_SECURE must not be false in staging/production: the session cookie would travel unencrypted" -}}
+{{- end -}}
+{{- end -}}
+{{- $proxies := splitList "," (toString ($config.TRUSTED_PROXY_CIDRS | default "") | nospace) -}}
+{{- range $proxies -}}
+{{- if or (eq . "*") (hasSuffix "/0" .) -}}
+{{- fail "config.TRUSTED_PROXY_CIDRS must not trust every address: clients could choose the address they are limited by" -}}
+{{- end -}}
+{{- end -}}
+{{- $i := .Values.ingress -}}
+{{- if $i.enabled -}}
+{{- if not $i.host -}}{{- fail "ingress.host is required with ingress.enabled" -}}{{- end -}}
+{{- if not (and .Values.web.enabled .Values.api.enabled) -}}
+{{- fail "ingress.enabled requires web.enabled and api.enabled: both are served from ingress.host" -}}
+{{- end -}}
+{{- if and $deployed (not $i.tls.secretName) -}}
+{{- fail "ingress.tls.secretName is required in staging/production: browsers drop the session cookie without HTTPS" -}}
+{{- end -}}
+{{- if and $deployed (not (compact $proxies)) -}}
+{{- fail "config.TRUSTED_PROXY_CIDRS must name the addresses of the ingress controller in staging/production: without it all clients share one address, and one attacker can lock out every sign-in" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* DB_POOL_SIZE + DB_MAX_OVERFLOW of one component. Args: dict "root" $ "c" <values> */}}
+{{- define "fleetpulse.poolCapacity" -}}
+{{- $config := .root.Values.config -}}
+{{- $own := dig "dbPool" dict .c -}}
+{{- $size := $own.size | default ($config.DB_POOL_SIZE | default 5) -}}
+{{- $overflow := ternary $own.maxOverflow ($config.DB_MAX_OVERFLOW | default 10) (hasKey $own "maxOverflow") -}}
+{{- add (int $size) (int $overflow) -}}
+{{- end -}}
+
+{{/*
+Most PostgreSQL connections the release can open at once: the pools of every process,
+at the largest number of replicas, during a rolling update. Plus 3 for the migration
+and the backup.
+*/}}
+{{- define "fleetpulse.databaseConnections" -}}
+{{- $total := 3 -}}
+{{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray -}}
+{{- $c := dict -}}
+{{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) -}}
+{{- if $c.enabled -}}
+{{- $processes := int $c.replicaCount -}}
+{{- if eq $def.type "api" -}}
+{{- $processes = include "fleetpulse.apiMaxProcesses" $ | int -}}
+{{- else if not $def.singleton -}}
+{{- if include "fleetpulse.kedaManaged" (dict "root" $ "def" $def "c" $c) -}}
+{{- $processes = int $c.keda.maxReplicaCount -}}
+{{- end -}}
+{{- $processes = add $processes 1 -}}
+{{- end -}}
+{{- $total = add $total (mul $processes (include "fleetpulse.poolCapacity" (dict "root" $ "c" $c) | int)) -}}
+{{- end -}}
+{{- end -}}
+{{- $total -}}
+{{- end -}}
+
+{{- define "fleetpulse.validateDatabase" -}}
+{{- $limit := int .Values.database.maxConnections -}}
+{{- if gt $limit 0 -}}
+{{- $needed := include "fleetpulse.databaseConnections" . | int -}}
+{{- $free := sub $limit (int .Values.database.reservedConnections) -}}
+{{- if gt $needed (int $free) -}}
+{{- fail (printf "this release can open %d database connections, but database.maxConnections=%d leaves %d: use fewer replicas, smaller pools (config.DB_POOL_SIZE, DB_MAX_OVERFLOW, <worker>.dbPool), a connection pooler or a larger server" $needed $limit $free) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Non-secret settings as a flat YAML map (ConfigMap data, and inline env of the
 migration hook). Also validates combinations the application would reject at
@@ -239,7 +375,11 @@ startup, so the mistake surfaces at `helm template` time.
 {{- end -}}
 {{- if $mail.publicUrl -}}
 {{- $_ := set $cfg "APP_PUBLIC_URL" (toString $mail.publicUrl) -}}
+{{- else if .Values.ingress.enabled -}}
+{{- $_ := set $cfg "APP_PUBLIC_URL" (printf "%s://%s" (ternary "https" "http" (not (empty .Values.ingress.tls.secretName))) .Values.ingress.host) -}}
 {{- end -}}
+{{- include "fleetpulse.validateIngress" . -}}
+{{- include "fleetpulse.validateDatabase" . -}}
 {{- $_ := set $cfg "WORKER_METRICS_HOST" "0.0.0.0" -}}
 {{- $_ := set $cfg "TRACING_ENABLED" (toString .Values.tracing.enabled) -}}
 {{- $_ := set $cfg "OTEL_TRACES_SAMPLER_RATIO" (toString .Values.tracing.samplerRatio) -}}
@@ -250,8 +390,7 @@ startup, so the mistake surfaces at `helm template` time.
 {{- if eq .Values.kafka.gpsConsumerGroupId .Values.kafka.evaluationConsumerGroupId -}}
 {{- fail "kafka.gpsConsumerGroupId and kafka.evaluationConsumerGroupId must differ: a shared group would split events between the two workers" -}}
 {{- end -}}
-{{- $env := lower (get $cfg "APP_ENV" | default "development") -}}
-{{- if and (has $env (list "staging" "production")) (has "*" (splitList "," (get $cfg "ALLOWED_HOSTS" | default "*" | nospace))) -}}
+{{- if and (include "fleetpulse.deployed" .) (has "*" (splitList "," (get $cfg "ALLOWED_HOSTS" | default "*" | nospace))) -}}
 {{- fail "config.ALLOWED_HOSTS must list explicit hosts (no '*') when APP_ENV is staging or production" -}}
 {{- end -}}
 {{- /*
@@ -263,6 +402,11 @@ release namespace only, so Prometheus can scrape every replica under that name
 "*" lists are left untouched.
 */ -}}
 {{- $hosts := splitList "," (get $cfg "ALLOWED_HOSTS" | default "*" | nospace) -}}
+{{- /* The API sees the public host name in requests through the ingress. */ -}}
+{{- if and .Values.ingress.enabled (not (has "*" $hosts)) (not (has .Values.ingress.host $hosts)) -}}
+{{- $hosts = append $hosts .Values.ingress.host -}}
+{{- $_ := set $cfg "ALLOWED_HOSTS" (join "," $hosts) -}}
+{{- end -}}
 {{- if and .Values.metrics.allowPodDnsHosts (not (has "*" $hosts)) -}}
 {{- $podHosts := printf "*.%s.pod.%s" .Release.Namespace (.Values.clusterDomain | default "cluster.local") -}}
 {{- if not (has $podHosts $hosts) -}}
@@ -634,6 +778,12 @@ spec:
         {{- if eq $def.type "worker" }}
         - name: WORKER_METRICS_PORT
           value: {{ $port | quote }}
+        {{- with $c.dbPool }}
+        - name: DB_POOL_SIZE
+          value: {{ int .size | quote }}
+        - name: DB_MAX_OVERFLOW
+          value: {{ int .maxOverflow | quote }}
+        {{- end }}
         {{- end }}
         {{- if eq $def.name "alert-monitor" }}
         - name: ALERT_MONITOR_FLEET_SCOPE

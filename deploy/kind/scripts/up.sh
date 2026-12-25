@@ -24,6 +24,8 @@ cat <<EOF
 
 FleetPulse is running in kind cluster '${CLUSTER_NAME}' (context ${CONTEXT}).
 
+  Web:      kubectl --context ${CONTEXT} -n ${NAMESPACE} port-forward svc/${RELEASE}-web 8080:8080
+            http://localhost:8080
   API:      kubectl --context ${CONTEXT} -n ${NAMESPACE} port-forward svc/${RELEASE}-api 8000:8000
             curl http://localhost:8000/health/ready
   Worker:   kubectl --context ${CONTEXT} -n ${NAMESPACE} port-forward deploy/${RELEASE}-gps-worker 9100:9100

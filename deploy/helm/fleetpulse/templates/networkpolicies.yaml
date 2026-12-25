@@ -1,6 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
-# Default deny: every pod of this release (API, workers, migration Job) accepts
+# Default deny: every pod of this release (API, workers, web, Jobs) accepts
 # no ingress unless a policy below allows it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -18,7 +18,8 @@ spec:
 {{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
 {{- $c := dict }}
 {{- include "fleetpulse.componentValues" (dict "root" $ "def" $def "out" $c) }}
-{{- if and $c.enabled (or (and (eq $def.type "api") $np.ingress.api.from) $np.ingress.metrics.from) }}
+{{- $web := and (eq $def.type "api") $.Values.web.enabled }}
+{{- if and $c.enabled (or (and (eq $def.type "api") $np.ingress.api.from) $web $np.ingress.metrics.from) }}
 {{- $portName := include "fleetpulse.componentPortName" (dict "def" $def) }}
 ---
 # {{ $def.name }}: ingress on its {{ $portName }} port only.
@@ -44,6 +45,16 @@ spec:
         - port: {{ $portName }}
           protocol: TCP
     {{- end }}
+    {{- if $web }}
+    # The control tower forwards /api when there is no Ingress in front of it.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "fleetpulse.componentSelectorLabels" (dict "root" $ "name" "web") | nindent 14 }}
+      ports:
+        - port: {{ $portName }}
+          protocol: TCP
+    {{- end }}
     {{- if $np.ingress.metrics.from }}
     # Prometheus scraping (/metrics).
     - from:
@@ -55,7 +66,62 @@ spec:
 {{- end }}
 {{- end }}
 
+{{- if and .Values.web.enabled $np.ingress.api.from }}
+---
+# web: ingress on its http port, from the same peers as the API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" . "name" "web-ingress") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" . "name" "web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "web") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- toYaml $np.ingress.api.from | nindent 8 }}
+      ports:
+        - port: http
+          protocol: TCP
+{{- end }}
+
 {{- if $np.egress.enabled }}
+{{- if .Values.web.enabled }}
+---
+# web: egress to DNS and the API only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fleetpulse.componentFullname" (dict "root" . "name" "web-egress") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" . "name" "web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "web") | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - {{- with $np.egress.dns.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        {{- toYaml $np.egress.dns.ports | nindent 8 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "fleetpulse.componentSelectorLabels" (dict "root" . "name" "api") | nindent 14 }}
+      ports:
+        - port: http
+          protocol: TCP
+{{- end }}
 {{- $dests := $np.egress.destinations }}
 {{- $egressTargets := list }}
 {{- range $def := include "fleetpulse.componentDefs" . | fromYamlArray }}
@@ -69,6 +135,9 @@ spec:
 {{- end }}
 {{- if .Values.migrations.enabled }}
 {{- $egressTargets = append $egressTargets (dict "name" "migrations" "deps" (list "postgresql")) }}
+{{- end }}
+{{- if .Values.backup.enabled }}
+{{- $egressTargets = append $egressTargets (dict "name" "backup" "deps" (list "postgresql")) }}
 {{- end }}
 {{- range $t := $egressTargets }}
 {{- $deps := $t.deps }}

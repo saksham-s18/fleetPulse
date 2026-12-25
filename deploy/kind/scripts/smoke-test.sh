@@ -4,7 +4,8 @@
 #   2. the database schema is at the Alembic head (migration hook ran)
 #   3. API /health/live and /health/ready through a port-forward (+ Host check, /metrics auth)
 #   4. every worker's /health/live and /health/ready on its metrics port (kubectl exec)
-#   5. optional end-to-end: API -> Kafka -> gps-worker -> Redis (SMOKE_E2E=0 to skip)
+#   5. the control tower answers and forwards /api
+#   6. optional end-to-end: API -> Kafka -> gps-worker -> Redis (SMOKE_E2E=0 to skip)
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 require_tools "${KUBECTL}" "${KIND}" curl
 require_cluster
@@ -31,6 +32,7 @@ for d in "${deploys[@]}"; do
 done
 
 API_DEPLOY="${RELEASE}-api"
+WEB_DEPLOY="${RELEASE}-web"
 
 log "2. Migrations"
 current="$(k -n "${NAMESPACE}" exec "deploy/${API_DEPLOY}" -- alembic current 2>/dev/null | tr -d '\r' || true)"
@@ -74,7 +76,7 @@ except urllib.error.HTTPError as e:
 except Exception as e:
     print("ERR", type(e).__name__)'
 for d in "${deploys[@]}"; do
-  [[ "${d}" == "${API_DEPLOY}" ]] && continue
+  [[ "${d}" == "${API_DEPLOY}" || "${d}" == "${WEB_DEPLOY}" ]] && continue
   port="$(k -n "${NAMESPACE}" get deploy "${d}" -o jsonpath='{.spec.template.spec.containers[0].ports[?(@.name=="metrics")].containerPort}')"
   # No leading slash: Git Bash would rewrite "/health/..." into a Windows path.
   for path in health/live health/ready; do
@@ -83,8 +85,15 @@ for d in "${deploys[@]}"; do
   done
 done
 
+log "5. Control tower (kubectl exec, in-pod loopback)"
+page="$(k -n "${NAMESPACE}" exec "deploy/${WEB_DEPLOY}" -- wget -qO- http://127.0.0.1:8080/any/page 2>/dev/null || true)"
+if grep -q '<div id="root">' <<<"${page}"; then pass "serves the application"; else fail "does not serve the application"; fi
+answer="$(k -n "${NAMESPACE}" exec "deploy/${WEB_DEPLOY}" -- wget -SqO /dev/null --header "Host: localhost" \
+  http://127.0.0.1:8080/api/v1/auth/me 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)"
+expect_code "GET /api/v1/auth/me through the control tower, signed out" "HTTP/1.1 401" "${answer}"
+
 if [[ "${SMOKE_E2E:-1}" == "1" ]]; then
-  log "5. End-to-end: API -> Kafka -> gps-worker -> Redis"
+  log "6. End-to-end: API -> Kafka -> gps-worker -> Redis"
   if k -n "${NAMESPACE}" exec -i "deploy/${API_DEPLOY}" -- python - <"${SCRIPT_DIR}/smoke_e2e.py"; then
     pass "end-to-end GPS ingestion"
   else

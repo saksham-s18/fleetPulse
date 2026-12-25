@@ -21,6 +21,9 @@ api:
       cpu: 500m
       memory: 512Mi
 
+web:
+  replicaCount: 1
+
 workerDefaults:
   resources:
     requests:
