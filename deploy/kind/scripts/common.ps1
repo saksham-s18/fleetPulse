@@ -18,6 +18,7 @@ $Namespace     = Get-EnvOrDefault 'NAMESPACE' 'fleetpulse'
 $DepsNamespace = Get-EnvOrDefault 'DEPS_NAMESPACE' 'fleetpulse-deps'
 $Release       = Get-EnvOrDefault 'RELEASE' 'fleetpulse'
 $ImageRepo     = Get-EnvOrDefault 'IMAGE_REPOSITORY' 'fleetpulse'
+$WebImageRepo  = Get-EnvOrDefault 'WEB_IMAGE_REPOSITORY' 'fleetpulse-web'
 $Kind          = Get-EnvOrDefault 'KIND' 'kind'
 $Helm          = Get-EnvOrDefault 'HELM' 'helm'
 $Kubectl       = Get-EnvOrDefault 'KUBECTL' 'kubectl'
@@ -63,9 +64,9 @@ function Get-SecretValue([string]$Ns, [string]$Name, [string]$Key) {
     return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
 }
 
-function Get-ImageTag {
-    $id = & $Docker image inspect "${ImageRepo}:dev" --format '{{.Id}}'
-    if ($LASTEXITCODE -ne 0) { throw "image ${ImageRepo}:dev not found" }
+function Get-ImageTag([string]$Repository = $ImageRepo) {
+    $id = & $Docker image inspect "${Repository}:dev" --format '{{.Id}}'
+    if ($LASTEXITCODE -ne 0) { throw "image ${Repository}:dev not found" }
     $id = $id.Trim() -replace '^sha256:', ''
     return "sha-$($id.Substring(0, 12))"
 }

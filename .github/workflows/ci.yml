@@ -21,6 +21,13 @@ env:
   KUBECONFORM_VERSION: v0.6.7
   # sha256 of kubeconform-linux-amd64.tar.gz from the release's CHECKSUMS file.
   KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KUBE_LINTER_VERSION: v0.8.3
+  KUBE_LINTER_SHA256: 618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1
+  # Scanners run as containers pinned by digest.
+  GITLEAKS_IMAGE: zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  GRYPE_IMAGE: anchore/grype@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
   # CI-only throwaway credential for the ephemeral PostgreSQL container (read by
   # compose.yaml). Not a real secret; the container lives only for the job.
   POSTGRES_PASSWORD: fleetpulse-ci-only
@@ -151,12 +158,13 @@ jobs:
       - run: alembic downgrade base
       - run: alembic upgrade head
       - run: alembic current | grep -q '(head)'
-      # Backup, restore into a new database, and everything restore.sh must refuse.
+      # Backup, restore, verification, retention, and everything they must refuse.
+      # As the image's postgres user, as in the chart: verification starts a server.
       - name: Backup and restore scripts
         run: |
           set -euo pipefail
-          shellcheck -x -P SCRIPTDIR ops/backup/{backup,restore,rehearse,check}.sh
-          docker run --rm --network host -v "$PWD/ops/backup:/scripts:ro" --entrypoint bash \
+          shellcheck -x -P SCRIPTDIR ops/backup/{backup,restore,rehearse,verify,prune,scheduled,check}.sh
+          docker run --rm --network host --user postgres -v "$PWD/ops/backup:/scripts:ro" --entrypoint bash \
             -e PGHOST=localhost -e PGPORT -e PGUSER=fleetpulse -e PGPASSWORD -e PGDATABASE=fleetpulse \
             postgres:16-alpine /scripts/check.sh
         env:
@@ -196,6 +204,16 @@ jobs:
           promtool check config prometheus.yml
           promtool check rules rules.yml
           promtool test rules rules.test.yml
+      - name: promtool check and test (Kubernetes)
+        run: |
+          set -euo pipefail
+          promtool() {
+            docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" -w /etc/prometheus \
+              --entrypoint promtool prom/prometheus:v2.55.1 "$@"
+          }
+          promtool check config --syntax-only scrape-config.yaml
+          promtool check rules kubernetes-rules.yml
+          promtool test rules kubernetes-rules.test.yml
 
   helm:
     name: Helm lint + template + kubeconform
@@ -230,7 +248,8 @@ jobs:
             echo "::endgroup::"
           done
           helm template fleetpulse "$chart" -n fleetpulse -f "$chart/values-dev.yaml" -f deploy/kind/values-kind.yaml | validate
-          kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 deploy/kind/monitoring.yaml deploy/kind/dependencies.yaml
+          helm template fleetpulse "$chart" -n fleetpulse -f deploy/kind/values-kind.yaml -f deploy/kind/values-release.yaml | validate
+          kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 deploy/kind/{monitoring,dependencies,ingress}.yaml deploy/backup/{claim,restore-job}.yaml
       # helm lint reports template `fail` calls only as [INFO]; render instead.
       - name: Unsafe values must fail to render
         run: bash deploy/helm/check-render-failures.sh helm
@@ -362,3 +381,69 @@ jobs:
       # Audits every installed distribution against the PyPI/OSV advisory
       # databases; the project itself (editable, not on PyPI) is skipped.
       - run: pip-audit --skip-editable
+
+  # Installs the previous release in a Kind cluster, upgrades it to this one, then
+  # changes, breaks, rolls back, loses and recovers it. See docs/releases.md.
+  release:
+    name: Release test (Kubernetes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the previous release is built from its commit
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Install kind (checksum verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          curl -fsSL -o "${RUNNER_TEMP}/bin/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  ${RUNNER_TEMP}/bin/kind" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/bin/kind"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Install, upgrade, roll back and recover
+        run: python3 deploy/kind/release_test.py
+
+  security-scans:
+    name: Security scans (secrets, images, manifests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # secrets are searched in the whole history
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: No secret in any commit
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" "$GITLEAKS_IMAGE" \
+            git --no-banner --redact --config /repo/.gitleaks.toml /repo
+      - name: Manifests follow the hardening rules
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/kube-linter" \
+            "https://github.com/stackrox/kube-linter/releases/download/${KUBE_LINTER_VERSION}/kube-linter-linux"
+          echo "${KUBE_LINTER_SHA256}  ${RUNNER_TEMP}/kube-linter" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/kube-linter"
+          for values in values-staging values-production; do
+            helm template fleetpulse deploy/helm/fleetpulse -n fleetpulse \
+              -f "deploy/helm/fleetpulse/${values}.yaml" > "${RUNNER_TEMP}/${values}.yaml"
+            "${RUNNER_TEMP}/kube-linter" lint --config .kube-linter.yaml "${RUNNER_TEMP}/${values}.yaml"
+          done
+      # Fails for known vulnerabilities that an update would remove.
+      - name: Images
+        run: |
+          set -euo pipefail
+          docker build --pull -t fleetpulse:scan .
+          docker build --pull -t fleetpulse-web:scan frontend
+          for image in fleetpulse:scan fleetpulse-web:scan; do
+            docker save -o "${RUNNER_TEMP}/image.tar" "$image"
+            docker run --rm -v "${RUNNER_TEMP}/image.tar:/image.tar:ro" "$GRYPE_IMAGE" \
+              docker-archive:/image.tar --only-fixed --fail-on high
+          done

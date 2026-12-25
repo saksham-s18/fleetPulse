@@ -76,7 +76,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = Field(default="FleetPulse API", min_length=1)
-    app_version: str = Field(default="0.1.0", min_length=1)
+    app_version: str = Field(default="0.12.0", min_length=1)
     app_env: AppEnvironment = "development"
     log_level: LogLevel = "INFO"
     # "text" is a readable single line; "json" emits one object per line.

@@ -1,0 +1,109 @@
+# promtool test rules deploy/prometheus/kubernetes-rules.test.yml
+# Each alert fires in its case and stays silent next to it. Minute 0 is time 0.
+rule_files: [kubernetes-rules.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a backup fails after one that succeeded; the next success ends the alert
+    interval: 1m
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="fleetpulse", cronjob="fleetpulse-backup"}'
+        values: "60x59 7200x60"
+      - series: 'kube_job_status_start_time{namespace="fleetpulse", job_name="fleetpulse-backup-1"}'
+        values: "0x120"
+      - series: 'kube_job_status_start_time{namespace="fleetpulse", job_name="fleetpulse-backup-2"}'
+        values: "_x20 1200x100"
+      - series: 'kube_job_failed{namespace="fleetpulse", job_name="fleetpulse-backup-2", condition="true"}'
+        values: "_x20 1x100"
+    alert_rule_test:
+      - { eval_time: 10m, alertname: FleetPulseBackupFailed, exp_alerts: [] }
+      - eval_time: 30m
+        alertname: FleetPulseBackupFailed
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: fleetpulse }
+            exp_annotations:
+              summary: "The last PostgreSQL backup failed or could not be restored"
+              description: "The backup job ended with an error, so there may be no new backup that is known to work. Older ones were not deleted. See docs/runbooks.md (Runbook: Backup failed or missing)."
+      - { eval_time: 90m, alertname: FleetPulseBackupFailed, exp_alerts: [] }
+
+  - name: the very first backup fails
+    interval: 1m
+    input_series:
+      - series: 'kube_job_status_start_time{namespace="fleetpulse", job_name="fleetpulse-backup-1"}'
+        values: "0x20"
+      - series: 'kube_job_failed{namespace="fleetpulse", job_name="fleetpulse-backup-1", condition="true"}'
+        values: "1x20"
+      - series: 'kube_job_status_start_time{namespace="other", job_name="shop-backup-1"}'
+        values: "0x20"
+      - series: 'kube_job_failed{namespace="other", job_name="shop-backup-1", condition="true"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="FleetPulseBackupFailed"})
+        eval_time: 10m
+        exp_samples: [{ labels: "{}", value: 1 }]
+
+  - name: no backup since yesterday, and none ever
+    interval: 1m
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="fleetpulse", cronjob="fleetpulse-backup"}'
+        values: "0x1800"
+      - series: 'kube_cronjob_created{namespace="fleetpulse", cronjob="fleetpulse-backup"}'
+        values: "0x1800"
+      - series: 'kube_cronjob_created{namespace="fleetpulse", cronjob="second-backup"}'
+        values: "7200x1800"
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="FleetPulseBackupMissing", alertstate="firing"}) or vector(0)
+        eval_time: 25h
+        exp_samples: [{ labels: "{}", value: 0 }]
+      - expr: count by (cronjob) (ALERTS{alertname="FleetPulseBackupMissing", alertstate="firing"})
+        eval_time: 27h
+        exp_samples: [{ labels: '{cronjob="fleetpulse-backup"}', value: 1 }]
+      - expr: count(ALERTS{alertname="FleetPulseBackupMissing", alertstate="firing"})
+        eval_time: 29h
+        exp_samples: [{ labels: "{}", value: 2 }]
+
+  - name: the control tower is gone; a component scaled to zero on purpose is not
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="fleetpulse", deployment="fleetpulse-web"}'
+        values: "2x5 0x20"
+      - series: 'kube_deployment_spec_replicas{namespace="fleetpulse", deployment="fleetpulse-web"}'
+        values: "2x25"
+      - series: 'kube_deployment_status_replicas_available{namespace="fleetpulse", deployment="fleetpulse-replay-worker"}'
+        values: "0x25"
+      - series: 'kube_deployment_spec_replicas{namespace="fleetpulse", deployment="fleetpulse-replay-worker"}'
+        values: "0x25"
+      - series: 'up{job="kube-state-metrics"}'
+        values: "1x25"
+    alert_rule_test:
+      - { eval_time: 8m, alertname: FleetPulseComponentUnavailable, exp_alerts: [] }
+      - eval_time: 15m
+        alertname: FleetPulseComponentUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: fleetpulse, deployment: fleetpulse-web }
+            exp_annotations:
+              summary: "fleetpulse-web has no available pod"
+              description: "None of its pods has been ready for 5 minutes. For the control tower this is the only alert. See docs/runbooks.md (Runbook: Component unavailable)."
+      - { eval_time: 20m, alertname: FleetPulseKubernetesStateMissing, exp_alerts: [] }
+
+  - name: a crash loop, a failed migration and a monitoring gap
+    interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="fleetpulse", pod="fleetpulse-api-1", container="api"}'
+        values: "0+1x20"
+      - series: 'kube_pod_container_status_restarts_total{namespace="fleetpulse", pod="fleetpulse-api-2", container="api"}'
+        values: "1x20"
+      - series: 'kube_job_failed{namespace="fleetpulse", job_name="fleetpulse-migrations", condition="true"}'
+        values: "0x5 1x15"
+      - series: 'up{job="kube-state-metrics"}'
+        values: "0x20"
+    promql_expr_test:
+      - expr: count by (alertname, pod, job_name) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - { labels: '{alertname="FleetPulseContainerRestarting", pod="fleetpulse-api-1"}', value: 1 }
+          - { labels: '{alertname="FleetPulseReleaseHookFailed", job_name="fleetpulse-migrations"}', value: 1 }
+          - { labels: '{alertname="FleetPulseKubernetesStateMissing"}', value: 1 }
+      - expr: count(ALERTS{alertname="FleetPulseReleaseHookFailed"}) or vector(0)
+        eval_time: 4m
+        exp_samples: [{ labels: "{}", value: 0 }]

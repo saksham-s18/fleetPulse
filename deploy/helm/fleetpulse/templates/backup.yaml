@@ -1,0 +1,152 @@
+{{- /*
+Scheduled logical backups with the scripts of ops/backup (files/backup is a copy that
+a unit test keeps identical): dump, restore into a throwaway server inside the same
+pod, then delete what retention no longer needs. Any failure fails the Job, which
+deploy/prometheus/kubernetes-rules.yml reports. See docs/backup-recovery.md.
+*/ -}}
+{{- if .Values.backup.enabled }}
+{{- $b := .Values.backup }}
+{{- $name := include "fleetpulse.componentFullname" (dict "root" . "name" "backup") }}
+{{- if not $b.existingSecret }}
+{{- fail "backup.existingSecret is required: a Secret with PGHOST, PGDATABASE, PGUSER and PGPASSWORD of a read-only role (see docs/backup-recovery.md)" }}
+{{- end }}
+{{- if eq $b.existingSecret (include "fleetpulse.secretName" .) }}
+{{- fail "backup.existingSecret must not be the application Secret: every pod reads that one, and backups need only a read-only role" }}
+{{- end }}
+{{- /* Not a claim of the chart: Helm would wait for it to be bound, which most storage
+does only when the first backup runs, and a release must never own its backups. */ -}}
+{{- if not $b.existingClaim }}
+{{- fail "backup.existingClaim is required: a PersistentVolumeClaim that you create once (see docs/backup-recovery.md)" }}
+{{- end }}
+{{- if lt (int $b.keep.daily) 1 }}
+{{- fail "backup.keep.daily must be at least 1" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" . "name" "backup") | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/backup/*.sh").AsConfig | nindent 2 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.componentLabels" (dict "root" . "name" "backup") | nindent 4 }}
+spec:
+  schedule: {{ $b.schedule | quote }}
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  # A run that could not start on time is made up for within these seconds.
+  startingDeadlineSeconds: {{ int $b.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "fleetpulse.componentLabels" (dict "root" . "name" "backup") | nindent 8 }}
+    spec:
+      backoffLimit: {{ int $b.backoffLimit }}
+      activeDeadlineSeconds: {{ int $b.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "fleetpulse.componentLabels" (dict "root" . "name" "backup") | nindent 12 }}
+          {{- with $b.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "fleetpulse.serviceAccountName" . }}
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml $b.podSecurityContext | nindent 12 }}
+          containers:
+            - name: backup
+              image: {{ include "fleetpulse.backupImage" . }}
+              imagePullPolicy: {{ $b.image.pullPolicy }}
+              command: ["bash", "/scripts/scheduled.sh", "/backups"]
+              # Optional libpq settings, for example PGPORT or PGSSLMODE.
+              envFrom:
+                - secretRef:
+                    name: {{ $b.existingSecret }}
+              env:
+                {{- range $key := list "PGHOST" "PGDATABASE" "PGUSER" "PGPASSWORD" }}
+                - name: {{ $key }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $b.existingSecret }}
+                      key: {{ $key }}
+                {{- end }}
+                {{- if $b.tls.caSecret }}
+                - name: PGSSLMODE
+                  value: verify-full
+                - name: PGSSLROOTCERT
+                  value: /etc/fleetpulse/postgres-ca/ca.crt
+                {{- end }}
+                - name: VERIFY
+                  value: {{ $b.verify | toString | quote }}
+                - name: KEEP_DAILY
+                  value: {{ int $b.keep.daily | quote }}
+                - name: KEEP_WEEKLY
+                  value: {{ int $b.keep.weekly | quote }}
+                - name: KEEP_MONTHLY
+                  value: {{ int $b.keep.monthly | quote }}
+              resources:
+                {{- toYaml $b.resources | nindent 16 }}
+              securityContext:
+                {{- toYaml $b.containerSecurityContext | nindent 16 }}
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /tmp
+                {{- if $b.tls.caSecret }}
+                - name: postgres-ca
+                  mountPath: /etc/fleetpulse/postgres-ca
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ $b.existingClaim }}
+            - name: scripts
+              configMap:
+                name: {{ $name }}
+                defaultMode: 0555
+            # Holds the restored database while a backup is verified.
+            - name: work
+              emptyDir:
+                sizeLimit: {{ $b.workVolume.sizeLimit }}
+            {{- if $b.tls.caSecret }}
+            - name: postgres-ca
+              secret:
+                secretName: {{ $b.tls.caSecret }}
+                defaultMode: 0440
+                items:
+                  - key: {{ $b.tls.caKey }}
+                    path: ca.crt
+            {{- end }}
+          {{- with $b.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $b.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

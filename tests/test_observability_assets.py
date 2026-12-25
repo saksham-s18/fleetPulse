@@ -158,12 +158,17 @@ def test_every_kind_of_report_has_a_counter_that_starts_at_zero() -> None:
 
 
 def test_every_alert_leads_to_a_runbook_that_exists() -> None:
-    rules = load_yaml(OPS / "prometheus" / "rules.yml")
+    files = (
+        OPS / "prometheus" / "rules.yml",
+        ROOT / "deploy" / "prometheus" / "kubernetes-rules.yml",
+    )
     text = (ROOT / "docs" / "runbooks.md").read_text(encoding="utf-8")
     runbooks = set(re.findall(r"^## Runbook: (.+)$", text, re.MULTILINE))
     contents = set(re.findall(r"^- \[(.+)\]\(#runbook-", text, re.MULTILINE))
 
-    alerts = [rule for group in rules["groups"] for rule in group["rules"]]
+    alerts = [
+        rule for path in files for group in load_yaml(path)["groups"] for rule in group["rules"]
+    ]
     assert len({rule["alert"] for rule in alerts}) == len(alerts)
     for rule in alerts:
         assert rule["labels"]["severity"] in {"critical", "warning", "info"}, rule["alert"]

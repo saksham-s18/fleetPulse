@@ -1,0 +1,89 @@
+# Restores a backup from the volume into a new, empty database, with the scripts that
+# the chart installed for the scheduled backups. Read docs/backup-recovery.md first.
+#
+# Needs the Secret fleetpulse-restore: PGHOST, PGUSER and PGPASSWORD of the role that
+# owns the application's database (the role for backups can only read).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fleetpulse-restore
+  namespace: fleetpulse
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        # Those of the backup job: the same NetworkPolicies apply.
+        app.kubernetes.io/name: fleetpulse
+        app.kubernetes.io/instance: fleetpulse
+        app.kubernetes.io/component: backup
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: restore
+          # backup.image of the release.
+          image: postgres:16-alpine
+          command:
+            - bash
+            - -euc
+            - |
+              cd /backups
+              ls -l
+              # By time, not by name: names start with that of the database.
+              newest="$(ls | sed -nE 's/^(.+-([0-9]{8}T[0-9]{6}Z))\.verified$/\2 \1.dump/p' |
+                sort | tail -n 1 | cut -d ' ' -f 2)"
+              dump="${DUMP:-$newest}"
+              cat "${dump%.dump}.manifest"
+              exec bash /scripts/restore.sh --hold-email "$dump"
+          env:
+            # File name of the backup. Empty: the newest verified one.
+            - name: DUMP
+              value: ""
+            - name: PGDATABASE
+              value: fleetpulse_restored
+          envFrom:
+            - secretRef:
+                name: fleetpulse-restore
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: backups
+              mountPath: /backups
+              readOnly: true
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: work
+              mountPath: /tmp
+      volumes:
+        - name: backups
+          persistentVolumeClaim:
+            claimName: fleetpulse-backup
+        - name: scripts
+          configMap:
+            name: fleetpulse-backup
+            defaultMode: 0555
+        - name: work
+          emptyDir: {}

@@ -2,12 +2,22 @@ FleetPulse {{ .Chart.AppVersion }} deployed as release "{{ .Release.Name }}" in 
 
 Image:   {{ include "fleetpulse.image" . }}
 Secret:  {{ .Values.secret.existingSecret }}{{ if .Values.secret.create }} (DEV ONLY: rendered by the chart){{ end }}
+Web:     {{ if .Values.web.enabled }}{{ include "fleetpulse.webImage" . }}{{ else }}disabled{{ end }}
+Address: {{ if .Values.ingress.enabled }}{{ if .Values.ingress.tls.secretName }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}{{ else }}no Ingress (ingress.enabled=false){{ end }}
+Backups: {{ if .Values.backup.enabled }}{{ .Values.backup.schedule }} UTC, {{ if .Values.backup.verify }}each one verified{{ else }}NOT verified{{ end }}{{ else }}not scheduled by this release (backup.enabled=false){{ end }}
 KEDA:    {{ if .Values.keda.enabled }}enabled (gps-worker, evaluation-worker){{ else }}disabled (fixed replica counts){{ end }}
+
+PostgreSQL: this release can open up to {{ include "fleetpulse.databaseConnections" . }} connections{{ if eq (int .Values.database.maxConnections) 0 }}; compare with
+`SHOW max_connections;`, or set database.maxConnections to have the chart check it{{ end }}.
 
 Check the rollout:
   kubectl -n {{ .Release.Namespace }} get deploy,pods -l app.kubernetes.io/instance={{ .Release.Name }}
 
-Reach the API locally:
+{{ if .Values.web.enabled }}Reach the control tower locally (cookies need the name localhost):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fleetpulse.componentFullname" (dict "root" . "name" "web") }} 8080:{{ .Values.web.service.port }}
+  open http://localhost:8080
+
+{{ end }}Reach the API locally:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fleetpulse.componentFullname" (dict "root" . "name" "api") }} 8000:{{ .Values.api.service.port }}
   curl -H "Host: {{ include "fleetpulse.apiProbeHost" . | default "localhost" }}" http://127.0.0.1:8000/health/ready
 

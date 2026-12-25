@@ -14,9 +14,26 @@
 # discovery.k8s.io/endpointslices in that namespace, and network access is
 # limited by the chart's NetworkPolicy (networkPolicy.ingress.metrics.from).
 # The METRICS_AUTH_TOKEN bearer token is sent to the API job only.
+
+# As in ops/prometheus/prometheus.yml. With the default of one minute each, an alert
+# can come three minutes after its cause.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# ops/prometheus/rules.yml and deploy/prometheus/kubernetes-rules.yml, next to
+# this file.
+rule_files: [rules.yml, kubernetes-rules.yml]
+
 scrape_configs:
+  # Backups, unavailable pods, failed releases (kubernetes-rules.yml). Clusters
+  # with kube-prometheus-stack scrape it already, under the same job name.
+  - job_name: kube-state-metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["kube-state-metrics.monitoring.svc.cluster.local:8080"]
+
   - job_name: fleetpulse-api
-    scrape_interval: 15s
     kubernetes_sd_configs:
       - role: endpointslice
         namespaces:
@@ -46,7 +63,6 @@ scrape_configs:
   # Workers serve metrics without a Host check or token; pod DNS names are used
   # for consistency.
   - job_name: fleetpulse-workers
-    scrape_interval: 15s
     kubernetes_sd_configs:
       - role: endpointslice
         namespaces:

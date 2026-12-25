@@ -1,0 +1,48 @@
+{{- /*
+One origin for browsers and devices: /api goes to the API, everything else to the
+control tower. Nothing else of the API is reachable from outside: /metrics, /health
+and /docs arrive at the control tower, which does not know them.
+The rules are checked in "fleetpulse.validateIngress" (_helpers.tpl).
+*/ -}}
+{{- if .Values.ingress.enabled }}
+{{- $i := .Values.ingress }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "fleetpulse.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fleetpulse.labels" . | nindent 4 }}
+  {{- with $i.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $i.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with $i.tls.secretName }}
+  tls:
+    - hosts:
+        - {{ $i.host | quote }}
+      secretName: {{ . }}
+  {{- end }}
+  rules:
+    - host: {{ $i.host | quote }}
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "fleetpulse.componentFullname" (dict "root" . "name" "api") }}
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "fleetpulse.componentFullname" (dict "root" . "name" "web") }}
+                port:
+                  name: http
+{{- end }}

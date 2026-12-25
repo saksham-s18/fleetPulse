@@ -30,6 +30,7 @@ foreach ($d in $deploys) {
 }
 
 $api = "$Release-api"
+$web = "$Release-web"
 Write-Step '2. Migrations'
 $current = (& $Kubectl --context $Context -n $Namespace exec "deploy/$api" -- alembic current 2>$null) -join ' '
 Assert-Equal "alembic current at head ($current)" $true ($current -match '\(head\)')
@@ -57,7 +58,7 @@ Write-Step '4. Worker health endpoints (kubectl exec)'
 # http.client returns 503 as a status instead of raising.
 $probe = "import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=5); c.request('GET',sys.argv[2]); print(c.getresponse().status)"
 foreach ($d in $deploys) {
-    if ($d -eq $api) { continue }
+    if ($d -eq $api -or $d -eq $web) { continue }
     # Worker containers expose exactly one port: metrics.
     $port = & $Kubectl --context $Context -n $Namespace get deploy $d -o 'jsonpath={.spec.template.spec.containers[0].ports[0].containerPort}'
     foreach ($path in '/health/live', '/health/ready') {
@@ -66,8 +67,12 @@ foreach ($d in $deploys) {
     }
 }
 
+Write-Step '5. Control tower (kubectl exec)'
+$page = (& $Kubectl --context $Context -n $Namespace exec "deploy/$web" -- wget -qO- http://127.0.0.1:8080/any/page 2>$null) -join ''
+Assert-Equal 'serves the application' $true ($page -match 'id=.root.')
+
 if (-not $SkipE2E) {
-    Write-Step '5. End-to-end: API -> Kafka -> gps-worker -> Redis'
+    Write-Step '6. End-to-end: API -> Kafka -> gps-worker -> Redis'
     Get-Content -Raw (Join-Path $PSScriptRoot 'smoke_e2e.py') | & $Kubectl --context $Context -n $Namespace exec -i "deploy/$api" -- python -
     Assert-Equal 'end-to-end GPS ingestion (exit code)' 0 $LASTEXITCODE
 }

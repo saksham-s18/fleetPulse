@@ -1,0 +1,14 @@
+# Volume for the scheduled backups (backup.existingClaim). Create it once; it does not
+# belong to the Helm release, so upgrades, rollbacks and `helm uninstall` leave it alone.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fleetpulse-backup
+  namespace: fleetpulse
+spec:
+  accessModes: ["ReadWriteOnce"]
+  # Choose encrypted storage that outlives the database:
+  # storageClassName: ...
+  resources:
+    requests:
+      storage: 100Gi

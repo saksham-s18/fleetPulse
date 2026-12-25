@@ -110,6 +110,32 @@ expect_success "${prod[@]}" "${smtp[@]}" --set email.smtp.username=u \
 expect_success "${dev[@]}" --set email.provider=capture --set email.fromAddress=n@example.com
 expect_success "${prod[@]}" --set notificationWorker.enabled=false
 
+# One origin over HTTPS: web application and /api behind the same host
+expect_failure "ingress.host is required" "${prod[@]}" --set ingress.host=
+expect_failure "ingress.tls.secretName is required" "${prod[@]}" --set ingress.tls.secretName=
+expect_failure "config.TRUSTED_PROXY_CIDRS must name" "${prod[@]}" --set config.TRUSTED_PROXY_CIDRS=
+expect_failure "must not trust every address" "${prod[@]}" --set config.TRUSTED_PROXY_CIDRS=0.0.0.0/0
+expect_failure "ingress.enabled requires web.enabled and api.enabled" "${prod[@]}" --set web.enabled=false
+expect_failure "AUTH_SESSION_COOKIE_SECURE must not be false" "${staging[@]}" \
+  --set-string config.AUTH_SESSION_COOKIE_SECURE=false
+expect_failure "AUTH_ENABLED must not be false" "${prod[@]}" --set-string config.AUTH_ENABLED=false
+expect_failure "web.mapTiles needs url and attribution" "${dev[@]}" \
+  --set web.mapTiles.url=https://tiles.example.com/x.png
+expect_failure "web.mapTiles.url must be an https address" "${prod[@]}" \
+  --set web.mapTiles.url=http://tiles.example.com/x.png --set web.mapTiles.attribution=x
+
+# Backups: a role of their own, a place to keep them
+expect_failure "backup.existingSecret is required" "${prod[@]}" --set backup.existingSecret=
+expect_failure "backup.existingSecret must not be the application Secret" "${prod[@]}" \
+  --set backup.existingSecret=fleetpulse-secrets
+expect_failure "backup.existingClaim is required" "${prod[@]}" --set backup.existingClaim=
+expect_failure "backup.keep.daily must be at least 1" "${prod[@]}" --set backup.keep.daily=0
+
+# PostgreSQL must have room for every connection the pools may open
+expect_failure "database connections, but database.maxConnections" "${prod[@]}" \
+  --set database.maxConnections=100
+expect_success "${prod[@]}" --set database.maxConnections=0
+
 # Explicit opt-ins that must keep working
 expect_success "${staging[@]}" --set kafka.security.protocol=PLAINTEXT \
   --set kafka.security.allowPlaintext=true --set kafka.security.sasl.mechanism= \

@@ -1,13 +1,14 @@
 apiVersion: v2
 name: fleetpulse
 description: >-
-  FleetPulse real-time fleet intelligence platform: API, Kafka consumer workers,
-  lease-based maintenance workers and the Alembic migration hook.
+  FleetPulse real-time fleet intelligence platform: control tower, API, Kafka
+  consumer workers, maintenance workers, migration hook and scheduled backups.
 type: application
 # Chart version (bump on every chart change).
-version: 0.1.0
-# Default image tag when image.tag is empty.
-appVersion: "0.1.0"
+version: 0.12.0
+# Default tag of both images. Equal to the version in pyproject.toml, the API's
+# default APP_VERSION and frontend/package.json (tests/test_deployment_assets.py).
+appVersion: "0.12.0"
 kubeVersion: ">=1.27.0-0"
 keywords:
   - fleet

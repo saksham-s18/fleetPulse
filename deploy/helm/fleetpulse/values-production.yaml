@@ -2,7 +2,8 @@
 # target environment before installing.
 # Requires: Secret `fleetpulse-secrets` managed outside Git (External Secrets,
 # Sealed Secrets, Vault, ...): DATABASE_URL, REDIS_URL, AUTH_JWT_SECRET and,
-# optionally, INTERNAL_SERVICE_TOKEN, METRICS_AUTH_TOKEN.
+# optionally, INTERNAL_SERVICE_TOKEN, METRICS_AUTH_TOKEN; `fleetpulse-backup`
+# (read-only database role) and `fleetpulse-tls` (certificate of ingress.host).
 
 image:
   # Prefer an immutable digest in production: image.digest: sha256:...
@@ -48,11 +49,35 @@ config:
   APP_ENV: production
   LOG_LEVEL: INFO
   LOG_FORMAT: json
-  ALLOWED_HOSTS: "api.fleetpulse.example.com,fleetpulse-api,fleetpulse-api.fleetpulse.svc,fleetpulse-api.fleetpulse.svc.cluster.local"
+  ALLOWED_HOSTS: "fleetpulse-api,fleetpulse-api.fleetpulse.svc,fleetpulse-api.fleetpulse.svc.cluster.local"
   DB_POOL_SIZE: "10"
   DB_MAX_OVERFLOW: "10"
   # GPS only from per-device credentials (no shared-credential ingestion).
   GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS: "true"
+  # The addresses of the ingress controller's pods (or of its load balancer).
+  TRUSTED_PROXY_CIDRS: "10.20.4.0/24"
+
+# `SHOW max_connections;` of the server.
+database:
+  maxConnections: 300
+
+ingress:
+  enabled: true
+  className: ""   # empty: the default class of the cluster
+  host: fleetpulse.example.com
+  tls:
+    secretName: fleetpulse-tls
+
+web:
+  replicaCount: 2
+  topologySpread:
+    enabled: true
+
+# Next to the provider's continuous archiving, not instead of it.
+backup:
+  enabled: true
+  existingSecret: fleetpulse-backup
+  existingClaim: fleetpulse-backup
 
 api:
   # Own Kafka principal (ACLs: kafka_topic_admin acls --role ...).
@@ -132,7 +157,6 @@ notificationWorker:
 # email:
 #   provider: smtp
 #   fromAddress: notifications@fleetpulse.example.com
-#   publicUrl: https://app.fleetpulse.example.com
 #   smtp:
 #     host: smtp.provider.example
 #     username: fleetpulse

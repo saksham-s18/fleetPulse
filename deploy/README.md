@@ -1,13 +1,18 @@
 # FleetPulse on Kubernetes
 
-This directory holds the Kubernetes deployment foundation:
+This directory holds everything for Kubernetes. To install, upgrade or roll back, start
+with [`docs/releases.md`](../docs/releases.md); this is the reference.
 
 | Path | Purpose |
 | --- | --- |
 | `../Dockerfile`, `../.dockerignore` | One image for the API, all workers and the migration Job |
+| `../frontend/Dockerfile` | Image of the control tower (unprivileged nginx) |
 | `helm/fleetpulse/` | Helm chart (no chart dependencies) |
 | `helm/fleetpulse/values-{dev,staging,production}.yaml` | Environment overrides |
-| `kind/` | Local Kind cluster: config, **dev-only** dependencies, values, scripts |
+| `backup/` | Volume claim for backups, and the Job that restores one |
+| `prometheus/` | Scrape configuration, and alerts from Kubernetes with their tests |
+| `kind/` | Local Kind cluster: config, **dev-only** dependencies, values, scripts, and `release_test.py` |
+| `rehearsal/` | Deployment and recovery rehearsal with Docker Compose |
 
 PostgreSQL, Kafka and Redis are **not** part of the chart. Production uses
 managed or separately operated services; `kind/dependencies.yaml` provides
@@ -52,6 +57,8 @@ docker build -t fleetpulse:<tag> .
 | `retention-worker` | `python -m app.workers.retention_worker` | PostgreSQL | **Singleton**, disabled by default |
 | `notification-worker` | `python -m app.workers.notification_worker` | PostgreSQL, SMTP server | Claims rows with `SKIP LOCKED`, N replicas safe |
 | `migrations` (hook Job) | `alembic upgrade head` | PostgreSQL | Once per install/upgrade |
+| `web` | nginx, image `fleetpulse-web`, port 8080 | None; `/api` goes to the API | Stateless, N replicas, PDB |
+| `backup` (CronJob) | `scheduled.sh`, image `postgres:16-alpine` | PostgreSQL (read-only role) | One at a time |
 
 Every worker gets `--metrics-port 9100` appended by the chart and
 `WORKER_METRICS_HOST=0.0.0.0` from the ConfigMap; it serves `/metrics`,
@@ -103,7 +110,10 @@ helm/fleetpulse/
     secret-dev.yaml           # DEV ONLY (secret.create=true)
     serviceaccount.yaml       # automountServiceAccountToken: false
     pdbs.yaml                 # API + Kafka consumers
-    networkpolicies.yaml      # default-deny ingress, API/metrics allow-lists, optional egress
+    networkpolicies.yaml      # default-deny ingress, API/web/metrics allow-lists, optional egress
+    web.yaml                  # control tower: configuration, Deployment, Service, PDB
+    ingress.yaml              # optional: /api to the API, everything else to the control tower
+    backup.yaml               # optional: CronJob and its scripts (files/backup)
     migrations-job.yaml       # pre-install/pre-upgrade hook: alembic upgrade head
     keda-scaledobjects.yaml   # optional (keda.enabled)
     NOTES.txt
@@ -122,6 +132,9 @@ Per component: `enabled`, `replicaCount`, `command`, `args`, `resources`
 `affinity`, `topologySpread` (soft spread over `kubernetes.io/hostname`).
 
 ### Install
+
+The complete procedure with every prerequisite is in
+[`docs/releases.md`](../docs/releases.md#first-installation). In short:
 
 ```bash
 # 1. Secret, managed outside Git (External Secrets / Sealed Secrets / Vault /
@@ -178,6 +191,17 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
   `fleetpulse-secrets`: every pod loads that one. With egress policies, set
   `networkPolicy.egress.destinations.smtp`. See
   [`docs/notifications.md`](../docs/notifications.md).
+* Control tower and Ingress: `web.*` and `ingress.*`. One host serves both, because the
+  API sends no CORS headers and the session cookie is `SameSite=Strict`. The host is
+  added to `ALLOWED_HOSTS` and used as `APP_PUBLIC_URL`. In staging and production the
+  chart refuses an Ingress without TLS or without `TRUSTED_PROXY_CIDRS`. `/metrics`,
+  `/health` and the API documentation have no route from outside. The Ingress uses only
+  `networking.k8s.io/v1`; annotations for your controller go to `ingress.annotations`.
+* Backups: `backup.*`, see
+  [`docs/backup-recovery.md`](../docs/backup-recovery.md#scheduled-backups-in-kubernetes).
+* Database connections: workers use `<worker>.dbPool`, the API `config.DB_POOL_SIZE` and
+  `DB_MAX_OVERFLOW`. With `database.maxConnections`, the chart adds up what all pods can
+  open during a rolling update and refuses what the server cannot hold.
 * Retention: `retention.enabled` -> `RETENTION_ENABLED` (default false);
   `retention.config` takes `RETENTION_*` overrides; `retentionWorker.enabled`
   (default false) deploys the worker.
@@ -199,6 +223,8 @@ helm upgrade --install fleetpulse deploy/helm/fleetpulse \
 | API (port 8000) | `/health/live`, 24 x 5 s | `/health/live` every 10 s | `/health/ready` every 10 s (PostgreSQL check, 503 when not ready) |
 | Workers (port 9100) | `/health/live`, 36 x 5 s | `/health/live` every 15 s | `/health/ready` every 10 s |
 
+* The control tower answers `/healthz` itself (port 8080), so an API outage does not
+  restart it.
 * Liveness never depends on PostgreSQL, so a database outage removes API pods
   from the Service (readiness) instead of restarting them.
 * A worker's liveness fails only when its main loop makes no progress for
@@ -364,6 +390,10 @@ cluster DNS name `<a-b-c-d>.<namespace>.pod.<clusterDomain>`:
   job only (worker endpoints need no token). Jobs are `fleetpulse-api` and
   `fleetpulse-workers` with a `service` label, which the alert rules in
   `ops/prometheus/rules.yml` (`job=~"fleetpulse-.*"`) already match.
+* The job `kube-state-metrics` feeds
+  [`deploy/prometheus/kubernetes-rules.yml`](prometheus/kubernetes-rules.yml): backups,
+  availability, restarts, failed hooks. Load both rule files. If your Prometheus reads
+  kube-state-metrics already, keep that job and load only the rules.
 * `/metrics` is still reachable only from `networkPolicy.ingress.metrics.from`
   peers (default: namespace `monitoring`) and, with `METRICS_AUTH_TOKEN`, only
   with the token. Do not route `/metrics` through a public ingress.
@@ -380,7 +410,8 @@ config into Kind and fails unless every API and worker target is up.
   the migration Job): no ingress unless allowed.
 * Per component: the API port accepts `networkPolicy.ingress.api.from` peers
   (default: namespace `ingress-nginx`); the API and worker metrics ports accept
-  `networkPolicy.ingress.metrics.from` (default: namespace `monitoring`).
+  `networkPolicy.ingress.metrics.from` (default: namespace `monitoring`). The control
+  tower accepts the same peers as the API, and may itself reach only the API.
 * Egress (`networkPolicy.egress.enabled`, default false) is least-privilege per
   component: DNS plus only the backends that component uses (e.g.
   `alert-monitor` -> PostgreSQL only, `evaluation-worker` -> PostgreSQL + Kafka),
@@ -474,6 +505,8 @@ driven by PostgreSQL job rows, not Kafka lag; scale them manually with
 | `APP_ENV` | development | staging | production |
 | `LOG_FORMAT` | text (DEBUG) | json | json |
 | `ALLOWED_HOSTS` | `*` | explicit | explicit |
+| Ingress with TLS | off | on | on |
+| Scheduled backups (daily/weekly/monthly kept) | off | on (3/1/0) | on (7/4/12) |
 | API replicas | 1 | 2 (spread) | 3 (spread, PDB) |
 | KEDA | off | off | values ready (min 2 / max 6 with 6 partitions); enable when KEDA is installed |
 | Egress policies | off | on | on (example CIDRs: replace) |
@@ -550,6 +583,10 @@ bash deploy/kind/scripts/install-app.sh && bash deploy/kind/scripts/smoke-test.s
 Clean up: `bash deploy/kind/scripts/cleanup.sh` (or `cleanup.ps1`) deletes only
 the `fleetpulse` kind cluster. Docker volumes, Compose containers and other
 clusters are untouched; the local `fleetpulse:*` images are kept.
+
+**Release test.** `python deploy/kind/release_test.py` uses a cluster of its own with a
+random name, installs the previous release and upgrades it to this one. See
+[`docs/releases.md`](../docs/releases.md#release-test).
 
 ## 7. Chart validation
 

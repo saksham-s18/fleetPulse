@@ -9,11 +9,13 @@ require_tools "${HELM}" "${KUBECTL}" "${KIND}" "${DOCKER}"
 require_cluster
 
 TAG="$(image_tag)"
+WEB_TAG="$(image_tag "${WEB_IMAGE_REPOSITORY}")"
 args=(
   upgrade --install "${RELEASE}" "${CHART_DIR}"
   --namespace "${NAMESPACE}" --create-namespace
   -f "${KIND_DIR}/values-kind.yaml"
-  --set "image.tag=${TAG}"
+  --set "image.repository=${IMAGE_REPOSITORY}" --set "image.tag=${TAG}"
+  --set "web.image.repository=${WEB_IMAGE_REPOSITORY}" --set "web.image.tag=${WEB_TAG}"
   --wait --timeout 10m
 )
 

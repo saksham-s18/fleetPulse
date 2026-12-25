@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router'
+import { useLocation, useNavigation, useSearchParams } from 'react-router'
 
 /** The current time, moving on every `interval` milliseconds. */
 export function useNow(interval = 1000): number {
@@ -24,6 +24,10 @@ export function useDebounced<T>(value: T, delay = 300): T {
 /** Filters and page number kept in the address, so a view can be shared and gone back to. */
 export function useFilters<K extends string>(names: readonly K[]) {
   const [params, setParams] = useSearchParams()
+  const { pathname } = useLocation()
+  const target = useNavigation().location
+  // Somebody has clicked on a link, and the code of that page is on its way.
+  const leaving = target !== undefined && target.pathname !== pathname
   const key = names.join()
   const values = useMemo(
     () =>
@@ -36,7 +40,9 @@ export function useFilters<K extends string>(names: readonly K[]) {
   const page = Math.max(1, Math.trunc(Number(params.get('page'))) || 1)
 
   const update = useCallback(
-    (changes: Partial<Record<K | 'page', string>>) =>
+    (changes: Partial<Record<K | 'page', string>>) => {
+      // Would take the place of that navigation: a search is applied with a delay.
+      if (leaving) return
       setParams(
         (current) => {
           const next = new URLSearchParams(current)
@@ -49,8 +55,9 @@ export function useFilters<K extends string>(names: readonly K[]) {
           return next
         },
         { replace: true },
-      ),
-    [setParams],
+      )
+    },
+    [setParams, leaving],
   )
   const setPage = useCallback(
     (next: number) =>

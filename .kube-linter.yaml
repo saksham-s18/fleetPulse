@@ -1,0 +1,7 @@
+# Configuration scan of the rendered chart (CI job "Security scans").
+checks:
+  exclude:
+    # Replicas are spread with topologySpreadConstraints instead.
+    - no-anti-affinity
+    # Hook Jobs: Helm deletes them when they succeed, and a failed one stays for its logs.
+    - job-ttl-seconds-after-finished

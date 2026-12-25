@@ -1,0 +1,13 @@
+# Secret scan of the whole history (CI job "Security scans").
+#   gitleaks git --config .gitleaks.toml .
+[extend]
+useDefault = true
+
+# Tests hold invented tokens, passwords and signing keys as constants. Only the rule
+# that guesses from names and randomness is off there; keys and tokens of real
+# services are still found.
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "invented values in tests"
+paths = ['''^tests/''', '''^frontend/(e2e|src)/.*\.(test|spec)\.tsx?$''']
