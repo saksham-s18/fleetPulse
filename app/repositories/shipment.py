@@ -35,12 +35,15 @@ class ShipmentRepository:
         self,
         *,
         status: ShipmentStatus | None,
+        search: str | None = None,
         offset: int,
         limit: int,
     ) -> tuple[list[Shipment], int]:
         filters: list[ColumnElement[bool]] = []
         if status is not None:
             filters.append(Shipment.status == status)
+        if search is not None:
+            filters.append(Shipment.reference.icontains(search, autoescape=True))
 
         total = await self._session.scalar(
             select(func.count()).select_from(Shipment).where(*filters)

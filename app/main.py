@@ -19,6 +19,7 @@ from app.api.routes import (
     assignments,
     audit,
     auth,
+    browser_session,
     device_credentials,
     devices,
     dlq,
@@ -278,6 +279,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(root.router)
     app.include_router(health.router)
     app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(browser_session.router, prefix="/api/v1")
     app.include_router(users.router, prefix="/api/v1")
     app.include_router(organizations.router, prefix="/api/v1")
     app.include_router(invitations.router, prefix="/api/v1")

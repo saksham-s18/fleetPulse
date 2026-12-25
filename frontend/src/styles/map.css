@@ -1,0 +1,162 @@
+/* The live map fills the window; on small screens the list goes below. */
+.live {
+  display: grid;
+  grid-template-columns: 21rem minmax(0, 1fr);
+  height: 100dvh;
+}
+.live__side {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+  padding: 1rem 0 0;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+.live__side > * {
+  padding-inline: 1rem;
+}
+.live__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+.live__detail {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  align-content: start;
+  gap: 1rem;
+  padding-block: 0.75rem 1.5rem;
+  border-top: 1px solid var(--line);
+}
+.live__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.125rem 0.75rem;
+  width: 100%;
+  min-height: 3.25rem;
+  padding: 0.5rem 1rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.live__item:hover {
+  background: var(--accent-wash);
+}
+.live__item:focus-visible {
+  outline-offset: -2px;
+}
+.live__item > :nth-child(even) {
+  justify-self: end;
+}
+.live__item small {
+  color: var(--ink-2);
+  font-size: 0.8125rem;
+}
+.live__counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.875rem;
+  font-size: 0.875rem;
+}
+.live__map {
+  position: relative;
+  min-height: 0;
+}
+.live__notice {
+  position: absolute;
+  top: 0.75rem;
+  left: 3.5rem;
+  right: 0.75rem;
+  z-index: 1000;
+  display: grid;
+  gap: 0.5rem;
+  max-width: 34rem;
+}
+.live__notice .notice {
+  box-shadow: 0 4px 16px rgb(10 30 32 / 0.16);
+}
+.map {
+  width: 100%;
+  height: 100%;
+  background: var(--page);
+}
+.map--inline {
+  height: 20rem;
+}
+.leaflet-container {
+  font: inherit;
+  font-size: 0.8125rem;
+}
+:root[data-theme='dark'] .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.85) saturate(0.6);
+}
+:root[data-theme='dark'] .leaflet-bar a,
+:root[data-theme='dark'] .leaflet-control-attribution {
+  background: var(--surface);
+  color: var(--ink);
+}
+:root[data-theme='dark'] .leaflet-control-attribution a {
+  color: var(--accent);
+}
+.marker {
+  display: grid;
+  place-items: center;
+  color: var(--ink);
+}
+.marker svg {
+  display: block;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.35));
+}
+.marker--selected::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border: 3px solid var(--ink);
+  border-radius: 50%;
+}
+.cluster {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border: 3px solid var(--surface);
+  border-radius: 50%;
+  background: var(--rail);
+  color: #fff;
+  font-family: var(--font-sign);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+}
+.marker-label {
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sign);
+  font-weight: 600;
+}
+@media (max-width: 60rem) {
+  .live {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+  }
+  .live__map {
+    order: -1;
+    height: 55dvh;
+  }
+  .live__side {
+    border-right: 0;
+  }
+  .live__list {
+    overflow: visible;
+  }
+}

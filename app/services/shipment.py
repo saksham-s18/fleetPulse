@@ -64,10 +64,12 @@ class ShipmentService:
         page: int,
         page_size: int,
         status: ShipmentStatus | None = None,
+        search: str | None = None,
     ) -> Page[ShipmentRead]:
         offset = (page - 1) * page_size
         shipments, total = await self._shipments.list(
             status=status,
+            search=search,
             offset=offset,
             limit=page_size,
         )

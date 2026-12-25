@@ -206,6 +206,12 @@ async def test_disabled_limiter_never_blocks() -> None:
     [
         {"app_env": "production", "auth_enabled": False, "auth_jwt_secret": SECRET},
         {"app_env": "staging", "auth_enabled": False, "auth_jwt_secret": SECRET},
+        {
+            "app_env": "production",
+            "auth_jwt_secret": SECRET,
+            "allowed_hosts": "api.example.com",
+            "auth_session_cookie_secure": False,
+        },
         {"auth_jwt_secret": "short"},
         {"auth_jwt_secret": "change-me-please-this-is-not-a-secret"},
         {

@@ -584,3 +584,16 @@ async def test_worker_alerts_belong_to_the_vehicles_organization(
             shipment = await session.get(Shipment, UUID(fleet.shipment["id"]))
             assert shipment is not None
             assert shipment.organization_id == fleet.organization_id
+
+
+async def test_shipment_search_does_not_reach_into_another_organization(
+    fleets: tuple[Fleet, Fleet],
+) -> None:
+    alpha, beta = fleets
+    reference = alpha.shipment["reference"]
+
+    own = (await alpha.owner.get("/shipments", params={"q": reference})).json()
+    foreign = (await beta.owner.get("/shipments", params={"q": reference})).json()
+
+    assert [item["id"] for item in own["items"]] == [alpha.shipment["id"]]
+    assert foreign["items"] == [] and foreign["total"] == 0

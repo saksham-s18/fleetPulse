@@ -1,0 +1,82 @@
+/* FleetPulse control tower. Asphalt and road signs: a petrol rail, cool paper,
+   Barlow (drawn after highway signs and number plates), and one road-paint yellow
+   that marks where you are. Status colours are reserved for status. */
+:root {
+  color-scheme: light;
+  --page: #edf1f0;
+  --surface: #ffffff;
+  --surface-2: #f6f8f7;
+  --ink: #14211f;
+  --ink-2: #4b5c5a;
+  --line: #d6dfdd;
+  --line-strong: #8a9a97;
+  --accent: #0b6470;
+  --accent-hover: #084d57;
+  --on-accent: #ffffff;
+  --accent-wash: #e2eff0;
+  --danger: #b3282a;
+  --danger-hover: #8f1f21;
+  --on-danger: #ffffff;
+  --danger-wash: #fbeaea;
+  --rail: #0f3a3f;
+  --rail-2: #174a50;
+  --rail-ink: #dcebea;
+  --rail-ink-2: #a5c3c2;
+  --paint: #f7c325;
+
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  --neutral: #7d8f8c;
+  --up-good: #006c10;
+  --up-bad: #a81f20;
+
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --stage-1: #84b9f3;
+  --stage-2: #338ced;
+  --stage-3: #1b64be;
+  --grid: #e3e9e8;
+  --axis: #b9c5c3;
+
+  --shadow-over: 0 12px 40px rgb(10 30 32 / 0.22);
+  --font: 'Barlow', 'Segoe UI', system-ui, sans-serif;
+  --font-sign: 'Barlow Semi Condensed', 'Barlow', 'Segoe UI', system-ui, sans-serif;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --page: #0d1517;
+  --surface: #152022;
+  --surface-2: #1b282b;
+  --ink: #e7efee;
+  --ink-2: #a2b4b2;
+  --line: #2a3a3e;
+  --line-strong: #6c8084;
+  --accent: #62c5cf;
+  --accent-hover: #8ad7de;
+  --on-accent: #06282d;
+  --accent-wash: #17363b;
+  --danger: #ef7b7b;
+  --danger-hover: #f49c9c;
+  --on-danger: #2b0808;
+  --danger-wash: #3a1c1d;
+  --rail: #0a2529;
+  --rail-2: #12363b;
+
+  --up-good: #53c556;
+  --up-bad: #f08a8a;
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --stage-1: #9dc8f7;
+  --stage-2: #519ced;
+  --stage-3: #2370cd;
+  --grid: #243336;
+  --axis: #47595c;
+  --shadow-over: 0 12px 40px rgb(0 0 0 / 0.6);
+}
