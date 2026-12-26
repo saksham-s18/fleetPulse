@@ -184,6 +184,7 @@ jobs:
       - run: docker compose config -q
       - run: docker compose --profile observability config -q
       - run: docker compose --profile kafka-secure config -q
+      - run: docker compose -f deploy/local/compose.yaml --profile simulator config -q
 
   monitoring:
     name: Prometheus configuration and alert rules

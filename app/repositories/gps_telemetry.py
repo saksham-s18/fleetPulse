@@ -8,16 +8,18 @@ Historical reads are PostgreSQL-only. They never touch the Redis live-location
 projection, which only stores the latest observation per vehicle.
 """
 
+from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.gps_telemetry import GpsTelemetry
 from app.models.vehicle import Vehicle
+from app.repositories.assignment import CarriedPeriod
 from app.schemas.gps import GpsEvent, GpsTelemetryOutcome
 from app.services.event_time import configured_policy, valid_telemetry_clause
 
@@ -100,10 +102,24 @@ class GpsTelemetryRepository:
         descending: bool,
         offset: int,
         limit: int,
+        carried: Sequence[CarriedPeriod] = (),
     ) -> tuple[list[GpsTelemetry], int]:
-        """Return one page of history for ``shipment_id`` plus the total count."""
+        """Return one page of history for ``shipment_id`` plus the total count.
+
+        A device rarely knows what its vehicle carries. Positions that name no
+        shipment belong to this one while a vehicle ``carried`` it.
+        """
+        on_the_way = [
+            and_(
+                GpsTelemetry.shipment_id.is_(None),
+                GpsTelemetry.vehicle_id == period.vehicle_id,
+                GpsTelemetry.recorded_at >= period.start,
+                *([] if period.end is None else [GpsTelemetry.recorded_at < period.end]),
+            )
+            for period in carried
+        ]
         return await self._history_page(
-            GpsTelemetry.shipment_id == shipment_id,
+            or_(GpsTelemetry.shipment_id == shipment_id, *on_the_way),
             start=start,
             end=end,
             descending=descending,

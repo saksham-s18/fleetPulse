@@ -17,15 +17,23 @@ const CASES: {
       ['/drivers', 'Add driver'],
       ['/devices', 'Register device'],
       ['/reports', 'Schedule a report'],
+      ['/maintenance', 'Schedule maintenance'],
+      ['/routes', 'Plan a route'],
+      ['/geofences', 'New geofence'],
     ],
   },
   {
     person: 'dispatcher',
-    may: [['/shipments', 'Create shipment']],
+    may: [
+      ['/shipments', 'Create shipment'],
+      ['/routes', 'Plan a route'],
+    ],
     mayNot: [
       ['/vehicles', 'Add vehicle'],
       ['/devices', 'Register device'],
       ['/reports', 'Schedule a report'],
+      ['/maintenance', 'Schedule maintenance'],
+      ['/geofences', 'New geofence'],
     ],
   },
   {
@@ -36,8 +44,11 @@ const CASES: {
       ['/drivers', 'Add driver'],
       ['/devices', 'Register device'],
       ['/reports', 'Schedule a report'],
+      ['/maintenance', 'Schedule maintenance'],
+      ['/routes', 'Plan a route'],
+      ['/geofences', 'New geofence'],
     ],
-    mayNot: [],
+    mayNot: [['/organization/members', 'Invite somebody']],
   },
 ]
 
@@ -45,7 +56,7 @@ for (const { person, may, mayNot } of CASES) {
   test(`offers the ${person} what the role includes`, async ({ page }) => {
     await signIn(page, person)
     await expect(heading(page, 'Overview')).toBeVisible()
-    await expect(menu(page).getByRole('link')).toHaveCount(10)
+    await expect(menu(page).getByRole('link')).toHaveCount(14)
     const action = (name: string) =>
       page.getByRole('button', { name }).or(page.getByRole('link', { name })).first()
     for (const [path, name] of may) {
@@ -61,6 +72,13 @@ for (const { person, may, mayNot } of CASES) {
     }
   })
 }
+
+test('says who may see the members of the organization', async ({ page }) => {
+  await signIn(page, 'dispatcher', '/organization/members')
+  await expect(heading(page, 'You cannot see this page')).toBeVisible()
+  await page.goto('/organization')
+  await expect(page.getByRole('link', { name: 'Members' })).toBeHidden()
+})
 
 test('an analyst sees a shipment without any way to change it', async ({ page }) => {
   await signIn(page, 'analyst', '/shipments?q=4100')

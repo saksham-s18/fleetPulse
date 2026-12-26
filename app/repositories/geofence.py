@@ -32,6 +32,7 @@ class GeofenceRepository:
         is_active: bool | None,
         vehicle_id: UUID | None,
         shape: GeofenceShape | None,
+        search: str | None = None,
         offset: int,
         limit: int,
     ) -> tuple[list[Geofence], int]:
@@ -42,6 +43,8 @@ class GeofenceRepository:
             filters.append(Geofence.vehicle_id == vehicle_id)
         if shape is not None:
             filters.append(Geofence.shape == shape)
+        if search is not None:
+            filters.append(Geofence.name.icontains(search, autoescape=True))
         total = await self._session.scalar(
             select(func.count()).select_from(Geofence).where(*filters)
         )

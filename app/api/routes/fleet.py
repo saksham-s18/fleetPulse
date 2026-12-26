@@ -25,16 +25,21 @@ from app.api.idempotency import (
 )
 from app.api.pagination import PageNumber
 from app.api.security import CurrentPrincipalDep, require_permission
-from app.models.enums import MaintenanceStatus
+from app.models.enums import MaintenanceKind, MaintenanceStatus
 from app.schemas.common import Page
 from app.schemas.driver import DriverAvailabilityUpdate, DriverRead
 from app.schemas.errors import ErrorResponse
 from app.schemas.fleet import (
     ActivityRead,
     DriverOverview,
+    FleetMaintenanceRead,
     MaintenanceCreate,
+    MaintenanceDue,
     MaintenanceFinish,
     MaintenanceRead,
+    MaintenanceSort,
+    MaintenanceSummary,
+    MaintenanceUpdate,
     PairingCreate,
     PairingRead,
     VehicleOverview,
@@ -243,6 +248,79 @@ async def deactivate_driver(driver_id: UUID, service: DriverServiceDep) -> Drive
 
 
 # -- maintenance ------------------------------------------------------------------------
+
+
+@maintenance.get(
+    "/maintenance",
+    response_model=Page[FleetMaintenanceRead],
+    summary="Maintenance of the whole fleet",
+    description="Planned work by date by default; `sort=finished` with the statuses `completed` "
+    "and `cancelled` is the service history.",
+    dependencies=_needs(Permission.VEHICLE_READ),
+)
+async def list_fleet_maintenance(
+    service: MaintenanceServiceDep,
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    maintenance_status: Annotated[
+        list[MaintenanceStatus] | None, Query(alias="status", max_length=4)
+    ] = None,
+    due: MaintenanceDue | None = None,
+    kind: MaintenanceKind | None = None,
+    vehicle_id: UUID | None = None,
+    q: Annotated[
+        str | None,
+        Query(min_length=1, max_length=100, description="Part of the title or registration."),
+    ] = None,
+    sort: MaintenanceSort = MaintenanceSort.SCHEDULED,
+) -> Page[FleetMaintenanceRead]:
+    return await service.list_fleet(
+        statuses=maintenance_status or [],
+        due=due,
+        kind=kind,
+        vehicle_id=vehicle_id,
+        search=q,
+        sort=sort,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@maintenance.get(
+    "/maintenance/summary",
+    response_model=MaintenanceSummary,
+    summary="How much maintenance is open in the fleet",
+    dependencies=_needs(Permission.VEHICLE_READ),
+)
+async def get_maintenance_summary(service: MaintenanceServiceDep) -> MaintenanceSummary:
+    return await service.summary()
+
+
+@maintenance.get(
+    "/maintenance/{maintenance_id}",
+    response_model=FleetMaintenanceRead,
+    summary="One maintenance record with its vehicle",
+    responses=_NOT_FOUND,
+    dependencies=_needs(Permission.VEHICLE_READ),
+)
+async def get_maintenance(
+    maintenance_id: UUID, service: MaintenanceServiceDep
+) -> FleetMaintenanceRead:
+    return await service.read(maintenance_id)
+
+
+@maintenance.patch(
+    "/maintenance/{maintenance_id}",
+    response_model=FleetMaintenanceRead,
+    summary="Change or reschedule maintenance that is not finished",
+    description="A new date brings new reminders.",
+    responses=_ERRORS,
+    dependencies=_needs(Permission.VEHICLE_WRITE),
+)
+async def update_maintenance(
+    maintenance_id: UUID, payload: MaintenanceUpdate, service: MaintenanceServiceDep
+) -> FleetMaintenanceRead:
+    return await service.update(maintenance_id, payload)
 
 
 @maintenance.post(

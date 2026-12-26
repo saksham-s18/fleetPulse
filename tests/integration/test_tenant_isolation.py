@@ -200,6 +200,8 @@ BY_ID: list[tuple[str, str, Any]] = [
     ("PATCH", "/routes/{route_id}", {"name": "Mine now"}),
     ("POST", "/routes/{route_id}/revisions", {"stops": ROUTE["stops"]}),
     ("GET", "/routes/{route_id}/revisions/1", None),
+    ("GET", "/routes/{route_id}/shipments", None),
+    ("DELETE", "/routes/{route_id}", None),
     ("GET", "/device-credentials/{credential_id}", None),
     ("POST", "/device-credentials/{credential_id}/rotate", {}),
     ("POST", "/device-credentials/{credential_id}/revoke", {"reason": "takeover"}),

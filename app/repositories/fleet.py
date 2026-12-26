@@ -15,6 +15,11 @@ from app.models.vehicle import Vehicle
 type PairingRow = tuple[DriverVehicleAssignment, Vehicle, Driver]
 
 
+_MAINTENANCE = select(MaintenanceRecord, Vehicle).join(
+    Vehicle, Vehicle.id == MaintenanceRecord.vehicle_id
+)
+
+
 class PairingRepository:
     """Who usually drives which vehicle, now and in the past."""
 
@@ -143,6 +148,69 @@ class MaintenanceRepository:
             .limit(limit)
         )
         return list(rows.scalars()), int(total or 0)
+
+    async def with_vehicle(self, record_id: UUID) -> tuple[MaintenanceRecord, Vehicle] | None:
+        rows = await self._session.execute(
+            _MAINTENANCE.where(MaintenanceRecord.id == record_id).execution_options(
+                populate_existing=True
+            )
+        )
+        row = rows.one_or_none()
+        return None if row is None else (row[0], row[1])
+
+    async def list_page(
+        self,
+        filters: Sequence[ColumnElement[bool]],
+        *,
+        search: str | None,
+        finished_first: bool,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[tuple[MaintenanceRecord, Vehicle]], int]:
+        """Maintenance of the whole fleet with its vehicles."""
+        conditions = list(filters)
+        if search is not None:
+            conditions.append(
+                or_(
+                    MaintenanceRecord.title.icontains(search, autoescape=True),
+                    Vehicle.registration_number.icontains(search, autoescape=True),
+                )
+            )
+        selected = _MAINTENANCE.where(*conditions)
+        total = await self._session.scalar(
+            selected.with_only_columns(func.count(), maintain_column_froms=True)
+        )
+        order = (
+            MaintenanceRecord.finished_at.desc().nulls_last()
+            if finished_first
+            else MaintenanceRecord.scheduled_for.asc().nulls_last()
+        )
+        rows = await self._session.execute(
+            selected.order_by(order, MaintenanceRecord.created_at, MaintenanceRecord.id)
+            .offset(offset)
+            .limit(limit)
+        )
+        return [(record, vehicle) for record, vehicle in rows], int(total or 0)
+
+    async def count_each(self, **conditions: ColumnElement[bool]) -> dict[str, int]:
+        """How many records meet each condition, counted in one pass."""
+        row = (
+            await self._session.execute(
+                select(
+                    *(
+                        func.count().filter(condition).label(name)
+                        for name, condition in conditions.items()
+                    )
+                )
+                .select_from(MaintenanceRecord)
+                .where(
+                    MaintenanceRecord.status.in_(
+                        [MaintenanceStatus.SCHEDULED, MaintenanceStatus.IN_PROGRESS]
+                    )
+                )
+            )
+        ).one()
+        return {name: int(count) for name, count in row._mapping.items()}
 
 
 class DeviceRepository:

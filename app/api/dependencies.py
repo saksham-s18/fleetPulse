@@ -185,8 +185,11 @@ def get_driver_pairing_service(session: SessionDep) -> DriverPairingService:
     return DriverPairingService(session)
 
 
-def get_maintenance_service(session: SessionDep) -> MaintenanceService:
-    return MaintenanceService(session)
+def get_maintenance_service(
+    session: SessionDep,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> MaintenanceService:
+    return MaintenanceService(session, due_within_days=settings.notification_maintenance_due_days)
 
 
 def get_fleet_overview_service(session: SessionDep) -> FleetOverviewService:

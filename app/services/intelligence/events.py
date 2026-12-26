@@ -8,8 +8,8 @@ truth and a transactional outbox: the notification worker drains the rows marked
 forwards rows to Kafka would be another consumer (``published_at``), not a second
 source of truth.
 
-Not only the engine writes events: deliveries, silent vehicles and devices, due
-maintenance and expiring licences are recorded here too, so there is one log of
+Not only the engine writes events: deliveries, geofence crossings, silent vehicles
+and devices, due maintenance and expiring licences are recorded here too, so there is one log of
 what happened to a fleet.
 
 Contract
@@ -61,6 +61,8 @@ class EventType(StrEnum):
     DELAY_RECOVERED = "shipment.delay_recovered"
     ROUTE_DEVIATION = "vehicle.route_deviation"
     ROUTE_REJOINED = "vehicle.route_rejoined"
+    GEOFENCE_ENTERED = "vehicle.geofence_entered"
+    GEOFENCE_LEFT = "vehicle.geofence_left"
     TRIP_STARTED = "vehicle.trip_started"
     TRIP_COMPLETED = "vehicle.trip_completed"
     STOP_STARTED = "vehicle.stop_started"
@@ -121,6 +123,16 @@ class RouteRejoined(EventPayload):
     deviation_meters: float
     position: Position
     resolved_alerts: int
+
+
+class GeofenceCrossed(EventPayload):
+    """Payload of ``vehicle.geofence_entered`` and ``vehicle.geofence_left``."""
+
+    geofence_id: UUID
+    #: As it was called then: the geofence may be renamed or deleted later.
+    geofence_name: str
+    position: Position
+    alert_id: UUID
 
 
 class TripStarted(EventPayload):
@@ -208,6 +220,8 @@ PAYLOADS: dict[EventType, type[EventPayload]] = {
     EventType.DELAY_RECOVERED: DelayChanged,
     EventType.ROUTE_DEVIATION: RouteDeviation,
     EventType.ROUTE_REJOINED: RouteRejoined,
+    EventType.GEOFENCE_ENTERED: GeofenceCrossed,
+    EventType.GEOFENCE_LEFT: GeofenceCrossed,
     EventType.TRIP_STARTED: TripStarted,
     EventType.TRIP_COMPLETED: TripCompleted,
     EventType.STOP_STARTED: StopStarted,
@@ -231,6 +245,8 @@ NOTIFIABLE: frozenset[EventType] = frozenset(
         EventType.DELAY_RECOVERED,
         EventType.SHIPMENT_DELIVERED,
         EventType.ROUTE_DEVIATION,
+        EventType.GEOFENCE_ENTERED,
+        EventType.GEOFENCE_LEFT,
         EventType.PROLONGED_STOP,
         EventType.VEHICLE_INACTIVE,
         EventType.DEVICE_DISCONNECTED,
@@ -277,14 +293,18 @@ async def record_event(
     shipment_id: UUID | None,
     correlation_id: str | None,
     driver_id: UUID | None = None,
+    notify: bool = True,
 ) -> bool:
-    """Append one event unless its ``dedupe_key`` exists; ``True`` if written."""
+    """Append one event unless its ``dedupe_key`` exists; ``True`` if written.
+
+    ``notify=False`` keeps a notifiable event as history that is not announced.
+    """
     expected = PAYLOADS[event_type]
     if not isinstance(payload, expected):
         raise TypeError(f"{event_type} needs a {expected.__name__} payload")
     if len(dedupe_key) > 200:
         raise ValueError("dedupe_key is longer than 200 characters")
-    pending = event_type in NOTIFIABLE and get_settings().notifications_enabled
+    pending = notify and event_type in NOTIFIABLE and get_settings().notifications_enabled
     statement = (
         pg_insert(IntelligenceEvent)
         .values(

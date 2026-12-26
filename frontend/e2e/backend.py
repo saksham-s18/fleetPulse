@@ -103,8 +103,11 @@ def configure() -> str:
         AUTH_ENABLED="true",
         AUTH_JWT_SECRET=secrets.token_urlsafe(48),
         AUTH_LOGIN_RATE_LIMIT_ENABLED="false",
+        ORGANIZATION_SELF_REGISTRATION_ENABLED="true",
         AUTH_ACCESS_TOKEN_TTL_SECONDS=os.environ.get("E2E_ACCESS_TOKEN_SECONDS", "900"),
         ANALYTICS_CACHE_TTL_SECONDS="0",
+        # A geofence that a test draws counts from the next position on.
+        EVALUATION_CACHE_TTL_SECONDS="1",
         LOG_LEVEL="WARNING",
     )
     from app.core.config import Settings
@@ -285,7 +288,7 @@ class Fleet:
 
 
 async def seed(fleet: Fleet, client: Any) -> None:
-    """Three organizations; people of every role; one fleet with a past and a present."""
+    """Five organizations; people of every role; one fleet with a past and a present."""
     from sqlalchemy import select, text
 
     from app.models import Organization, OrganizationMembership, User
@@ -304,18 +307,23 @@ async def seed(fleet: Fleet, client: Any) -> None:
         rhine = Organization(name="Rhine Cargo", slug="rhine")
         closed = Organization(name="Dormant Freight", slug="dormant")
         fresh = Organization(name="Fresh Start Haulage", slug="fresh")
+        harbour = Organization(name="Harbour Freight", slug="harbour")
         north.settings = {"timezone": "Europe/Berlin"}
-        session.add_all([north, rhine, closed, fresh])
+        session.add_all([north, rhine, closed, fresh, harbour])
         await session.flush()
         people: list[tuple[str, Organization, OrganizationRole]] = [
             ("owner", north, OrganizationRole.OWNER),
             ("manager", north, OrganizationRole.FLEET_MANAGER),
             ("dispatcher", north, OrganizationRole.DISPATCHER),
+            # Signing out ends all sessions of a person, so no other test may be this one.
+            ("commuter", north, OrganizationRole.DISPATCHER),
             ("analyst", north, OrganizationRole.ANALYST),
             ("both", north, OrganizationRole.DISPATCHER),
             ("both", rhine, OrganizationRole.ANALYST),
             ("dormant", closed, OrganizationRole.OWNER),
             ("fresh", fresh, OrganizationRole.OWNER),
+            ("founder", harbour, OrganizationRole.OWNER),
+            ("clerk", harbour, OrganizationRole.DISPATCHER),
             ("revoked", north, OrganizationRole.DISPATCHER),
         ]
         users: dict[str, User] = {}
@@ -483,6 +491,31 @@ async def seed(fleet: Fleet, client: Any) -> None:
             "recipient_ids": [str(recipient)],
         },
     )
+
+    # Before the vehicles report, so that they are seen leaving and passing.
+    for geofence in (
+        {
+            "name": "Depot Berlin",
+            "shape": "circle",
+            "center_latitude": BERLIN[0],
+            "center_longitude": BERLIN[1],
+            "radius_meters": 6000,
+            "notify_on_exit": True,
+        },
+        {
+            "name": "Wittstock interchange",
+            "description": "Slot booking: call the customer when a vehicle passes.",
+            "shape": "polygon",
+            "vertices": [
+                {"latitude": latitude, "longitude": longitude}
+                for latitude, longitude in [
+                    (53.08, 12.32), (53.13, 12.05), (53.22, 12.02), (53.24, 12.2), (53.17, 12.36),
+                ]
+            ],
+            "notify_on_enter": True,
+        },
+    ):  # fmt: skip
+        await send("POST", "/geofences", geofence)
 
     await fleet.catch_up(now)
     async with fleet.factory() as session:

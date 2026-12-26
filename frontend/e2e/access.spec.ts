@@ -17,31 +17,61 @@ const PAGES = [
   '/analytics/shipments',
   '/analytics/routes',
   '/reports',
+  '/maintenance',
+  '/maintenance/running',
+  '/maintenance/history',
+  '/maintenance/record/@',
+  '/routes',
+  '/routes/@',
+  '/routes/@/edit',
+  '/geofences',
+  '/geofences/@',
+  '/geofences/@/edit',
+  '/organization',
+  '/organization/members',
+  '/organization/invitations',
+  '/organization/activity',
+  '/invitation',
+  '/register',
   '/account',
 ]
+/** Where to find one of each, for the addresses above that need a record. */
+const RECORDS = {
+  '/shipments/@': ['/shipments?q=4101', 'NL-2026-4101'],
+  '/maintenance/record/@': ['/maintenance', 'General inspection'],
+  '/routes/@': ['/routes', 'Berlin to Hamburg'],
+  '/geofences/@': ['/geofences', 'Wittstock interchange'],
+} as const
 
-async function visit(page: Page, path: string, shipment: string) {
-  await page.goto(path.replace('/shipments/@', shipment))
+type Records = Map<string, string>
+
+async function visit(page: Page, path: string, records: Records) {
+  const place = Object.keys(RECORDS).find((base) => path.startsWith(base))
+  await page.goto(place ? path.replace(place, records.get(place) ?? '') : path)
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
   await expect(page.getByLabel('Loading')).toHaveCount(0)
   await expect(page.locator('.skeleton')).toHaveCount(0)
 }
 
-async function anyShipment(page: Page) {
-  await page.goto('/shipments?q=4101')
-  const link = page.getByRole('link', { name: 'NL-2026-4101' })
-  return (await link.getAttribute('href')) ?? ''
+async function findRecords(page: Page): Promise<Records> {
+  const found: Records = new Map()
+  for (const [base, [list, name]] of Object.entries(RECORDS)) {
+    await page.goto(list)
+    const link = page.getByRole('table').getByRole('link', { name })
+    found.set(base, (await link.getAttribute('href')) ?? '')
+  }
+  return found
 }
 
 for (const scheme of ['light', 'dark'] as const) {
   test(`has no accessibility violations (${scheme})`, async ({ page }) => {
-    test.setTimeout(120_000)
+    test.setTimeout(180_000)
     await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' })
     await signIn(page, 'owner')
-    const shipment = await anyShipment(page)
+    const records = await findRecords(page)
     const found: string[] = []
     for (const path of PAGES) {
-      await visit(page, path, shipment)
+      await visit(page, path, records)
       const { violations } = await new AxeBuilder({ page })
         .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'])
         .analyze()
@@ -54,12 +84,12 @@ for (const scheme of ['light', 'dark'] as const) {
 
 for (const width of [390, 820]) {
   test(`fits a window of ${width} pixels`, async ({ page }) => {
-    test.setTimeout(90_000)
+    test.setTimeout(150_000)
     await page.setViewportSize({ width, height: 844 })
     await signIn(page, 'owner')
-    const shipment = await anyShipment(page)
+    const records = await findRecords(page)
     for (const path of PAGES) {
-      await visit(page, path, shipment)
+      await visit(page, path, records)
       const beyond = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       )

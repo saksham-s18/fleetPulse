@@ -81,3 +81,61 @@ def test_local_services_are_reachable_from_this_machine_only() -> None:
     assert published
     for port in published:
         assert port.startswith(("127.0.0.1:", "${PUBLISH_HOST:-127.0.0.1}:")), port
+
+
+LOCAL = ROOT / "deploy" / "local"
+
+
+def test_the_local_stack_publishes_the_web_application_and_nothing_else() -> None:
+    services = load_yaml(LOCAL / "compose.yaml")["services"]
+    published = {name: item["ports"] for name, item in services.items() if item.get("ports")}
+
+    assert list(published) == ["web"]
+    assert all(port.startswith("127.0.0.1:") for port in published["web"])
+
+
+def test_the_local_stack_runs_every_worker_that_production_runs() -> None:
+    """Except the clean-up of old data, which deletes and is therefore switched on by choice."""
+
+    def workers(parts: dict[str, Any]) -> set[str]:
+        commands = [part["command"] for part in parts.values() if "command" in (part or {})]
+        return {word for command in commands for word in command if "app.workers." in word}
+
+    services = load_yaml(LOCAL / "compose.yaml")["services"]
+    values = load_yaml(CHART / "values.yaml")
+    production = workers({key: item for key, item in values.items() if isinstance(item, dict)})
+    assert len(production) == 7
+    assert workers(services) == production - {"app.workers.retention_worker"}
+    for name, item in services.items():
+        if name.endswith(("worker", "monitor", "api", "web", "postgres", "redis", "kafka")):
+            assert "healthcheck" in item, name
+            assert "mem_limit" in item, name
+
+
+def test_the_local_stack_has_no_fixed_passwords_and_shares_nothing() -> None:
+    text = (LOCAL / "compose.yaml").read_text(encoding="utf-8")
+    stack = yaml.safe_load(text)
+    development = load_yaml(ROOT / "compose.yaml")
+
+    assert stack["name"] == "fleetpulse-local"
+    assert not any("container_name" in item for item in stack["services"].values())
+    assert not any("env_file" in item for item in stack["services"].values())
+    assert stack["services"]["postgres"]["environment"]["POSTGRES_PASSWORD_FILE"]
+    assert "POSTGRES_PASSWORD:" not in text
+    assert "AUTH_JWT_SECRET" not in text
+    # Without a name of their own the volumes carry the project's.
+    assert all(volume is None for volume in stack["volumes"].values())
+    assert not set(stack["volumes"]) & set(development["volumes"])
+
+
+def test_the_web_settings_of_every_environment_have_the_same_keys() -> None:
+    files = [
+        ROOT / "frontend" / "public" / "config.json",
+        ROOT / "frontend" / "docker" / "config.json",
+        LOCAL / "config.json",
+    ]
+    keys = [set(json.loads(path.read_text(encoding="utf-8"))) for path in files]
+
+    assert keys[0] == keys[1] == keys[2]
+    # Asking a third party for the map is decided by whoever installs the application.
+    assert json.loads(files[1].read_text(encoding="utf-8"))["mapTiles"] is None

@@ -83,9 +83,20 @@ repository currently contains these milestones:
   verified scheduled backups, alerts from Kubernetes, security scans, and a test that
   installs, upgrades, rolls back, loses and recovers a release. See
   [`docs/releases.md`](docs/releases.md).
+- **Complete product (M13)** — organizations, geofences, routes and the maintenance of the
+  whole fleet in the control tower, and the complete application on one computer with one
+  command. See [`docs/local.md`](docs/local.md).
 
-Authentication, retention, partitioning and Kubernetes manifests remain
-intentionally out of scope.
+## Try it
+
+```bash
+docker compose -f deploy/local/compose.yaml up -d --build --wait
+```
+
+starts everything — web application, API, workers, PostgreSQL, Kafka and Redis — on
+<http://localhost:8080>. It needs Docker only. First steps, vehicles that move, settings and
+troubleshooting: [`docs/local.md`](docs/local.md). The rest of this file is about working on
+the code and operating it.
 
 ## Technology stack
 
@@ -315,6 +326,7 @@ fleetpulse/
 |   |-- __init__.py
 |   |-- __main__.py              # python -m simulator
 |   |-- cli.py                   # Arguments, discovery and signal handling
+|   |-- devices.py               # Device credentials for the time of a run
 |   |-- generator.py             # Deterministic event generation
 |   |-- geo.py                   # Haversine distance and bearing helpers
 |   |-- routes.py                # Predefined routes and interpolation
@@ -339,7 +351,7 @@ logs and representations.
 | Variable                   | Default                                                  | Notes                                      |
 | -------------------------- | -------------------------------------------------------- | ------------------------------------------ |
 | `APP_NAME`                 | `FleetPulse API`                                         | FastAPI title                              |
-| `APP_VERSION`              | `0.12.0`                                                 | Reported by the API and OpenAPI            |
+| `APP_VERSION`              | `0.13.0`                                                 | Reported by the API and OpenAPI            |
 | `APP_ENV`                  | `development`                                            | `development`, `staging`, `production`, `test` |
 | `LOG_LEVEL`                | `INFO`                                                   | `DEBUG` … `CRITICAL`                       |
 | `DATABASE_URL`             | `postgresql+asyncpg://fleetpulse@localhost:5432/fleetpulse` | Async DSN; set a password in `.env`     |
@@ -478,7 +490,8 @@ that has a usable device credential, and cannot report GPS at all when
 `GPS_INGEST_REQUIRE_DEVICE_CREDENTIALS=true`. See
 [Device identity and ingestion protection](#device-identity-and-ingestion-protection).
 
-Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
+Route mapping (vehicles, drivers and devices in more detail:
+[`docs/fleet-management.md`](docs/fleet-management.md); API paths are under `/api/v1`; `/metrics` is top-level):
 
 | Route | Permission |
 | ----- | ---------- |
@@ -489,8 +502,9 @@ Route mapping (API paths are under `/api/v1`; `/metrics` is top-level):
 | `GET /drivers`, `GET /drivers/{id}` | `driver:read` |
 | `POST /shipments`, `PATCH /shipments/{id}`, `PATCH /shipments/{id}/status` | `shipment:write` |
 | `GET /shipments`, `GET /shipments/{id}` | `shipment:read` |
-| `POST /routes`, `PATCH /routes/{id}`, `POST /routes/{id}/revisions` | `route:write` |
+| `POST /routes`, `PATCH /routes/{id}`, `DELETE /routes/{id}`, `POST /routes/{id}/revisions` | `route:write` |
 | `GET /routes`, `GET /routes/{id}`, `GET /routes/{id}/revisions/{revision}` | `route:read` |
+| `GET /routes/{id}/shipments` | `route:read`, `shipment:read` and `vehicle:read` |
 | `PUT /shipments/{id}/route`, `DELETE /shipments/{id}/route` | `shipment:write` |
 | `GET /shipments/{id}/route`, `GET /shipments/{id}/route-history`, `GET /shipments/{id}/intelligence`, `GET /shipments/{id}/intelligence/events` | `shipment:read` |
 | `GET /vehicles/{id}/intelligence` | `location:read` |
@@ -692,8 +706,7 @@ curl -s -X POST "$API/api/v1/locations" -H "X-Device-Token: $DEVICE_TOKEN" \
 
 Limitations: credentials are bearer secrets (no mutual TLS or request
 signing), so TLS termination in front of the API is required; the duplicate
-guard covers device submissions only and only within its TTL; the simulator
-still uses shared credentials, so it cannot report enrolled vehicles; a
+guard covers device submissions only and only within its TTL; a
 credential's vehicle binding cannot be changed (revoke and issue a new one).
 
 ### Security configuration rules
@@ -1049,7 +1062,7 @@ python -m simulator --dry-run --vehicle-id 0b6f2c9a-1d2e-4f3a-8b7c-9d0e1f2a3b4c 
 | Option            | Default                                  | Purpose                                              |
 | ----------------- | ---------------------------------------- | ---------------------------------------------------- |
 | `--api-url`       | `http://127.0.0.1:8000`                  | FleetPulse API used to discover active vehicles       |
-| `--ingestion-url` | `http://127.0.0.1:8000/api/v1/locations`  | HTTP endpoint that receives GPS events               |
+| `--ingestion-url` | `/api/v1/locations` of `--api-url`       | HTTP endpoint that receives GPS events               |
 | `--vehicles`      | `5`                                      | Maximum number of active vehicles to simulate        |
 | `--interval`      | `1.0`                                    | Seconds between GPS updates                          |
 | `--duration`      | `60`                                     | Total run time; `0` runs until interrupted           |
@@ -1057,13 +1070,22 @@ python -m simulator --dry-run --vehicle-id 0b6f2c9a-1d2e-4f3a-8b7c-9d0e1f2a3b4c 
 | `--vehicle-id`    | none                                     | Repeatable explicit UUID; bypasses API discovery     |
 | `--timeout`       | `10`                                     | HTTP timeout for discovery and publishing            |
 | `--dry-run`       | off                                      | Log events instead of sending HTTP requests          |
+| `--email`         | none                                     | Signs in as this member and reports as the devices of the vehicles; password from `FLEETPULSE_PASSWORD` or a prompt |
 | `--token`         | none                                     | Bearer access token for a FleetPulse user            |
 | `--service-token` | none                                     | `X-Service-Token` for a machine client; mutually exclusive with `--token` |
 | `--log-level`     | `INFO`                                   | `DEBUG` through `CRITICAL`                           |
 
-When `AUTH_ENABLED=true`, discovery and ingestion require credentials. Log in
-through `POST /api/v1/auth/login` and pass the access token, or use the internal
-service token when no human session exists:
+When `AUTH_ENABLED=true`, discovery and ingestion require credentials. Vehicles of an
+organization accept positions from their own devices only. For them, name a member who may
+manage devices (owner, admin or fleet manager). The simulator issues every vehicle a
+credential for this run and revokes it at the end:
+
+```powershell
+python -m simulator --email you@example.com --vehicles 5 --duration 120
+```
+
+For the default organization a platform account's access token from
+`POST /api/v1/auth/login` or the internal service token works too:
 
 ```powershell
 python -m simulator --vehicles 5 --duration 120 --token $env:FLEETPULSE_TOKEN
@@ -1108,8 +1130,8 @@ Known limitations as of Milestone 7.2:
   failed publication.
 - GPS history is read-only and paginated; retention and partitioning are not
   implemented (Redis repair is covered by the replay worker).
-- There are no retries, backoff, batching, authentication or TLS client
-  settings in the HTTP transport.
+- There are no retries, backoff, batching or TLS client settings in the HTTP
+  transport.
 - Vehicle discovery requires a running API and database. `--vehicle-id` allows
   the simulator to run without them.
 - The simulator is a repository tool and is not part of the installed wheel
@@ -1201,6 +1223,7 @@ exception details:
 | 404    | `not_found`        | Unknown entity or route, or an entity of another organization |
 | 404    | `invitation_invalid` | Unknown, used, revoked or expired invitation token |
 | 409    | `conflict`         | Duplicate value, active assignment or invalid transition |
+| 409    | `stale_update`     | Somebody changed the record after it was read (`expected_updated_at`, `based_on_revision`) |
 | 409    | `event_in_flight`  | The same GPS `event_id` is still being published (`Retry-After`) |
 | 409    | `idempotency_resource_gone` / `idempotency_replay_unavailable` | Idempotent replay cannot return the original result |
 | 413    | `payload_too_large` | Body larger than `MAX_REQUEST_BODY_BYTES`  |
@@ -2367,9 +2390,9 @@ curl -X POST http://127.0.0.1:8000/api/v1/geofences -H "Content-Type: applicatio
 | Endpoint | Meaning |
 | --- | --- |
 | `POST /api/v1/geofences` | `201`. Validation errors are `422` (see below). Unknown `vehicle_id` is `404`. |
-| `GET /api/v1/geofences` | Newest first; filters `vehicle_id`, `is_active`, `shape`; paging. |
+| `GET /api/v1/geofences` | Newest first; filters `vehicle_id`, `is_active`, `shape`, `q` (part of the name); paging. |
 | `GET /api/v1/geofences/{id}` | One geofence. |
-| `PATCH /api/v1/geofences/{id}` | Partial update. Geometry is replaced as a whole (send `shape` with its fields); `"vehicle_id": null` makes it fleet-wide. |
+| `PATCH /api/v1/geofences/{id}` | Partial update. Geometry is replaced as a whole (send `shape` with its fields); `"vehicle_id": null` makes it fleet-wide. With `expected_updated_at`, `409 stale_update` if somebody changed it since. |
 | `POST /api/v1/geofences/{id}/deactivate`, `/activate` | Idempotent. Deactivated geofences are ignored by the evaluator but kept. Activating resets the per-vehicle states. |
 | `DELETE /api/v1/geofences/{id}` | `204`. Alerts that referenced it are kept (`geofence_id` becomes `null`). |
 | `GET /api/v1/geofences/{id}/vehicles?state=inside` | Per-vehicle state (`inside`/`outside`, pending transition, last event). |
@@ -2396,6 +2419,9 @@ Semantics:
 - The state change and its alert are written in **one transaction**; the alert's
   `dedupe_key` contains the confirming event id, so a crash can never leave one
   without the other and a redelivery never duplicates the alert.
+- The same transaction adds `vehicle.geofence_entered` or `vehicle.geofence_left` to the
+  event log. With `notify_on_enter` / `notify_on_exit` (both off by default) the
+  notification worker also tells people ([`docs/notifications.md`](docs/notifications.md)).
 - Definitions are cached for `EVALUATION_CACHE_TTL_SECONDS`; whether a geofence
   is still active is always re-checked inside the transaction.
 
@@ -2823,7 +2849,12 @@ public telemetry fields; ORM objects are never exposed.
 time filters as the page query. The page query applies `ORDER BY recorded_at,
 event_id` with `OFFSET`/`LIMIT`; it never loads the full history into Python.
 Vehicle queries use `ix_gps_telemetry_vehicle_recorded_at` and shipment queries
-use the partial `ix_gps_telemetry_shipment_recorded_at` index.
+the partial `ix_gps_telemetry_shipment_recorded_at` index.
+
+A device rarely knows what its vehicle carries. The history of a shipment therefore also
+contains positions that name no shipment, reported by the vehicle assigned to it from the
+moment the shipment was in transit until the assignment ended. For these it uses the index
+of the vehicle. Their `shipment_id` stays `null`.
 
 ### Errors
 
@@ -2834,6 +2865,9 @@ use the partial `ix_gps_telemetry_shipment_recorded_at` index.
 | Entity exists but has no telemetry             | `200`  | — (empty `items`)  |
 
 ## Run the application
+
+To use FleetPulse rather than change it, start all of it with
+[one command](docs/local.md). This is how to run the API from the source:
 
 ```powershell
 uvicorn app.main:app --reload

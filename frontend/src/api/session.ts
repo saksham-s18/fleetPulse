@@ -96,12 +96,9 @@ export class SessionManager {
     if (wait > 0 && wait <= INTERRUPTED_MS) await new Promise((done) => setTimeout(done, wait))
 
     localStorage.setItem(RENEWING, String(Date.now()))
-    let response: Response
-    try {
-      response = await send('POST', '/refresh')
-    } finally {
-      localStorage.removeItem(RENEWING)
-    }
+    // Without an answer the mark stays: whether the cookie was used is not known then.
+    const response = await send('POST', '/refresh')
+    localStorage.removeItem(RENEWING)
     if (response.status === 401) {
       this.#end('expired')
       return null

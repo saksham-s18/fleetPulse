@@ -29,8 +29,38 @@ export interface MapPlace {
   label: string
 }
 
+/** A geofence: a circle or a closed outline. */
+export type AreaShape =
+  { kind: 'circle'; center: LatLng; radius: number } | { kind: 'polygon'; points: LatLng[] }
+
+export interface MapArea {
+  id: string
+  label: string
+  shape: AreaShape
+  /** Paused areas are drawn with a broken line. */
+  active: boolean
+}
+
+/** A point that can be moved with the mouse, a finger or the arrow keys. */
+export interface MapHandle {
+  id: string
+  position: LatLng
+  label: string
+  /** Shown on the point, e.g. the number of a stop. */
+  text?: string
+  /** Between two points: moving it makes a new one. */
+  ghost?: boolean
+}
+
 interface Props {
   label: string
+  areas?: readonly MapArea[]
+  handles?: readonly MapHandle[]
+  /** `done` is false while a point is still being dragged. */
+  onMove?: (id: string, position: LatLng, done: boolean) => void
+  /** Somebody pressed the map; `reach` is what a finger's width covers there, in metres. */
+  onPick?: (position: LatLng, reach: number) => void
+  onArea?: (id: string) => void
   markers?: readonly MapMarker[]
   lines?: readonly MapLine[]
   places?: readonly MapPlace[]
@@ -131,8 +161,37 @@ function describe(marker: L.Marker, id: string, text: string, press: (() => void
   })
 }
 
+const KEY_STEP_PX = 10
+const REACH_PX = 60
+const ARROWS: Record<string, [x: number, y: number]> = {
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+}
+
+function toLatLng({ lat, lng }: L.LatLng): LatLng {
+  // A map can be dragged around the world more than once.
+  const { lng: longitude } = L.latLng(lat, lng).wrap()
+  return [Number(lat.toFixed(6)), Number(longitude.toFixed(6))]
+}
+
+function boundsOf(shape: AreaShape): LatLng[] {
+  if (shape.kind === 'polygon') return shape.points
+  const box = L.latLng(shape.center).toBounds(shape.radius * 2)
+  return [
+    [box.getSouth(), box.getWest()],
+    [box.getNorth(), box.getEast()],
+  ]
+}
+
 export function MapView({
   label,
+  areas = NONE,
+  handles = NONE,
+  onMove,
+  onPick,
+  onArea,
   markers = NONE,
   lines = NONE,
   places = NONE,
@@ -141,7 +200,20 @@ export function MapView({
   inline = false,
 }: Props) {
   const box = useRef<HTMLDivElement>(null)
-  const view = useRef<{ map: L.Map; markers: L.LayerGroup; lines: L.LayerGroup } | null>(null)
+  const view = useRef<{
+    map: L.Map
+    markers: L.LayerGroup
+    lines: L.LayerGroup
+    areas: L.LayerGroup
+    handles: L.LayerGroup
+  } | null>(null)
+  const points = useRef(new Map<string, { marker: L.Marker; look: string }>())
+  const dragging = useRef<string | null>(null)
+  // The newest handlers, without drawing everything again when they change.
+  const act = useRef({ onMove, onPick, onArea })
+  useEffect(() => {
+    act.current = { onMove, onPick, onArea }
+  }, [onMove, onPick, onArea])
   const fitted = useRef(false)
   const redraw = useRef<() => void>(() => undefined)
 
@@ -160,10 +232,23 @@ export function MapView({
     }
     view.current = {
       map,
+      areas: L.layerGroup().addTo(map),
       lines: L.layerGroup().addTo(map),
       markers: L.layerGroup().addTo(map),
+      handles: L.layerGroup().addTo(map),
     }
+    const known = points.current
+    map.on('click', ({ latlng, containerPoint }) => {
+      if (!act.current.onPick) return
+      fitted.current = true // Somebody is drawing here, so the view stays where it is.
+      const beside = map.containerPointToLatLng(containerPoint.add([REACH_PX, 0]))
+      act.current.onPick(toLatLng(latlng), map.distance(latlng, beside))
+    })
     map.on('moveend zoomend', () => redraw.current())
+    // From the first touch on, the view is the user's.
+    const taken = () => (fitted.current = true)
+    for (const event of ['pointerdown', 'wheel', 'keydown'])
+      box.current.addEventListener(event, taken, { passive: true })
     const observer =
       typeof ResizeObserver === 'undefined'
         ? null
@@ -174,6 +259,7 @@ export function MapView({
       observer?.disconnect()
       map.remove()
       view.current = null
+      known.clear()
       fitted.current = false
     }
   }, [])
@@ -204,6 +290,8 @@ export function MapView({
         icon,
         zIndexOffset: marker.id === selected ? 1000 : 0,
         keyboard: onSelect !== undefined,
+        // Where it cannot be selected, a press on it is a press on the map.
+        bubblingMouseEvents: onSelect === undefined,
       })
         .bindTooltip(textElement(marker.label, marker.note), { direction: 'top', offset: [0, -12] })
         .addTo(current.markers)
@@ -285,22 +373,119 @@ export function MapView({
     }
   }, [lines, places])
 
+  useEffect(() => {
+    const current = view.current
+    if (!current) return
+    current.areas.clearLayers()
+    for (const { id, label: name, shape, active } of areas) {
+      const look: L.PathOptions = {
+        color: active ? 'var(--accent)' : 'var(--neutral)',
+        weight: 2,
+        fillOpacity: 0.12,
+        interactive: onArea !== undefined,
+        ...(active ? {} : { dashArray: '6 6' }),
+      }
+      const drawn =
+        shape.kind === 'circle'
+          ? L.circle(shape.center, { ...look, radius: shape.radius })
+          : L.polygon(shape.points, look)
+      drawn.bindTooltip(textElement(name), { sticky: true }).addTo(current.areas)
+      if (onArea !== undefined) drawn.on('click', () => act.current.onArea?.(id))
+    }
+  }, [areas, onArea])
+
+  useEffect(() => {
+    const current = view.current
+    if (!current) return
+    const { map } = current
+    const known = points.current
+    const wanted = new Set(handles.map((handle) => handle.id))
+    for (const [id, { marker }] of known) {
+      if (wanted.has(id)) continue
+      marker.remove()
+      known.delete(id)
+    }
+    for (const { id, position, label: name, text = '', ghost = false } of handles) {
+      const look = JSON.stringify([name, text, ghost])
+      const existing = known.get(id)
+      if (existing?.look === look) {
+        if (dragging.current !== id) existing.marker.setLatLng(position)
+        continue
+      }
+      const focused = existing?.marker.getElement() === document.activeElement
+      existing?.marker.remove()
+      const face = document.createElement('span')
+      face.textContent = text
+      const marker = L.marker(position, {
+        draggable: true,
+        autoPan: true,
+        keyboard: true,
+        zIndexOffset: ghost ? 0 : 500,
+        icon: L.divIcon({
+          className: ghost ? 'handle handle--ghost' : 'handle',
+          html: face,
+          iconSize: ghost ? [16, 16] : [26, 26],
+        }),
+      })
+      marker.addTo(current.handles)
+      const element = marker.getElement()
+      if (element) {
+        element.dataset.handle = id
+        element.setAttribute('aria-label', name)
+        element.addEventListener('keydown', (event) => {
+          const step = ARROWS[event.key]
+          if (!step) return
+          event.preventDefault()
+          event.stopPropagation() // The arrow keys would move the map as well.
+          const from = map.latLngToContainerPoint(marker.getLatLng())
+          const to = from.add([step[0] * KEY_STEP_PX, step[1] * KEY_STEP_PX])
+          act.current.onMove?.(id, toLatLng(map.containerPointToLatLng(to)), true)
+        })
+        if (focused) element.focus({ preventScroll: true })
+      }
+      marker.on('dragstart', () => {
+        dragging.current = id
+      })
+      marker.on('drag', () => act.current.onMove?.(id, toLatLng(marker.getLatLng()), false))
+      marker.on('dragend', () => {
+        dragging.current = null
+        act.current.onMove?.(id, toLatLng(marker.getLatLng()), true)
+      })
+      known.set(id, { marker, look })
+    }
+  }, [handles])
+
   // Everything in view once, when there is something; afterwards the map is the user's.
   useEffect(() => {
     if (fitted.current || !view.current) return
-    const points = [
-      ...markers.map((marker) => marker.position),
-      ...places.map((entry) => entry.position),
-      ...lines.flatMap((line) => line.points),
-    ]
-    if (points.length === 0) return
-    fitted.current = true
-    view.current.map.fitBounds(L.latLngBounds(points), {
-      padding: [48, 48],
+    const vehicles = markers.map((marker) => marker.position)
+    const surfaces = areas.flatMap((area) => boundsOf(area.shape))
+    // What is being drawn matters more than the vehicles around it; elsewhere, less.
+    const [first, second] = onPick
+      ? [[...surfaces, ...handles.map((handle) => handle.position)], vehicles]
+      : [
+          [
+            ...vehicles,
+            ...places.map((entry) => entry.position),
+            ...lines.flatMap((line) => line.points),
+          ],
+          surfaces,
+        ]
+    const shown = first.length > 0 ? first : second
+    if (shown.length === 0) return
+    // The rest may only have loaded first; then what matters is still to come.
+    fitted.current = first.length > 0 || onPick !== undefined
+    view.current.map.fitBounds(L.latLngBounds(shown), {
+      paddingTopLeft: [48, 48],
+      // Names stand to the right of their places.
+      paddingBottomRight: [
+        Math.max(48, ...places.map(({ label: name }) => Math.min(160, 32 + name.length * 7))),
+        48,
+      ],
       maxZoom: FOCUS_ZOOM,
       animate: false,
     })
-  }, [markers, places, lines])
+  }, [areas, handles, markers, places, lines, onPick])
 
   const known = useRef(markers)
   useEffect(() => {
@@ -316,7 +501,7 @@ export function MapView({
   return (
     <div
       ref={box}
-      className={inline ? 'map map--inline' : 'map'}
+      className={['map', inline && 'map--inline', onPick && 'map--pick'].filter(Boolean).join(' ')}
       role="region"
       aria-label={label}
     />

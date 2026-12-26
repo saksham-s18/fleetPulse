@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -175,11 +176,19 @@ async def test_a_waiting_question_holds_no_database_connection(tenants: TenancyH
     from app.services.analytics.service import AnalyticsQuery, AnalyticsService
 
     world, _ = await tenant(tenants)
-    gate = AnalyticsGate(1, wait_seconds=0.2)
+    held_a_connection: list[bool] = []
+
+    class WatchedGate(AnalyticsGate):
+        @asynccontextmanager
+        async def slot(self) -> AsyncIterator[None]:
+            held_a_connection.append(session.in_transaction())
+            async with super().slot():
+                yield
+
+    gate = WatchedGate(1, wait_seconds=0.05)
     async with tenants.factory() as session, gate.slot():
         service = AnalyticsService(session, tenants.settings, world.organization_id, gate=gate)
-        asking = asyncio.create_task(service.overview(AnalyticsQuery()))
-        await asyncio.sleep(0.1)
-        assert not session.in_transaction()
         with pytest.raises(ServiceUnavailableError):
-            await asking
+            await service.overview(AnalyticsQuery())
+    # The slot taken here, and the one the question waited for in vain.
+    assert held_a_connection == [False, False]

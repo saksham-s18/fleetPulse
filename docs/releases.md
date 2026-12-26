@@ -17,7 +17,7 @@ be true before it goes to production.
 One version covers the API, the workers, the control tower and the chart, because they
 are tested together. It is written in `pyproject.toml`, `app/core/config.py`,
 `frontend/package.json` and `Chart.yaml` (`version` and `appVersion`); a unit test fails
-when they differ. Before 1.0, the second number is the milestone: M12 is `0.12.0`. The
+when they differ. Before 1.0, the second number is the milestone: M13 is `0.13.0`. The
 third is for fixes without a migration.
 
 A release consists of the commit on `main`, two images and the chart in that commit.
@@ -144,6 +144,21 @@ the newer schema.
   [restore](backup-recovery.md#restore).
 
 ## Upgrade notes
+
+### 0.13.0 (M13), from M12
+
+One migration, `c5a1d8f37e62`: two columns with constant defaults on `geofences`, and an
+index on `maintenance_records`, which blocks writes to that table for as long as reading it
+once takes. The head of the migration file says how to avoid that on a large table.
+
+| Change | What to do |
+|---|---|
+| Geofences, routes, maintenance of the fleet and the organization are managed in the control tower | Nothing. What a role may do has not changed |
+| Crossing a geofence can notify people | Nothing. It is off for every existing geofence; switch it on where you want it |
+| Crossings are recorded in the event log | Nothing. The previous release ignores these events, so a rollback stays possible |
+| `/shipments/{id}/locations/history` also returns positions that name no shipment, reported by the assigned vehicle during the journey | Clients that expect only positions with a shipment should filter for it |
+| E-mailed invitations link to `/invitation` in the control tower | Set `APP_PUBLIC_URL`, as before |
+| The sign-in page offers to create an organization if `ORGANIZATION_SELF_REGISTRATION_ENABLED` is on | Decide whether it should be on. The default is off |
 
 ### 0.12.0 (M12), from M11
 

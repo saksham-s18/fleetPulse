@@ -2,15 +2,8 @@ import { useAccess } from '@/auth/access'
 import { Button } from '@/components/Button'
 import { Facts, Page, Panel } from '@/components/Page'
 import { Table } from '@/components/Table'
+import { ROLE_ABOUT } from '@/features/organization/roles'
 import { duration, humanize } from '@/lib/format'
-
-const ROLE_ABOUT: Record<string, string> = {
-  owner: 'Everything, including the organization itself.',
-  admin: 'Everything operational, the members and the settings.',
-  fleet_manager: 'Vehicles, drivers, devices, maintenance and reports, besides dispatching.',
-  dispatcher: 'Shipments, assignments and alerts. Everything else can be read.',
-  analyst: 'Everything can be read, nothing changed.',
-}
 
 export function AccountPage() {
   const { user, organization, role, memberships, settings, format, switchOrganization, signOut } =

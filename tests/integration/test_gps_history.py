@@ -19,12 +19,14 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
-from app.models import GpsTelemetry
+from app.models import GpsTelemetry, Shipment, ShipmentStatus, StatusChange, VehicleAssignment
 from app.repositories.gps_telemetry import GpsTelemetryRepository
 from tests.integration.db_helpers import (
+    create_assignment_record,
     create_shipment_record,
     create_vehicle_record,
 )
@@ -223,6 +225,105 @@ async def test_shipment_history_returns_only_that_shipments_events(
     assert body["total"] == 2
     assert set(item_ids(response)) == {str(row.event_id) for row in own}
     assert {item["shipment_id"] for item in body["items"]} == {str(shipment_id)}
+
+
+async def carry(
+    session_factory: async_sessionmaker[AsyncSession],
+    shipment_id: UUID,
+    vehicle_id: UUID,
+    *,
+    assigned: int,
+    ended: int | None,
+    started: int | None = None,
+) -> None:
+    """Assign the vehicle from and until minutes after BASE; the trip starts at ``started``."""
+    await create_assignment_record(session_factory, vehicle_id, shipment_id, around=BASE)
+    async with session_factory() as session:
+        assignment = (
+            await session.scalars(
+                select(VehicleAssignment).where(
+                    VehicleAssignment.shipment_id == shipment_id,
+                    VehicleAssignment.vehicle_id == vehicle_id,
+                )
+            )
+        ).one()
+        assignment.assigned_at = BASE + timedelta(minutes=assigned)
+        assignment.ended_at = None if ended is None else BASE + timedelta(minutes=ended)
+        if started is not None:
+            shipment = await session.get_one(Shipment, shipment_id)
+            session.add(
+                StatusChange(
+                    organization_id=shipment.organization_id,
+                    shipment_id=shipment_id,
+                    from_status=ShipmentStatus.ASSIGNED.value,
+                    to_status=ShipmentStatus.IN_TRANSIT.value,
+                    changed_at=BASE + timedelta(minutes=started),
+                )
+            )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_shipment_history_includes_what_its_vehicle_reported_on_the_way(
+    client: TestClient,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A tracker does not know what its vehicle carries: the assignment does."""
+    first, second, stranger = [await create_vehicle_record(session_factory) for _ in range(3)]
+    shipment_id = await create_shipment_record(session_factory)
+    other_shipment_id = await create_shipment_record(session_factory)
+    # The first vehicle hands over to the second in minute 5.
+    await carry(session_factory, shipment_id, first, assigned=0, started=2, ended=5)
+    await carry(session_factory, shipment_id, second, assigned=5, ended=8)
+
+    def at(minute: int, vehicle_id: UUID, declared: UUID | None = None) -> GpsTelemetry:
+        return make_row(
+            vehicle_id, recorded_at=BASE + timedelta(minutes=minute), shipment_id=declared
+        )
+
+    own = [at(2, first), at(4, first), at(5, second), at(6, second, shipment_id), at(7, second)]
+    await insert_rows(
+        session_factory,
+        [
+            *own,
+            at(1, first),  # assigned, but not on its way yet
+            at(6, first),  # it had handed over
+            at(4, second),  # it had not taken over
+            at(3, first, other_shipment_id),  # what the device says is not overruled
+            at(8, second),  # the assignment ended at that moment
+            at(4, stranger),
+        ],
+    )
+
+    response = client.get(shipment_history_url(shipment_id), params={"sort": "asc"})
+    assert response.status_code == 200, response.text
+    assert item_ids(response) == [str(row.event_id) for row in own]
+    assert response.json()["total"] == 5
+
+    page = client.get(
+        shipment_history_url(shipment_id),
+        params={
+            "sort": "asc",
+            "from": (BASE + timedelta(minutes=4)).isoformat(),
+            "page": 2,
+            "page_size": 2,
+        },
+    )
+    assert item_ids(page) == [str(row.event_id) for row in own[3:]]
+    assert page.json()["total"] == 4
+
+
+@pytest.mark.asyncio
+async def test_shipment_history_before_the_trip_is_empty(
+    client: TestClient,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    vehicle_id = await create_vehicle_record(session_factory)
+    shipment_id = await create_shipment_record(session_factory)
+    await carry(session_factory, shipment_id, vehicle_id, assigned=0, ended=None)
+    await insert_rows(session_factory, [make_row(vehicle_id, recorded_at=BASE)])
+
+    assert client.get(shipment_history_url(shipment_id)).json()["total"] == 0
 
 
 @pytest.mark.asyncio

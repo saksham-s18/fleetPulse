@@ -17,3 +17,12 @@ class ErrorResponse(BaseModel):
     """Consistent envelope used for every error response."""
 
     error: ErrorDetail
+
+
+#: For updates that carry what the caller saw before editing.
+STALE_UPDATE: dict[int | str, dict[str, object]] = {
+    409: {
+        "model": ErrorResponse,
+        "description": "It changed after the caller read it (`stale_update`).",
+    }
+}

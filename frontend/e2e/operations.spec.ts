@@ -79,11 +79,11 @@ test('shows what is wrong with a delayed shipment, and an alert is taken care of
   const alert = page.getByRole('dialog')
   // Neither ids nor times of another zone.
   await expect(alert).not.toContainText(/[0-9a-f]{8}-[0-9a-f]{4}-|T\d\d:\d\d:\d\d/)
-  const acknowledge = alert.getByRole('button', { name: 'Acknowledge' })
-  if (await acknowledge.isVisible()) {
-    await acknowledge.click()
-    await expect(alert.getByText('Acknowledged').first()).toBeVisible()
-  }
+  await alert.getByRole('button', { name: 'Acknowledge', exact: true }).click()
+  await alert.getByLabel(/^Note/).fill('The customer knows')
+  await alert.getByRole('button', { name: 'Acknowledge alert' }).click()
+  await expect(alert.getByText('Acknowledged').first()).toBeVisible()
+  await expect(alert).toContainText('The customer knows')
 })
 
 test('a fleet manager adds a vehicle, plans its maintenance and equips it', async ({ page }) => {
@@ -96,7 +96,8 @@ test('a fleet manager adds a vehicle, plans its maintenance and equips it', asyn
   await dialog.getByRole('button', { name: 'Add vehicle' }).click()
   await expect(heading(page, new RegExp(registration))).toBeVisible()
 
-  await page.getByRole('link', { name: 'Maintenance', exact: true }).click()
+  const tabs = page.getByRole('navigation', { name: 'Vehicle' })
+  await tabs.getByRole('link', { name: 'Maintenance' }).click()
   await page.getByRole('button', { name: /Schedule/ }).click()
   dialog = page.getByRole('dialog')
   await dialog.getByLabel('What is to be done').fill('First inspection')

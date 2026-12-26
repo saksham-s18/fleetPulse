@@ -15,6 +15,7 @@ from tests.integration.test_tenancy_migrations import (
 pytestmark = pytest.mark.integration
 
 NOTIFICATIONS_REVISION = "a4d9c1e7b256"
+ANALYTICS_REVISION = "b7e2f4a90c13"
 AUDIT = (
     "INSERT INTO audit_events (id, occurred_at, action, resource_type, resource_id, outcome, "
     "details) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)"
@@ -50,7 +51,7 @@ def test_upgrade_takes_the_known_history_over_and_downgrade_restores_the_schema(
         _audited(8, "shipment.status", shipment),
     )
 
-    database.upgrade("head")
+    database.upgrade(ANALYTICS_REVISION)
 
     assert database.tables() == before_tables | ANALYTICS_TABLES
     unchanged = {k: v for k, v in database.columns().items() if k not in ANALYTICS_TABLES}

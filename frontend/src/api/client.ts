@@ -53,6 +53,18 @@ export const api = createClient<paths>({
   fetch: authorizedFetch,
 })
 
+/** For what works without being signed in. */
+export const publicApi = createClient<paths>({
+  baseUrl: window.location.origin,
+  fetch: async (request) => {
+    try {
+      return await fetch(request)
+    } catch {
+      throw networkError()
+    }
+  },
+})
+
 interface Answer<T> {
   data?: T
   error?: unknown

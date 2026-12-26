@@ -56,8 +56,8 @@ sys.path.insert(0, str(ROOT / "deploy" / "rehearsal"))
 
 from rehearse import GROUPS, Api, RehearsalError, Tenant, wait_for  # noqa: E402
 
-#: The release that installations upgrade from: M11. Change it with every release.
-PREVIOUS = "0dbf6de00eeb86d12fb5a6428ba17aa22692f804"
+#: The release that installations upgrade from: M12. Change it with every release.
+PREVIOUS = "771cc76c59bb88cfc3f0d3baad20b48d592d0998"
 CHART = "deploy/helm/fleetpulse"
 HOST = "fleetpulse.test"
 APP, DEPS, MONITORING = "fleetpulse", "fleetpulse-deps", "monitoring"

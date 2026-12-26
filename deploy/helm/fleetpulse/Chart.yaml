@@ -5,10 +5,10 @@ description: >-
   consumer workers, maintenance workers, migration hook and scheduled backups.
 type: application
 # Chart version (bump on every chart change).
-version: 0.12.0
+version: 0.13.0
 # Default tag of both images. Equal to the version in pyproject.toml, the API's
 # default APP_VERSION and frontend/package.json (tests/test_deployment_assets.py).
-appVersion: "0.12.0"
+appVersion: "0.13.0"
 kubeVersion: ">=1.27.0-0"
 keywords:
   - fleet

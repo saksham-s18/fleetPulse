@@ -3,9 +3,11 @@ import { api, call } from '@/api/client'
 import { readAll } from '@/api/pages'
 import { useRead } from '@/api/queries'
 import { useAccess } from '@/auth/access'
-import type { Freshness } from '@/components/Status'
+import { statusLabel, type Freshness } from '@/components/Status'
 import { config } from '@/config'
+import { duration } from '@/lib/format'
 import { useNow } from '@/lib/hooks'
+import type { MapMarker } from './MapView'
 import { ageAt, freshnessOf, mergeFleet, type FleetEntry } from './positions'
 
 const DIRECTORY_PAGES = 30
@@ -22,12 +24,29 @@ export interface LiveEntry extends FleetEntry {
   freshness: Freshness
 }
 
+/** Below this a heading is noise. */
+const MOVING_KMH = 5
+
+/** The vehicle as the map draws it; `null` when it never reported a position. */
+export function markerOf({ id, registration, location, freshness, age }: LiveEntry) {
+  return location
+    ? ({
+        id,
+        position: [location.latitude, location.longitude],
+        label: registration,
+        note: `${statusLabel('freshness', freshness)}, ${duration(age)} ago`,
+        freshness,
+        heading: location.speed_kmh >= MOVING_KMH ? (location.heading ?? null) : null,
+      } satisfies MapMarker)
+    : null
+}
+
 /**
  * Every vehicle with its newest position. Positions are asked for at a fixed pace, never
  * twice at once, and not while the tab is hidden. The directory (names, types) changes
  * rarely and is read less often.
  */
-export function useFleet() {
+export function useFleet(enabled = true) {
   const { settings } = useAccess()
   const directory = useRead(
     ['fleet', 'directory'],
@@ -42,7 +61,7 @@ export function useFleet() {
           ),
         DIRECTORY_PAGES,
       ),
-    { staleTime: DIRECTORY_REFRESH_MS, refetchInterval: DIRECTORY_REFRESH_MS },
+    { enabled, staleTime: DIRECTORY_REFRESH_MS, refetchInterval: DIRECTORY_REFRESH_MS },
   )
   const positions = useRead(
     ['fleet', 'positions'],
@@ -61,7 +80,7 @@ export function useFleet() {
       )
       return { ...all, askedAt }
     },
-    { refetchInterval: config().liveRefreshSeconds * 1000, staleTime: 0 },
+    { enabled, refetchInterval: config().liveRefreshSeconds * 1000, staleTime: 0 },
   )
   const now = useNow(CLOCK_MS)
 

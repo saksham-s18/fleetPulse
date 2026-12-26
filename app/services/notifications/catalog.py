@@ -169,6 +169,24 @@ def _deviation(event: ev.RouteDeviation, names: Names) -> Content | None:
     )
 
 
+def _entered(event: ev.GeofenceCrossed, names: Names) -> Content | None:
+    return Content(
+        NotificationCategory.VEHICLE,
+        AlertSeverity.INFO,
+        f"{names.vehicle} entered {event.geofence_name}",
+        "The vehicle crossed the boundary of this geofence.",
+    )
+
+
+def _left(event: ev.GeofenceCrossed, names: Names) -> Content | None:
+    return Content(
+        NotificationCategory.VEHICLE,
+        AlertSeverity.WARNING,
+        f"{names.vehicle} left {event.geofence_name}",
+        "The vehicle crossed the boundary of this geofence.",
+    )
+
+
 def _stopped(event: ev.ProlongedStop, names: Names) -> Content | None:
     return Content(
         NotificationCategory.VEHICLE,
@@ -255,6 +273,8 @@ _RENDERERS: dict[EventType, Callable[..., Content | None]] = {
     EventType.DELAY_RECOVERED: _recovered,
     EventType.SHIPMENT_DELIVERED: _delivered,
     EventType.ROUTE_DEVIATION: _deviation,
+    EventType.GEOFENCE_ENTERED: _entered,
+    EventType.GEOFENCE_LEFT: _left,
     EventType.PROLONGED_STOP: _stopped,
     EventType.VEHICLE_INACTIVE: _inactive,
     EventType.DEVICE_DISCONNECTED: _disconnected,

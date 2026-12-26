@@ -107,6 +107,14 @@ class Geofence(TenantScoped, Base):
     dwell_seconds: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    #: Whether a confirmed entry or exit is also announced to people. The alert
+    #: and the event are recorded either way.
+    notify_on_enter: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    notify_on_exit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
     )

@@ -28,9 +28,12 @@ function plain(value: unknown): string {
 export function ActivityList({
   query,
   onPage,
+  actor,
 }: {
   query: UseQueryResult<PageOf<Schemas['ActivityRead']>>
   onPage: (page: number) => void
+  /** Names who did it, where that is not the point of the page. */
+  actor?: (event: Schemas['ActivityRead']) => string
 }) {
   const format = useFormat()
   return (
@@ -53,6 +56,7 @@ export function ActivityList({
                   <time className="feed__meta" dateTime={event.occurred_at}>
                     {format.dateTime(event.occurred_at)}
                   </time>
+                  {actor && <span className="feed__text">{actor(event)}</span>}
                   {describe(event.details) && (
                     <span className="feed__text">{describe(event.details)}</span>
                   )}

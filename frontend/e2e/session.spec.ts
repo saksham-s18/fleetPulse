@@ -5,7 +5,7 @@ test('signs in, keeps the address asked for, and signs out everywhere', async ({
   context,
 }) => {
   await page.goto('/shipments?status=in_transit')
-  await page.getByLabel('E-mail').fill('dispatcher@example.test')
+  await page.getByLabel('E-mail').fill('commuter@example.test')
   await page.getByLabel('Password').fill('not-the-password')
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('alert')).toHaveText('The e-mail or password is not correct.')
@@ -56,11 +56,16 @@ test('asks for a new sign-in once the session is over, then goes on', async ({ p
   await signIn(page, 'dispatcher', '/shipments')
   await expect(heading(page, 'Shipments')).toBeVisible()
 
+  await page.getByLabel('Status').selectOption('In transit')
+  await expect(page).toHaveURL(/status=in_transit/)
+
+  // Nobody touches the page: it finds out with what it asks for every minute.
   await context.clearCookies()
   await page.clock.fastForward('20:00')
-  await page.getByLabel('Status').selectOption('In transit')
-
-  await expect(page.getByText(/Your session has ended/)).toBeVisible()
+  await expect(async () => {
+    await page.clock.fastForward('01:00')
+    await expect(page.getByText(/Your session has ended/)).toBeVisible({ timeout: 1_000 })
+  }).toPass({ timeout: 20_000 })
   await expect(page.getByRole('table')).toBeHidden()
   await page.getByLabel('E-mail').fill('dispatcher@example.test')
   await page.getByLabel('Password').fill(PASSWORD)
@@ -73,7 +78,9 @@ test('explains a suspended organization and a missing one', async ({ page }) => 
   await signIn(page, 'dormant')
   await expect(heading(page, 'Dormant Freight is suspended')).toBeVisible()
   await expect(menu(page)).toBeHidden()
+  const signedOut = page.waitForResponse((answer) => answer.request().method() === 'DELETE')
   await page.getByRole('button', { name: 'Sign out' }).click()
+  await signedOut
 
   await signIn(page, 'nobody')
   await expect(heading(page, 'You do not belong to an organization')).toBeVisible()

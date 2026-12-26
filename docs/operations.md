@@ -221,7 +221,9 @@ section is about the schema.
    only add, and the new columns have defaults that suit the old code.
 4. Watch the dashboard until consumer lag is back to normal.
 
-*M12* adds no migration. *M10* added revision `b7e2f4a90c13` and no new process. The migration reads
+*M13* adds revision `c5a1d8f37e62`
+([upgrade notes](releases.md#0130-m13-from-m12)) and no new process. *M12* added no
+migration. *M10* added revision `b7e2f4a90c13` and no new process. The migration reads
 `shipments` to build two indexes and blocks writes to it meanwhile; its head describes
 how to avoid that on a large table. Status changes made through old pods during the
 upgrade are missing from the status history

@@ -100,6 +100,27 @@ const maintenance: Looks<Schemas['MaintenanceStatus']> = {
   completed: ['Completed', 'good', CircleCheck],
   cancelled: ['Cancelled', 'neutral', CircleSlash],
 }
+const due: Looks<Schemas['MaintenanceDue']> = {
+  overdue: ['Overdue', 'critical', OctagonAlert],
+  due_soon: ['Due soon', 'warning', Clock],
+  later: ['Later', 'info', Clock],
+  undated: ['No date', 'neutral', CircleQuestionMark],
+}
+const membership: Looks<Schemas['MembershipStatus']> = {
+  active: ['Active', 'good', CircleCheck],
+  deactivated: ['Suspended', 'neutral', CirclePause],
+}
+const invitation: Looks<Schemas['InvitationStatus']> = {
+  pending: ['Waiting', 'info', Clock],
+  accepted: ['Accepted', 'good', CircleCheck],
+  revoked: ['Revoked', 'neutral', CircleSlash],
+  expired: ['Expired', 'warning', CircleX],
+}
+/** Whether something is in use: geofences and routes. */
+const inUse: Looks<'active' | 'paused'> = {
+  active: ['Active', 'good', CircleCheck],
+  paused: ['Paused', 'neutral', CirclePause],
+}
 const run: Looks<Schemas['ReportRunStatus']> = {
   pending: ['Waiting', 'neutral', Clock],
   running: ['Running', 'info', CircleDot],
@@ -129,6 +150,10 @@ const LOOKS = {
   connectivity,
   credential,
   maintenance,
+  due,
+  membership,
+  invitation,
+  inUse,
   run,
   freshness,
 }

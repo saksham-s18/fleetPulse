@@ -1,0 +1,219 @@
+# The whole of FleetPulse on one computer, with one command (docs/local.md):
+#
+#   docker compose -f deploy/local/compose.yaml up -d --build --wait
+#
+# then open http://localhost:8080. Everything runs in containers: the web application,
+# the API, all workers, PostgreSQL, Kafka and Redis. Only the web application is
+# reachable, and only from this computer.
+#
+# It shares nothing with ../../compose.yaml, which starts just the databases for
+# working on the code: project name, network and volumes are its own, and it needs no
+# .env file. `down` keeps the data; `down -v` deletes it.
+name: fleetpulse-local
+
+x-app: &app
+  image: fleetpulse-local
+  pull_policy: never # built here, by the `secrets` service
+  restart: unless-stopped
+  # As in the Helm chart: read-only root, no privileges, small /tmp.
+  read_only: true
+  tmpfs: ["/tmp:size=64m,uid=10001,gid=10001"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 320m
+  volumes: ["secrets:/run/fleetpulse:ro"]
+  entrypoint: ["sh", "/run/fleetpulse/start"]
+  environment:
+    APP_ENV: development
+    APP_PUBLIC_URL: http://localhost:${FLEETPULSE_LOCAL_PORT:-8080}
+    REDIS_URL: redis://redis:6379/0
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    # Whoever opens the application first creates an organization and owns it.
+    ORGANIZATION_SELF_REGISTRATION_ENABLED: "true"
+    # Plain http, and not every browser keeps Secure cookies on localhost.
+    AUTH_SESSION_COOKIE_SECURE: "false"
+    ALERT_MONITOR_FLEET_SCOPE: "true"
+    NOTIFICATIONS_ENABLED: "true"
+    EMAIL_PROVIDER: disabled # invitations are links to pass on; notices are in the inbox
+    # Health of the workers; not published.
+    WORKER_METRICS_PORT: "9100"
+    DB_POOL_SIZE: "3"
+
+x-worker: &worker
+  <<: *app
+  depends_on:
+    api: { condition: service_healthy } # migrated, and the topics exist
+  stop_grace_period: 60s # finishes the message at hand
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:9100/health/ready', timeout=4)"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 90s
+    start_interval: 3s
+
+services:
+  # Random passwords, made once and kept in a volume that only containers see.
+  secrets:
+    build: ../..
+    image: fleetpulse-local
+    user: "0:0"
+    network_mode: none
+    restart: "no"
+    volumes:
+      - secrets:/run/fleetpulse
+      - ./make_secrets.py:/make_secrets.py:ro
+    command: ["python", "/make_secrets.py"]
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      secrets: { condition: service_completed_successfully }
+    environment:
+      POSTGRES_USER: fleetpulse
+      POSTGRES_DB: fleetpulse
+      POSTGRES_PASSWORD_FILE: /run/fleetpulse/database
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - secrets:/run/fleetpulse:ro
+    mem_limit: 512m
+    stop_grace_period: 60s
+    healthcheck:
+      # Over TCP: while the database is being created it listens on a socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U fleetpulse"]
+      interval: 10s
+      retries: 10
+      start_period: 60s
+      start_interval: 2s
+
+  redis:
+    image: redis:7.4.2-alpine
+    restart: unless-stopped
+    # Live positions are never evicted; they survive a restart.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    volumes: ["redis:/data"]
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      retries: 10
+      start_period: 30s
+      start_interval: 2s
+
+  kafka:
+    image: apache/kafka:3.9.0
+    restart: unless-stopped
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx256m
+      CLUSTER_ID: ZmxlZXRwdWxzZS1sb2NhbA
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,CONTROLLER://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false" # the API creates them
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes: ["kafka:/var/lib/kafka/data"]
+    mem_limit: 768m
+    stop_grace_period: 60s
+    healthcheck:
+      # A port check: Kafka's own tools start a Java machine every time.
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+      start_interval: 2s
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--timeout-graceful-shutdown", "20"]
+    mem_limit: 512m
+    stop_grace_period: 30s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+      start_interval: 3s
+
+  # Stores positions and keeps the live map current.
+  gps-worker:
+    <<: *worker
+    command: ["python", "-m", "app.workers.gps_worker"]
+  # Geofences, route deviations, trips, stops, arrival times.
+  evaluation-worker:
+    <<: *worker
+    command: ["python", "-m", "app.workers.evaluation_worker"]
+  # Silent vehicles and what else only shows as time passes.
+  alert-monitor:
+    <<: *worker
+    command: ["python", "-m", "app.workers.alert_monitor"]
+  # Notifications, maintenance reminders, scheduled reports.
+  notification-worker:
+    <<: *worker
+    command: ["python", "-m", "app.workers.notification_worker"]
+  # Repairs that an administrator starts through the API.
+  replay-worker:
+    <<: *worker
+    command: ["python", "-m", "app.workers.replay_worker"]
+  dlq-replay-worker:
+    <<: *worker
+    command: ["python", "-m", "app.workers.dlq_replay_worker"]
+
+  web:
+    build: ../../frontend
+    image: fleetpulse-local-web
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      api: { condition: service_healthy }
+    environment:
+      FLEETPULSE_API_URL: http://api:8000
+      MAP_TILE_ORIGIN: https://tile.openstreetmap.org
+    volumes: ["./config.json:/usr/share/nginx/html/config.json:ro"]
+    ports: ["127.0.0.1:${FLEETPULSE_LOCAL_PORT:-8080}:8080"]
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 2s
+
+  # Positions for vehicles that have no device, only when it is asked for:
+  #   docker compose -f deploy/local/compose.yaml run --rm simulator --email you@example.com
+  simulator:
+    <<: *app
+    profiles: [simulator]
+    restart: "no"
+    volumes: ["../../simulator:/simulation/simulator:ro"]
+    environment:
+      PYTHONPATH: /simulation
+      FLEETPULSE_PASSWORD:
+    entrypoint: ["python", "-m", "simulator", "--api-url", "http://web:8080", "--duration", "0", "--interval", "5"]
+
+volumes:
+  secrets:
+  postgres:
+  redis:
+  kafka:

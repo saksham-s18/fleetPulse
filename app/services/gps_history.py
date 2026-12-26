@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundError
 from app.models.gps_telemetry import GpsTelemetry
+from app.repositories.assignment import AssignmentRepository
 from app.repositories.gps_telemetry import GpsTelemetryRepository
 from app.repositories.shipment import ShipmentRepository
 from app.repositories.vehicle import VehicleRepository
@@ -26,6 +27,7 @@ class GpsHistoryService:
         self._telemetry = GpsTelemetryRepository(session)
         self._vehicles = VehicleRepository(session)
         self._shipments = ShipmentRepository(session)
+        self._assignments = AssignmentRepository(session)
 
     async def for_vehicle(
         self,
@@ -50,7 +52,11 @@ class GpsHistoryService:
         shipment_id: UUID,
         query: GpsHistoryQuery,
     ) -> Page[GpsTelemetryRead]:
-        """Return a page of telemetry for an existing shipment."""
+        """Return a page of telemetry for an existing shipment.
+
+        That is what devices reported for it, and what the vehicles that carried it
+        reported without naming a shipment.
+        """
         if await self._shipments.get(shipment_id) is None:
             raise NotFoundError("Shipment not found.")
         rows, total = await self._telemetry.list_for_shipment(
@@ -60,6 +66,7 @@ class GpsHistoryService:
             descending=query.sort == GpsHistorySort.DESC,
             offset=self._offset(query),
             limit=query.page_size,
+            carried=await self._assignments.carried_periods(shipment_id),
         )
         return self._to_page(rows, total, query)
 

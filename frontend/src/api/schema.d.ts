@@ -1416,6 +1416,64 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/maintenance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Maintenance of the whole fleet
+         * @description Planned work by date by default; `sort=finished` with the statuses `completed` and `cancelled` is the service history.
+         */
+        get: operations["list_fleet_maintenance_api_v1_maintenance_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/maintenance/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** How much maintenance is open in the fleet */
+        get: operations["get_maintenance_summary_api_v1_maintenance_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/maintenance/{maintenance_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One maintenance record with its vehicle */
+        get: operations["get_maintenance_api_v1_maintenance__maintenance_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change or reschedule maintenance that is not finished
+         * @description A new date brings new reminders.
+         */
+        patch: operations["update_maintenance_api_v1_maintenance__maintenance_id__patch"];
+        trace?: never;
+    };
     "/api/v1/maintenance/{maintenance_id}/cancel": {
         parameters: {
             query?: never;
@@ -2206,7 +2264,8 @@ export interface paths {
         get: operations["get_route_api_v1_routes__route_id__get"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** Delete a route that no shipment ever used */
+        delete: operations["delete_route_api_v1_routes__route_id__delete"];
         options?: never;
         head?: never;
         /** Update a route's name, description or active flag */
@@ -2242,6 +2301,26 @@ export interface paths {
         };
         /** Get one revision of a route */
         get: operations["get_revision_api_v1_routes__route_id__revisions__revision__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routes/{route_id}/shipments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shipments that follow or followed the route, newest first
+         * @description A vehicle follows a route by carrying a shipment that is planned with it.
+         */
+        get: operations["list_route_shipments_api_v1_routes__route_id__shipments_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4435,7 +4514,7 @@ export interface components {
          * EventType
          * @enum {string}
          */
-        EventType: "shipment.eta.updated" | "shipment.at_risk" | "shipment.delayed" | "shipment.severely_delayed" | "shipment.delay_recovered" | "vehicle.route_deviation" | "vehicle.route_rejoined" | "vehicle.trip_started" | "vehicle.trip_completed" | "vehicle.stop_started" | "vehicle.prolonged_stop" | "vehicle.stop_completed" | "shipment.delivered" | "vehicle.inactive" | "device.disconnected" | "device.suspicious_activity" | "maintenance.due" | "maintenance.overdue" | "driver.license_expiring" | "driver.license_expired";
+        EventType: "shipment.eta.updated" | "shipment.at_risk" | "shipment.delayed" | "shipment.severely_delayed" | "shipment.delay_recovered" | "vehicle.route_deviation" | "vehicle.route_rejoined" | "vehicle.geofence_entered" | "vehicle.geofence_left" | "vehicle.trip_started" | "vehicle.trip_completed" | "vehicle.stop_started" | "vehicle.prolonged_stop" | "vehicle.stop_completed" | "shipment.delivered" | "vehicle.inactive" | "device.disconnected" | "device.suspicious_activity" | "maintenance.due" | "maintenance.overdue" | "driver.license_expiring" | "driver.license_expired";
         /** FleetActivity */
         FleetActivity: {
             /** @description vehicles_used / vehicles_in_service */
@@ -4501,6 +4580,47 @@ export interface components {
             period: components["schemas"]["PeriodRead"];
             previous?: components["schemas"]["FleetActivity"] | null;
             vehicles: components["schemas"]["Page_VehiclePerformance_"];
+        };
+        /**
+         * FleetMaintenanceRead
+         * @description A maintenance record as the whole fleet's list shows it.
+         */
+        FleetMaintenanceRead: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** @description For scheduled work only. `due_soon` begins as many days before the date as the reminder does. */
+            due: components["schemas"]["MaintenanceDue"] | null;
+            /** Finished At */
+            finished_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            kind: components["schemas"]["MaintenanceKind"];
+            /** Notes */
+            notes: string | null;
+            /** Scheduled For */
+            scheduled_for: string | null;
+            /** Started At */
+            started_at: string | null;
+            status: components["schemas"]["MaintenanceStatus"];
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            vehicle: components["schemas"]["PairedVehicle"];
+            /**
+             * Vehicle Id
+             * Format: uuid
+             */
+            vehicle_id: string;
         };
         /**
          * FleetNow
@@ -4584,6 +4704,18 @@ export interface components {
             dwell_seconds?: number;
             /** Name */
             name: string;
+            /**
+             * Notify On Enter
+             * @description Notify members when a vehicle enters, besides the alert.
+             * @default false
+             */
+            notify_on_enter?: boolean;
+            /**
+             * Notify On Exit
+             * @description Notify members when a vehicle leaves, besides the alert.
+             * @default false
+             */
+            notify_on_exit?: boolean;
             /** Radius Meters */
             radius_meters?: number | null;
             shape: components["schemas"]["GeofenceShape"];
@@ -4618,6 +4750,10 @@ export interface components {
             is_active: boolean;
             /** Name */
             name: string;
+            /** Notify On Enter */
+            notify_on_enter: boolean;
+            /** Notify On Exit */
+            notify_on_exit: boolean;
             /** Radius Meters */
             radius_meters: number | null;
             shape: components["schemas"]["GeofenceShape"];
@@ -4682,8 +4818,17 @@ export interface components {
             description?: string | null;
             /** Dwell Seconds */
             dwell_seconds?: number | null;
+            /**
+             * Expected Updated At
+             * @description The `updated_at` that was read before editing. If the record changed since, the request is refused with 409 `stale_update` instead of undoing that change.
+             */
+            expected_updated_at?: string | null;
             /** Name */
             name?: string | null;
+            /** Notify On Enter */
+            notify_on_enter?: boolean | null;
+            /** Notify On Exit */
+            notify_on_exit?: boolean | null;
             /** Radius Meters */
             radius_meters?: number | null;
             shape?: components["schemas"]["GeofenceShape"] | null;
@@ -5146,6 +5291,12 @@ export interface components {
             /** Title */
             title: string;
         };
+        /**
+         * MaintenanceDue
+         * @description How pressing planned work is.
+         * @enum {string}
+         */
+        MaintenanceDue: "overdue" | "due_soon" | "later" | "undated";
         /** MaintenanceFinish */
         MaintenanceFinish: {
             /**
@@ -5200,10 +5351,57 @@ export interface components {
             vehicle_id: string;
         };
         /**
+         * MaintenanceSort
+         * @enum {string}
+         */
+        MaintenanceSort: "scheduled" | "finished";
+        /**
          * MaintenanceStatus
          * @enum {string}
          */
         MaintenanceStatus: "scheduled" | "in_progress" | "completed" | "cancelled";
+        /**
+         * MaintenanceSummary
+         * @description Open work of the whole fleet.
+         */
+        MaintenanceSummary: {
+            /** Due Soon */
+            due_soon: number;
+            /**
+             * Due Within Days
+             * @description What `due_soon` means.
+             */
+            due_within_days: number;
+            /** In Progress */
+            in_progress: number;
+            /** Later */
+            later: number;
+            /** Overdue */
+            overdue: number;
+            /** Undated */
+            undated: number;
+        };
+        /**
+         * MaintenanceUpdate
+         * @description Change a record that is not finished. The date moves only before work starts.
+         */
+        MaintenanceUpdate: {
+            /**
+             * Expected Updated At
+             * @description The `updated_at` that was read before editing. If the record changed since, the request is refused with 409 `stale_update` instead of undoing that change.
+             */
+            expected_updated_at?: string | null;
+            kind?: components["schemas"]["MaintenanceKind"] | null;
+            /** Notes */
+            notes?: string | null;
+            /**
+             * Scheduled For
+             * @description `null` takes the date away.
+             */
+            scheduled_for?: string | null;
+            /** Title */
+            title?: string | null;
+        };
         /** MarkAllRead */
         MarkAllRead: {
             /**
@@ -5721,6 +5919,19 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** Page[FleetMaintenanceRead] */
+        Page_FleetMaintenanceRead_: {
+            /** Items */
+            items: components["schemas"]["FleetMaintenanceRead"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Pages */
+            pages: number;
+            /** Total */
+            total: number;
+        };
         /** Page[GeofenceRead] */
         Page_GeofenceRead_: {
             /** Items */
@@ -5907,6 +6118,19 @@ export interface components {
         Page_RouteRead_: {
             /** Items */
             items: components["schemas"]["RouteRead"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Pages */
+            pages: number;
+            /** Total */
+            total: number;
+        };
+        /** Page[RouteUse] */
+        Page_RouteUse_: {
+            /** Items */
+            items: components["schemas"]["RouteUse"][];
             /** Page */
             page: number;
             /** Page Size */
@@ -6883,25 +7107,6 @@ export interface components {
             activity: components["schemas"]["RouteActivity"];
             route: components["schemas"]["RouteRef"];
         };
-        /**
-         * RoutePlan
-         * @description The plan of one revision: ordered stops and an optional path.
-         *
-         *     Without ``geometry`` the path is the straight (great-circle) line through
-         *     the stops. With it, the geometry must start and end within 1 km of the
-         *     first and last stop and pass every waypoint in order; it is used as given
-         *     (e.g. exported from a road router). Distances and the planned duration are
-         *     computed by the server (duration at ``INTELLIGENCE_PLANNING_SPEED_KMPH``).
-         */
-        RoutePlan: {
-            /** Geometry */
-            geometry?: [
-                number,
-                number
-            ][] | null;
-            /** Stops */
-            stops: components["schemas"]["RouteStop"][];
-        };
         /** RouteProgressRead */
         RouteProgressRead: {
             /** Along M */
@@ -6929,6 +7134,10 @@ export interface components {
             current_revision: number;
             /** Description */
             description: string | null;
+            /** Distance M */
+            distance_m: number;
+            /** Duration S */
+            duration_s: number;
             /**
              * Id
              * Format: uuid
@@ -6938,6 +7147,8 @@ export interface components {
             is_active: boolean;
             /** Name */
             name: string;
+            /** Stop Count */
+            stop_count: number;
             /**
              * Updated At
              * Format: date-time
@@ -6955,6 +7166,24 @@ export interface components {
             is_active: boolean;
             /** Name */
             name: string;
+        };
+        /**
+         * RouteRevise
+         * @description The next plan of a route.
+         */
+        RouteRevise: {
+            /**
+             * Based On Revision
+             * @description The revision this plan started from. If the route has a newer one, the request is refused with 409 `stale_update` instead of replacing it unseen.
+             */
+            based_on_revision?: number | null;
+            /** Geometry */
+            geometry?: [
+                number,
+                number
+            ][] | null;
+            /** Stops */
+            stops: components["schemas"]["RouteStop"][];
         };
         /** RouteRevisionRead */
         RouteRevisionRead: {
@@ -6988,6 +7217,17 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /** RouteShipment */
+        RouteShipment: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Reference */
+            reference: string;
+            status: components["schemas"]["ShipmentStatus"];
+        };
         /**
          * RouteStop
          * @description One stop of a route: origin, waypoint or destination, in visiting order.
@@ -7011,6 +7251,39 @@ export interface components {
             is_active?: boolean | null;
             /** Name */
             name?: string | null;
+        };
+        /**
+         * RouteUse
+         * @description One period in which a shipment followed the route.
+         */
+        RouteUse: {
+            /**
+             * Assigned At
+             * Format: date-time
+             */
+            assigned_at: string;
+            /** Ended At */
+            ended_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Revision */
+            revision: number;
+            shipment: components["schemas"]["RouteShipment"];
+            /** @description The vehicle carrying the shipment now. */
+            vehicle: components["schemas"]["RouteVehicle"] | null;
+        };
+        /** RouteVehicle */
+        RouteVehicle: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Registration Number */
+            registration_number: string;
         };
         /**
          * SessionAccess
@@ -11413,6 +11686,8 @@ export interface operations {
                 is_active?: boolean | null;
                 vehicle_id?: string | null;
                 shape?: components["schemas"]["GeofenceShape"] | null;
+                /** @description Part of the name. */
+                q?: string | null;
             };
             header?: {
                 /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
@@ -11621,6 +11896,15 @@ export interface operations {
             };
             /** @description The geofence does not exist. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description It changed after the caller read it (`stale_update`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12216,6 +12500,180 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_fleet_maintenance_api_v1_maintenance_get: {
+        parameters: {
+            query?: {
+                /** @description 1-based page number (at most 10000). */
+                page?: number;
+                page_size?: number;
+                status?: components["schemas"]["MaintenanceStatus"][] | null;
+                due?: components["schemas"]["MaintenanceDue"] | null;
+                kind?: components["schemas"]["MaintenanceKind"] | null;
+                vehicle_id?: string | null;
+                /** @description Part of the title or registration. */
+                q?: string | null;
+                sort?: components["schemas"]["MaintenanceSort"];
+            };
+            header?: {
+                /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
+                "X-Organization-ID"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_FleetMaintenanceRead_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_maintenance_summary_api_v1_maintenance_summary_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
+                "X-Organization-ID"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_maintenance_api_v1_maintenance__maintenance_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
+                "X-Organization-ID"?: string | null;
+            };
+            path: {
+                maintenance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetMaintenanceRead"];
+                };
+            };
+            /** @description Not found in the caller's organization. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_maintenance_api_v1_maintenance__maintenance_id__patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
+                "X-Organization-ID"?: string | null;
+            };
+            path: {
+                maintenance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaintenanceUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetMaintenanceRead"];
+                };
+            };
+            /** @description Not found in the caller's organization. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The current state does not allow this. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -14776,6 +15234,8 @@ export interface operations {
                 page?: number;
                 page_size?: number;
                 is_active?: boolean | null;
+                /** @description Part of the name. */
+                q?: string | null;
             };
             header?: {
                 /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
@@ -14905,6 +15365,56 @@ export interface operations {
             };
         };
     };
+    delete_route_api_v1_routes__route_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
+                "X-Organization-ID"?: string | null;
+            };
+            path: {
+                route_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The route (or revision) does not exist. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A shipment uses or used the route. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_route_api_v1_routes__route_id__patch: {
         parameters: {
             query?: never;
@@ -14975,7 +15485,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RoutePlan"];
+                "application/json": components["schemas"]["RouteRevise"];
             };
         };
         responses: {
@@ -14999,6 +15509,15 @@ export interface operations {
             };
             /** @description The route (or revision) does not exist. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description It changed after the caller read it (`stale_update`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15039,6 +15558,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RouteRevisionRead"];
+                };
+            };
+            /** @description The route (or revision) does not exist. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_route_shipments_api_v1_routes__route_id__shipments_get: {
+        parameters: {
+            query?: {
+                /** @description 1-based page number (at most 10000). */
+                page?: number;
+                page_size?: number;
+                /** @description Only current (true) or only past (false) use. */
+                active?: boolean | null;
+            };
+            header?: {
+                /** @description Organization to act in. Needed only by users who belong to several; membership is verified on every request. */
+                "X-Organization-ID"?: string | null;
+            };
+            path: {
+                route_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_RouteUse_"];
                 };
             };
             /** @description The route (or revision) does not exist. */

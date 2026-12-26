@@ -434,7 +434,12 @@ function PlannedRoute({ route }: { route: Schemas['ShipmentRouteRead'] | null })
   return (
     <Facts
       facts={[
-        ['Route', `${route.route_name}, version ${route.revision}`],
+        [
+          'Route',
+          <Link key="route" to={`/routes/${route.route_id}?version=${route.revision}`}>
+            {`${route.route_name}, version ${route.revision}`}
+          </Link>,
+        ],
         ['Distance', format.distanceKm(route.distance_m / 1000)],
         ['Planned duration', duration(route.duration_s)],
       ]}
@@ -579,7 +584,11 @@ function RouteHistory({ shipmentId }: { shipmentId: string }) {
                 columns={[
                   {
                     header: 'Route',
-                    cell: (item) => `${item.route_name}, version ${item.revision}`,
+                    cell: (item) => (
+                      <Link to={`/routes/${item.route_id}?version=${item.revision}`}>
+                        {`${item.route_name}, version ${item.revision}`}
+                      </Link>
+                    ),
                   },
                   {
                     header: 'Distance',

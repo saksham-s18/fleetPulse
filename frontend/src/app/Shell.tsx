@@ -1,18 +1,22 @@
 import {
   Bell,
+  Building2,
   CalendarClock,
   ChartColumn,
   IdCard,
   LayoutDashboard,
   LogOut,
   Map as MapIcon,
+  MapPinned,
   Menu,
   Moon,
   Package,
   Radio,
+  Route as RouteIcon,
   Siren,
   Sun,
   Truck,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -65,6 +69,9 @@ const GROUPS: { name: string; items: Item[] }[] = [
       { to: '/vehicles', label: 'Vehicles', icon: Truck, needs: ['vehicle:read'] },
       { to: '/drivers', label: 'Drivers', icon: IdCard, needs: ['driver:read'] },
       { to: '/devices', label: 'Devices', icon: Radio, needs: ['device:read'] },
+      { to: '/maintenance', label: 'Maintenance', icon: Wrench, needs: ['vehicle:read'] },
+      { to: '/routes', label: 'Routes', icon: RouteIcon, needs: ['route:read'] },
+      { to: '/geofences', label: 'Geofences', icon: MapPinned, needs: ['geofence:read'] },
     ],
   },
   {
@@ -72,6 +79,17 @@ const GROUPS: { name: string; items: Item[] }[] = [
     items: [
       { to: '/analytics', label: 'Analytics', icon: ChartColumn, needs: ['analytics:read'] },
       { to: '/reports', label: 'Reports', icon: CalendarClock, needs: ['analytics:read'] },
+    ],
+  },
+  {
+    name: 'Administration',
+    items: [
+      {
+        to: '/organization',
+        label: 'Organization',
+        icon: Building2,
+        needs: ['organization:read'],
+      },
     ],
   },
 ]

@@ -19,11 +19,16 @@ export function VehiclePicker({
   onChange,
   taken,
   withoutDevice = false,
-}: Props & { withoutDevice?: boolean }) {
+  inWorkshop = false,
+}: Props & {
+  withoutDevice?: boolean
+  /** Vehicles in maintenance can be chosen as well. */
+  inWorkshop?: boolean
+}) {
   return (
     <Picker
       label="Vehicle"
-      source={['vehicles', withoutDevice]}
+      source={['vehicles', withoutDevice, inWorkshop]}
       taken={taken}
       none={withoutDevice ? 'Every active vehicle already has a device.' : 'No active vehicles.'}
       value={value}
@@ -35,8 +40,8 @@ export function VehiclePicker({
             params: {
               query: {
                 q,
-                status: 'active',
                 page_size: FOUND,
+                ...(inWorkshop ? {} : { status: 'active' }),
                 ...(withoutDevice ? { has_device: false } : {}),
               },
             },
@@ -45,7 +50,13 @@ export function VehiclePicker({
           page.items.map<Choice>((vehicle) => ({
             id: vehicle.id,
             label: <Plate registration={vehicle.registration_number} />,
-            note: humanize(vehicle.vehicle_type),
+            note: [
+              humanize(vehicle.vehicle_type),
+              vehicle.status !== 'active' && statusLabel('vehicle', vehicle.status),
+            ]
+              .filter(Boolean)
+              .join(', '),
+            disabled: vehicle.status === 'inactive',
           })),
         )
       }
@@ -87,6 +98,33 @@ export function DriverPicker({
               .filter(Boolean)
               .join(', '),
             disabled: licensed && driver.license_status === 'expired',
+          })),
+        )
+      }
+    />
+  )
+}
+
+/** Shipments that are still to be delivered. */
+export function ShipmentPicker({ value, onChange }: Pick<Props, 'value' | 'onChange'>) {
+  return (
+    <Picker
+      label="Shipment"
+      source={['shipments']}
+      none="No shipments yet."
+      value={value}
+      onChange={onChange}
+      find={(q, signal) =>
+        call(
+          api.GET('/api/v1/shipments', { signal, params: { query: { q, page_size: FOUND } } }),
+        ).then((page) =>
+          page.items.map<Choice>(({ id, reference, status, destination }) => ({
+            id,
+            label: reference,
+            note: [destination.name && `to ${destination.name}`, statusLabel('shipment', status)]
+              .filter(Boolean)
+              .join(', '),
+            disabled: status === 'delivered' || status === 'cancelled',
           })),
         )
       }

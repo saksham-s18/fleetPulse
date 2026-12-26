@@ -98,8 +98,8 @@ export function NoOrganization(props: Common) {
   return (
     <Standalone title="You do not belong to an organization" {...props}>
       <p>
-        Ask an owner or admin of your organization to invite {props.email}. Sign in again once you
-        have accepted.
+        Ask an owner or admin of your organization to invite {props.email}. If you have an
+        invitation, <a href="/invitation">open it here</a>.
       </p>
     </Standalone>
   )

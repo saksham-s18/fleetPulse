@@ -12,20 +12,7 @@ import { createFormat } from '@/lib/format'
 import { AccessContext, type Access, type OrganizationSettings } from './access'
 import { LoginPage } from './LoginPage'
 import { ChooseOrganization, NoOrganization, SuspendedOrganization } from './OrganizationPages'
-
-const SELECTED = 'fleetpulse.organization'
-
-/** This tab's organization, or the one used last: two tabs may show two of them. */
-function rememberedOrganization() {
-  return sessionStorage.getItem(SELECTED) ?? localStorage.getItem(SELECTED)
-}
-
-function rememberOrganization(id: string | null) {
-  for (const storage of [sessionStorage, localStorage]) {
-    if (id === null) storage.removeItem(SELECTED)
-    else storage.setItem(SELECTED, id)
-  }
-}
+import { rememberOrganization, rememberedOrganization } from './remembered'
 
 interface SignedIn {
   access: SessionAccess
