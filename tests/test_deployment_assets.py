@@ -128,6 +128,29 @@ def test_the_local_stack_has_no_fixed_passwords_and_shares_nothing() -> None:
     assert not set(stack["volumes"]) & set(development["volumes"])
 
 
+def test_the_demo_starts_only_when_it_is_asked_for() -> None:
+    services = load_yaml(LOCAL / "compose.yaml")["services"]
+    demo, traffic = services["demo"], services["traffic"]
+
+    assert demo["profiles"] == ["demo"] and traffic["profiles"] == ["traffic"]
+    for item in (demo, traffic):
+        # Neither starts, rebuilds or waits for anything that is running.
+        assert "depends_on" not in item and "build" not in item
+        assert item["restart"] == "no"
+        assert item["read_only"] and item["cap_drop"] == ["ALL"]
+        assert "demo:/demo" in item["volumes"]
+        assert "../../simulator:/simulation/simulator:ro" in item["volumes"]
+        assert item["entrypoint"][-4:-2] == ["--api-url", "http://web:8080"]
+    # The seed works as the application does; it asks for the password.
+    application = services["api"]["environment"]
+    assert application.items() <= demo["environment"].items()
+    assert demo["environment"]["FLEETPULSE_PASSWORD"] is None
+    # What runs for days knows device tokens, but neither passwords nor the database.
+    assert not any("secrets" in volume for volume in traffic["volumes"])
+    assert set(traffic["environment"]) == {"PYTHONPATH"}
+    assert traffic["command"] == ["traffic"]
+
+
 def test_the_web_settings_of_every_environment_have_the_same_keys() -> None:
     files = [
         ROOT / "frontend" / "public" / "config.json",

@@ -23,7 +23,7 @@ x-app: &app
   mem_limit: 320m
   volumes: ["secrets:/run/fleetpulse:ro"]
   entrypoint: ["sh", "/run/fleetpulse/start"]
-  environment:
+  environment: &settings
     APP_ENV: development
     APP_PUBLIC_URL: http://localhost:${FLEETPULSE_LOCAL_PORT:-8080}
     REDIS_URL: redis://redis:6379/0
@@ -212,8 +212,41 @@ services:
       FLEETPULSE_PASSWORD:
     entrypoint: ["python", "-m", "simulator", "--api-url", "http://web:8080", "--duration", "0", "--interval", "5"]
 
+  # Demo data for an organization that exists (docs/local.md, Demo data):
+  #   docker compose -f deploy/local/compose.yaml run --rm demo seed --email you@example.com
+  demo:
+    <<: *app
+    profiles: [demo]
+    restart: "no"
+    user: "0:0" # the volume's owner; without any of root's privileges
+    volumes:
+      - secrets:/run/fleetpulse:ro
+      - ../../simulator:/simulation/simulator:ro
+      - demo:/demo
+    environment:
+      <<: *settings
+      PYTHONPATH: /simulation
+      FLEETPULSE_PASSWORD:
+    entrypoint: ["sh", "/run/fleetpulse/start", "python", "-m", "simulator.demo", "--api-url", "http://web:8080", "--state", "/demo"]
+    command: ["--help"]
+
+  # The demo's vehicles drive: `up -d traffic` starts them, `stop traffic` stops them.
+  traffic:
+    <<: *app
+    profiles: [traffic]
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - ../../simulator:/simulation/simulator:ro
+      - demo:/demo
+    environment:
+      PYTHONPATH: /simulation
+    entrypoint: ["python", "-m", "simulator.demo", "--api-url", "http://web:8080", "--state", "/demo"]
+    command: ["traffic"]
+
 volumes:
   secrets:
   postgres:
   redis:
   kafka:
+  demo:

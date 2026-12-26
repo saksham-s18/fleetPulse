@@ -85,6 +85,21 @@ class GpsEventGenerator:
         """Return the route assigned to each simulated vehicle."""
         return {state.vehicle_id: state.route for state in self._states}
 
+    @property
+    def places(self) -> dict[str, float]:
+        """How far along its route each vehicle is, in kilometres."""
+        return {str(state.vehicle_id): state.distance_km for state in self._states}
+
+    def place(self, vehicle_id: UUID, route: Route, distance_km: float) -> None:
+        """Put a vehicle on a route of its own instead of the one that was drawn for it."""
+        for state in self._states:
+            if state.vehicle_id == vehicle_id:
+                state.route = route
+                state.distance_km = distance_km % route.length_km
+                state.speed_kmph = (route.min_speed_kmph + route.max_speed_kmph) / 2
+                return
+        raise ValueError("the vehicle is not simulated")
+
     def generate(self, recorded_at: datetime, elapsed_seconds: float) -> list[GpsEvent]:
         """Advance every vehicle and return their GPS events.
 

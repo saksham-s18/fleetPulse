@@ -94,8 +94,8 @@ docker compose -f deploy/local/compose.yaml up -d --build --wait
 ```
 
 starts everything — web application, API, workers, PostgreSQL, Kafka and Redis — on
-<http://localhost:8080>. It needs Docker only. First steps, vehicles that move, settings and
-troubleshooting: [`docs/local.md`](docs/local.md). The rest of this file is about working on
+<http://localhost:8080>. It needs Docker only. First steps, demo data, vehicles that move,
+settings and troubleshooting: [`docs/local.md`](docs/local.md). The rest of this file is about working on
 the code and operating it.
 
 ## Technology stack
@@ -326,6 +326,7 @@ fleetpulse/
 |   |-- __init__.py
 |   |-- __main__.py              # python -m simulator
 |   |-- cli.py                   # Arguments, discovery and signal handling
+|   |-- demo/                    # Demo data for an organization: seed, check, traffic, reset
 |   |-- devices.py               # Device credentials for the time of a run
 |   |-- generator.py             # Deterministic event generation
 |   |-- geo.py                   # Haversine distance and bearing helpers

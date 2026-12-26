@@ -6,8 +6,9 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Protocol
 
-from simulator.generator import GpsEventGenerator
+from app.schemas.gps import GpsEvent
 from simulator.transport import EventPublisher, TransportError
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,12 @@ logger = logging.getLogger(__name__)
 def utc_now() -> datetime:
     """Return the current timezone-aware UTC time."""
     return datetime.now(UTC)
+
+
+class EventSource(Protocol):
+    """What moves the vehicles, such as :class:`simulator.generator.GpsEventGenerator`."""
+
+    def generate(self, recorded_at: datetime, elapsed_seconds: float) -> list[GpsEvent]: ...
 
 
 @dataclass(frozen=True)
@@ -34,7 +41,7 @@ class SimulationRunner:
 
     def __init__(
         self,
-        generator: GpsEventGenerator,
+        generator: EventSource,
         publisher: EventPublisher,
         *,
         interval_seconds: float,
