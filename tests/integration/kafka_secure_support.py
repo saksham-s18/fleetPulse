@@ -24,6 +24,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient
 from aiokafka.admin.config_resource import ConfigResource, ConfigResourceType
 from aiokafka.errors import KafkaError
+from aiokafka.protocol.admin import DescribeConfigsRequest
 from pydantic import SecretStr
 
 from app.core.config import Settings, get_settings
@@ -152,7 +153,10 @@ async def topic_configs(topic: str) -> dict[str, tuple[str | None, int]]:
 
 
 async def alter_topic(topic: str, configs: dict[str, str]) -> None:
-    """Non-incremental AlterConfigs, exactly like an operator running kafka-configs."""
+    """Non-incremental AlterConfigs, exactly like an operator running kafka-configs.
+
+    Returns when every broker has applied it: whoever reads next asks any of them.
+    """
     admin = admin_client()
     await admin.start()
     try:
@@ -162,6 +166,34 @@ async def alter_topic(topic: str, configs: dict[str, str]) -> None:
         for response in responses:
             for resource in response.to_object()["resources"]:
                 assert resource["error_code"] == 0, resource
+        async with asyncio.timeout(60):
+            while any(found != configs for found in await _overrides_by_broker(admin, topic)):
+                await asyncio.sleep(0.1)
+    finally:
+        await admin.close()
+
+
+async def _overrides_by_broker(admin: AIOKafkaAdminClient, topic: str) -> list[dict[str, str]]:
+    nodes = [broker["node_id"] for broker in (await admin.describe_cluster())["brokers"]]
+    request = DescribeConfigsRequest([(ConfigResourceType.TOPIC, topic, None)])
+    answers = await asyncio.gather(*(admin._send_request(request, node) for node in nodes))
+    return [
+        {
+            entry["config_names"]: entry["config_value"]
+            for resource in answer.to_object()["resources"]
+            for entry in resource["config_entries"]
+            if entry["config_source"] == 1  # DYNAMIC_TOPIC_CONFIG
+        }
+        for answer in answers
+    ]
+
+
+async def overrides_by_broker(topic: str) -> list[dict[str, str]]:
+    """The topic's own settings, as each broker of the cluster reports them."""
+    admin = admin_client()
+    await admin.start()
+    try:
+        return await _overrides_by_broker(admin, topic)
     finally:
         await admin.close()
 

@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, Link } from 'react-router'
 import { RouterProvider } from 'react-router/dom'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { SearchFilter } from '@/components/Filters'
 import { useFilters } from './hooks'
 
@@ -18,6 +18,17 @@ function List() {
       />
       <Link to="/one">First result</Link>
     </>
+  )
+}
+
+function Switch() {
+  const { values, update } = useFilters(['areas'])
+  return (
+    <input
+      type="checkbox"
+      checked={values.areas !== 'hidden'}
+      onChange={(event) => update({ areas: event.target.checked ? '' : 'hidden' })}
+    />
   )
 }
 
@@ -65,4 +76,19 @@ it('opens a result that is clicked right after typing, however slowly its page l
 
   expect(await screen.findByRole('heading', { name: 'First' })).toBeVisible()
   expect(router.state.location.pathname).toBe('/one')
+})
+
+it('shows a changed filter at once, however busy the page is', async () => {
+  const router = createMemoryRouter([{ path: '/', element: <Switch /> }])
+  render(<RouterProvider router={router} />)
+  const box = screen.getByRole<HTMLInputElement>('checkbox')
+  // As in a browser, where nothing waits for React to finish.
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', false)
+
+  box.click()
+  // What the click itself started, but nothing that React has put off for later.
+  for (let step = 0; step < 100; step += 1) await Promise.resolve()
+
+  expect(box.checked).toBe(false)
+  vi.unstubAllGlobals()
 })

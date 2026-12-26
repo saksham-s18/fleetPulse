@@ -10,6 +10,7 @@ the integration tests against real brokers.
 from typing import Any, ClassVar
 
 from aiokafka.errors import KafkaConnectionError, NodeNotReadyError, TopicAlreadyExistsError
+from aiokafka.protocol.admin import DescribeConfigsRequest
 
 
 class FakeAdmin:
@@ -24,6 +25,12 @@ class FakeAdmin:
     brokers: ClassVar[int] = 1
     #: broker -> how many more answers it gives before it has heard of new topics
     metadata_lag: ClassVar[dict[int, int]] = {}
+    #: broker -> how many more answers it gives before it has heard of a changed
+    #: configuration; until then it describes ``old_configs``
+    config_lag: ClassVar[dict[int, int]] = {}
+    old_configs: ClassVar[dict[str, dict[str, str]]] = {}
+    #: configuration keys whose change is confirmed and then never seen
+    ignored_configs: ClassVar[set[str]] = set()
     #: brokers that do not answer at all
     unreachable: ClassVar[set[int]] = set()
     #: how often the cluster is asked for after a creation while the client still
@@ -48,6 +55,9 @@ class FakeAdmin:
         cls.create_error = None
         cls.brokers = 1
         cls.metadata_lag = {}
+        cls.config_lag = {}
+        cls.old_configs = {}
+        cls.ignored_configs = set()
         cls.unreachable = set()
         cls.leaderless = 0
         cls.cluster_errors = 0
@@ -72,10 +82,12 @@ class FakeAdmin:
         return left > 0
 
     async def _send_request(self, request: Any, node_id: int | None = None) -> dict[str, Any]:
-        """A metadata request answered by one chosen broker."""
+        """A request answered by one chosen broker."""
         assert node_id is not None
         if node_id in FakeAdmin.unreachable:
             raise KafkaConnectionError("broker is down")
+        if isinstance(request, DescribeConfigsRequest):
+            return self._known_configs([name for _, name, _ in request._resources], node_id)
         names = list(request._topics)
         if self._behind(node_id):
             return {"topics": [{"topic": n, "error_code": 3, "partitions": []} for n in names]}
@@ -132,9 +144,17 @@ class FakeAdmin:
 
     async def describe_configs(self, resources: list[Any], **kwargs: object) -> list[Any]:
         del kwargs
+        # The real client asks a random broker; the first one is as good as any.
+        return [self._known_configs([resource.name], 0) for resource in resources]
+
+    def _known_configs(self, names: list[str], node_id: int) -> dict[str, Any]:
         result = []
-        for resource in resources:
-            overrides = FakeAdmin.topic_configs.get(resource.name, {})
+        for name in names:
+            known = FakeAdmin.topic_configs
+            if name in FakeAdmin.old_configs and FakeAdmin.config_lag.get(node_id, 0) > 0:
+                FakeAdmin.config_lag[node_id] -= 1
+                known = FakeAdmin.old_configs
+            overrides = known.get(name, {})
             entries = [
                 {"config_names": key, "config_value": value, "config_source": 1}
                 for key, value in overrides.items()
@@ -144,18 +164,17 @@ class FakeAdmin:
                     entries.append(
                         {"config_names": key, "config_value": default, "config_source": 5}
                     )
-            result.append(
-                {
-                    "resources": [
-                        {"error_code": 0, "resource_name": resource.name, "config_entries": entries}
-                    ]
-                }
-            )
-        return result
+            result.append({"error_code": 0, "resource_name": name, "config_entries": entries})
+        return {"resources": result}
 
     async def alter_configs(self, resources: list[Any]) -> list[Any]:
         for resource in resources:
             # Non-incremental, like the real AlterConfigs request.
-            FakeAdmin.topic_configs[resource.name] = dict(resource.configs)
+            FakeAdmin.old_configs[resource.name] = FakeAdmin.topic_configs.get(resource.name, {})
+            FakeAdmin.topic_configs[resource.name] = {
+                key: value
+                for key, value in resource.configs.items()
+                if key not in FakeAdmin.ignored_configs
+            }
             self.altered.append(dict(resource.configs))
         return [{"resources": [{"error_code": 0, "resource_name": r.name} for r in resources]}]

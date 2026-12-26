@@ -188,6 +188,11 @@ textarea.input {
   max-width: 60ch;
   color: var(--ink-2);
 }
+.state .state__title {
+  color: var(--ink);
+  font: 600 1rem/1.2 var(--font-sign);
+  text-wrap: balance;
+}
 .skeleton {
   display: grid;
   gap: 0.75rem;
@@ -709,4 +714,33 @@ a.plate:hover {
 .picker .check:has(:disabled) {
   color: var(--ink-2);
   cursor: default;
+}
+
+/* Figures that open what they count */
+.counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+}
+.counts a {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  height: 100%;
+  padding: 0.875rem 1.125rem;
+  color: var(--ink-2);
+  text-decoration: none;
+}
+.counts a:hover {
+  background: var(--accent-wash);
+}
+.counts strong {
+  color: var(--ink);
+  font-family: var(--font-sign);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.1;
+}
+
+.actions--spaced {
+  margin-top: 0.875rem;
 }

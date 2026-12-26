@@ -38,7 +38,8 @@ so settings owned by someone else (``max.message.bytes``, ...) survive.
 raising, so each topic error code is checked here; a failed creation is never
 reported as success. A creation is finished only when every reachable broker
 serves the topic (:func:`_wait_until_visible`), whoever created it: any number of
-processes may start at the same time.
+processes may start at the same time. A configuration change is finished only
+when every reachable broker reports it (:func:`_wait_until_configured`).
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from aiokafka.admin.config_resource import ConfigResource, ConfigResourceType
 from aiokafka.errors import KafkaError, TopicAlreadyExistsError
+from aiokafka.protocol.admin import DescribeConfigsRequest
 from aiokafka.protocol.metadata import MetadataRequest
 
 from app.infrastructure.kafka_security import PLAINTEXT, KafkaSecurity
@@ -66,7 +68,7 @@ logger = logging.getLogger(__name__)
 TopicConfigMode = Literal["reconcile", "verify"]
 TOPIC_CONFIG_MODES: tuple[str, ...] = ("reconcile", "verify")
 
-#: How long a topic that was just created may take to reach every broker.
+#: How long a topic that was just created or changed may take to reach every broker.
 TOPIC_VISIBILITY_TIMEOUT_SECONDS = 60.0
 TOPIC_VISIBILITY_POLL_SECONDS = 0.1
 
@@ -472,12 +474,7 @@ async def apply_plan(
                     f"updating topic {spec.name} failed with {_error_name(code)}: "
                     f"{resource.get('error_message') or 'no message'}"
                 )
-    after = await _describe_configs(admin, spec.name)
-    still = [key for key, value in full.items() if key not in after or after[key].value != value]
-    if still:
-        raise TopicConfigurationError(
-            f"topic {spec.name} did not accept {', '.join(sorted(still))}"
-        )
+    await _wait_until_configured(admin, spec.name, full)
     logger.warning(
         "Reconciled Kafka topic %s: %s",
         spec.name,
@@ -600,6 +597,58 @@ async def _brokers_without(admin: Any, name: str) -> list[int] | None:
     return [node for node, answer in zip(nodes, answers, strict=True) if answer is False]
 
 
+async def _wait_until_configured(admin: Any, name: str, expected: dict[str, str]) -> None:
+    """Return once every reachable broker reports ``expected`` for ``name``.
+
+    As with a creation, the controller confirms a change before the brokers have
+    applied it, and the next describe may ask any of them.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TOPIC_VISIBILITY_TIMEOUT_SECONDS
+    while True:
+        missing = await _configs_not_reported(admin, name, expected)
+        if missing == set():
+            return
+        if loop.time() >= deadline:
+            if missing is None:
+                raise TopicConfigurationError(
+                    f"topic {name} was changed but no broker answered to confirm it "
+                    f"within {TOPIC_VISIBILITY_TIMEOUT_SECONDS:g}s"
+                )
+            raise TopicConfigurationError(
+                f"topic {name} did not accept {', '.join(sorted(missing))} on every broker "
+                f"within {TOPIC_VISIBILITY_TIMEOUT_SECONDS:g}s"
+            )
+        await asyncio.sleep(TOPIC_VISIBILITY_POLL_SECONDS)
+
+
+async def _configs_not_reported(admin: Any, name: str, expected: dict[str, str]) -> set[str] | None:
+    """Keys some broker still reports differently; ``None`` when no broker answered."""
+    try:
+        cluster = await admin.describe_cluster()
+    except (KafkaError, OSError):
+        return None  # a random broker, which may just have died: ask again
+
+    async def missing_on(node_id: int) -> set[str] | None:
+        try:
+            # The public describe_configs() cannot choose the broker it asks.
+            answer = await admin._send_request(
+                DescribeConfigsRequest([(ConfigResourceType.TOPIC, name, None)]), node_id
+            )
+        except (KafkaError, OSError):
+            return None  # it cannot serve any client either
+        found = _config_entries([answer], name)
+        return {k for k, value in expected.items() if k not in found or found[k].value != value}
+
+    nodes = [int(broker["node_id"]) for broker in cluster.get("brokers") or []]
+    answers = [
+        answer
+        for answer in await asyncio.gather(*(missing_on(node_id) for node_id in nodes))
+        if answer is not None
+    ]
+    return set().union(*answers) if answers else None
+
+
 def _shape_problems(spec: TopicSpec, existing: dict[str, Any]) -> Iterable[str]:
     partitions = existing.get("partitions") or []
     if len(partitions) != spec.partitions:
@@ -618,7 +667,12 @@ class _ConfigEntry:
 
 
 async def _describe_configs(admin: Any, name: str) -> dict[str, _ConfigEntry]:
-    responses = await admin.describe_configs([ConfigResource(ConfigResourceType.TOPIC, name)])
+    return _config_entries(
+        await admin.describe_configs([ConfigResource(ConfigResourceType.TOPIC, name)]), name
+    )
+
+
+def _config_entries(responses: Iterable[Any], name: str) -> dict[str, _ConfigEntry]:
     entries: dict[str, _ConfigEntry] = {}
     for response in responses:
         for resource in _as_object(response).get("resources", []):

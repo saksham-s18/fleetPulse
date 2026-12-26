@@ -1,6 +1,8 @@
 """Vehicle assignment persistence queries."""
 
+from collections.abc import Sequence
 from datetime import datetime
+from typing import NamedTuple
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
@@ -8,9 +10,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.models.enums import ShipmentStatus
 from app.models.shipment import Shipment
+from app.models.status_change import StatusChange
 from app.models.vehicle import Vehicle
 from app.models.vehicle_assignment import VehicleAssignment
+
+
+class CarriedPeriod(NamedTuple):
+    """From ``start`` until just before ``end`` a vehicle was on its way with a shipment."""
+
+    vehicle_id: UUID
+    start: datetime
+    end: datetime | None
 
 
 class AssignmentRepository:
@@ -109,6 +121,30 @@ class AssignmentRepository:
 
     async def has_active_for_shipment(self, shipment_id: UUID) -> bool:
         return await self._has_active(VehicleAssignment.shipment_id, shipment_id)
+
+    async def carried_periods(self, shipment_id: UUID) -> Sequence[CarriedPeriod]:
+        """Which vehicles were on their way with the shipment, and when."""
+        started_at = await self._session.scalar(
+            select(func.min(StatusChange.changed_at)).where(
+                StatusChange.shipment_id == shipment_id,
+                StatusChange.to_status == ShipmentStatus.IN_TRANSIT.value,
+            )
+        )
+        if started_at is None:
+            return []
+        rows = await self._session.execute(
+            select(
+                VehicleAssignment.vehicle_id,
+                func.greatest(VehicleAssignment.assigned_at, started_at).label("start"),
+                VehicleAssignment.ended_at,
+            )
+            .where(
+                VehicleAssignment.shipment_id == shipment_id,
+                or_(VehicleAssignment.ended_at.is_(None), VehicleAssignment.ended_at > started_at),
+            )
+            .order_by(VehicleAssignment.assigned_at)
+        )
+        return [CarriedPeriod(row.vehicle_id, row.start, row.ended_at) for row in rows]
 
     async def vehicle_carried_shipment(
         self, vehicle_id: UUID, shipment_id: UUID, *, at: datetime

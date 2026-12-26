@@ -162,7 +162,14 @@ exist, instead of silently deleting them.
   is measured, and its provider is recorded as `supplied`.
 - Revisions are immutable and cached in memory by id.
   `POST /routes/{id}/revisions` adds a new one; existing assignments keep
-  their revision until a shipment is re-assigned.
+  their revision until a shipment is re-assigned. With `based_on_revision` it is refused
+  (`409 stale_update`) when somebody else has added one in the meantime.
+- A route that a shipment ever used cannot be deleted, only deactivated.
+- **Vehicles follow a route through the shipment they carry.** `GET /routes/{id}/shipments`
+  lists who did, with which revision and when.
+- **Planned and actual.** `GET /shipments/{id}/locations/history` is the way actually
+  driven: positions that name the shipment, and positions without a shipment that its
+  assigned vehicle reported while the shipment was in transit.
 
 Route resolution for a shipment (`RouteResolver.for_shipment`):
 
@@ -325,6 +332,7 @@ behaviour, with these additions:
 | `vehicle.stop_started` | `StopStarted` | `stop_started:{stop}` |
 | `vehicle.prolonged_stop` | `ProlongedStop` | `prolonged_stop:{stop}` |
 | `vehicle.stop_completed` | `StopCompleted` | `stop_completed:{stop}` |
+| `vehicle.geofence_entered`, `vehicle.geofence_left` | `GeofenceCrossed` | `geofence:{geofence}:{vehicle}:{enter or exit}:{gps event}` |
 
 To get the JSON Schema of a payload:
 
@@ -377,8 +385,10 @@ standard error envelope, and paginate with `page` and `page_size`.
 | Method and path | Permission | Notes |
 |---|---|---|
 | `POST /routes` | `route:write` | Supports `Idempotency-Key`. Audited (`route.create`). |
-| `GET /routes`, `GET /routes/{id}` | `route:read` | Includes the current revision. |
+| `GET /routes`, `GET /routes/{id}` | `route:read` | Filters `is_active`, `q` (part of the name). With distance, duration and number of stops; one route also with its current revision. |
 | `PATCH /routes/{id}` | `route:write` | Name or active flag. Audited. |
+| `DELETE /routes/{id}` | `route:write` | Only if no shipment ever used it, otherwise 409. Audited. |
+| `GET /routes/{id}/shipments` | `route:read`, `shipment:read`, `vehicle:read` | Who follows or followed it; `active` filters. |
 | `POST /routes/{id}/revisions` | `route:write` | New immutable revision. Audited. |
 | `GET /routes/{id}/revisions/{revision}` | `route:read` | |
 | `PUT /shipments/{id}/route` | `shipment:write` | Assign a revision; the same revision again is a no-op. Returns 409 when the shipment is delivered or cancelled, or the route is inactive. Audited. |

@@ -13,6 +13,8 @@ export type Person =
   | 'fresh'
   | 'revoked'
   | 'nobody'
+  | 'founder'
+  | 'clerk'
 
 export const PASSWORD = 'correct-horse-battery-staple'
 
@@ -25,7 +27,7 @@ export const test = base.extend<{ watched: undefined }>({
     async ({ context, baseURL }, use) => {
       const problems: string[] = []
       await context.route('**/config.json', (route) =>
-        route.fulfill({ json: { mapTiles: null, liveRefreshSeconds: 5 } }),
+        route.fulfill({ json: { mapTiles: null, liveRefreshSeconds: 5, selfRegistration: true } }),
       )
       context.on('request', (request) => {
         const url = new URL(request.url())
@@ -64,7 +66,7 @@ export const menu = (page: Page) => page.getByRole('navigation', { name: 'Main' 
 /** A name nobody else uses, also when the same backend serves a second run. */
 export const unique = (prefix: string) => `${prefix}${Date.now().toString(36).toUpperCase()}`
 
-/** The API as the owner of Nordlicht Logistics, for what the application has no page for. */
+/** The API as the owner of Nordlicht Logistics, to act while somebody else is looking. */
 export async function asOwner(request: APIRequestContext) {
   const login = await request.post('/api/v1/auth/login', {
     data: { email: 'owner@example.test', password: PASSWORD },
@@ -75,6 +77,16 @@ export async function asOwner(request: APIRequestContext) {
   const [first] = (await mine.json()) as { organization: { id: string } }[]
   const base = `/api/v1/organizations/${first?.organization.id ?? ''}`
   return {
+    /** Where a vehicle was a moment ago. */
+    position: async (registration: string) => {
+      const found = await request.get('/api/v1/vehicles', {
+        headers,
+        params: { q: registration },
+      })
+      const { items } = (await found.json()) as { items: { id: string }[] }
+      const position = await request.get(`/api/v1/locations/${items[0]?.id ?? ''}`, { headers })
+      return (await position.json()) as { latitude: number; longitude: number }
+    },
     get: async <T>(path: string) => {
       const response = await request.get(base + path, { headers })
       expect(response.ok()).toBe(true)

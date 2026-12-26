@@ -23,7 +23,7 @@ from app.api.security import require_permission
 from app.core.exceptions import NotFoundError
 from app.models.enums import GeofenceShape, ZoneState
 from app.schemas.common import Page
-from app.schemas.errors import ErrorResponse
+from app.schemas.errors import STALE_UPDATE, ErrorResponse
 from app.schemas.geofence import (
     GeofenceCreate,
     GeofenceRead,
@@ -119,9 +119,17 @@ async def list_geofences(
     is_active: bool | None = None,
     vehicle_id: UUID | None = None,
     shape: GeofenceShape | None = None,
+    q: Annotated[
+        str | None, Query(min_length=1, max_length=100, description="Part of the name.")
+    ] = None,
 ) -> Page[GeofenceRead]:
     return await service.list(
-        page=page, page_size=page_size, is_active=is_active, vehicle_id=vehicle_id, shape=shape
+        page=page,
+        page_size=page_size,
+        is_active=is_active,
+        vehicle_id=vehicle_id,
+        shape=shape,
+        search=q,
     )
 
 
@@ -140,7 +148,7 @@ async def get_geofence(geofence_id: UUID, service: GeofenceServiceDep) -> Geofen
     "/{geofence_id}",
     response_model=GeofenceRead,
     summary="Update a geofence",
-    responses={**_NOT_FOUND, **_INVALID},
+    responses={**_NOT_FOUND, **STALE_UPDATE, **_INVALID},
     dependencies=_WRITE,
 )
 async def update_geofence(

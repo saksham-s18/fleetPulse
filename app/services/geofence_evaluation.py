@@ -12,8 +12,10 @@ For one event the evaluator, inside a single PostgreSQL transaction:
    deadlocking);
 3. feeds each observation to the pure state machine
    (:mod:`app.services.geofence_state`);
-4. persists the new state and any resulting alert together, so a crash can never
-   leave a transition recorded without its alert or the reverse.
+4. persists the new state, any resulting alert and the event in the event log
+   together, so a crash can never leave a transition recorded without its alert
+   or the reverse. The notification worker announces the event if the geofence
+   asks for that.
 
 Reprocessing an event (Kafka redelivery, worker restart) is harmless: the state
 machine skips an observation that is not newer than the stored one, and the
@@ -64,6 +66,12 @@ from app.services.geometry import (
     point_in_circle,
     point_in_polygon,
 )
+from app.services.intelligence.events import (
+    EventType,
+    GeofenceCrossed,
+    Position,
+    record_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +86,8 @@ class GeofenceDefinition:
     shape: GeofenceShape
     vehicle_id: UUID | None
     dwell_seconds: int
+    notify_on_enter: bool
+    notify_on_exit: bool
     center: Point | None
     radius_meters: float | None
     vertices: tuple[Point, ...]
@@ -97,6 +107,8 @@ class GeofenceDefinition:
             shape=geofence.shape,
             vehicle_id=geofence.vehicle_id,
             dwell_seconds=geofence.dwell_seconds,
+            notify_on_enter=geofence.notify_on_enter,
+            notify_on_exit=geofence.notify_on_exit,
             center=center,
             radius_meters=geofence.radius_meters,
             vertices=tuple((lat, lon) for lat, lon in (geofence.vertices or [])),
@@ -288,6 +300,10 @@ class GeofenceEvaluator:
                 transition = outcome.transition
                 result.transitions += 1
                 entering = transition.alert_type is AlertType.GEOFENCE_ENTER
+                dedupe_key = (
+                    f"geofence:{definition.id}:{event.vehicle_id}:"
+                    f"{'enter' if entering else 'exit'}:{event.event_id}"
+                )
                 created = await alerts.create_if_absent(
                     NewAlert(
                         type=transition.alert_type,
@@ -296,10 +312,7 @@ class GeofenceEvaluator:
                         shipment_id=shipment_id,
                         geofence_id=definition.id,
                         event_id=event.event_id,
-                        dedupe_key=(
-                            f"geofence:{definition.id}:{event.vehicle_id}:"
-                            f"{'enter' if entering else 'exit'}:{event.event_id}"
-                        ),
+                        dedupe_key=dedupe_key,
                         title=(
                             f"Vehicle {'entered' if entering else 'left'} geofence "
                             f"'{definition.name}'"
@@ -320,6 +333,26 @@ class GeofenceEvaluator:
                 )
                 GEOFENCE_TRANSITIONS.labels("enter" if entering else "exit").inc()
                 if created is not None:
+                    await record_event(
+                        session,
+                        event_type=(
+                            EventType.GEOFENCE_ENTERED if entering else EventType.GEOFENCE_LEFT
+                        ),
+                        dedupe_key=dedupe_key,
+                        occurred_at=event.recorded_at,
+                        payload=GeofenceCrossed(
+                            geofence_id=definition.id,
+                            geofence_name=definition.name,
+                            position=Position(latitude=event.latitude, longitude=event.longitude),
+                            alert_id=created,
+                        ),
+                        vehicle_id=event.vehicle_id,
+                        shipment_id=shipment_id,
+                        correlation_id=str(event.event_id),
+                        notify=(
+                            definition.notify_on_enter if entering else definition.notify_on_exit
+                        ),
+                    )
                     result.alerts_created += 1
                     created_alert_types.append(
                         (transition.alert_type, _SEVERITY[transition.alert_type])

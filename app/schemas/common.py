@@ -10,6 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 MAX_PAGE = 10_000
 
 
+#: Describes ``expected_updated_at``, the guard of updates against lost changes.
+EXPECTED = (
+    "The `updated_at` that was read before editing. If the record changed since, the request is "
+    "refused with 409 `stale_update` instead of undoing that change."
+)
+
+
 class RequestModel(BaseModel):
     """Base model for request payloads with strict, normalised input."""
 

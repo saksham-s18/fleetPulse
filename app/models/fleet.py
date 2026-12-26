@@ -135,6 +135,13 @@ class MaintenanceRecord(TenantScoped, Base):
             postgresql_where=text("status = 'in_progress'"),
         ),
         Index("ix_maintenance_records_vehicle", "vehicle_id", "created_at"),
+        # The fleet's list: planned work by date.
+        Index(
+            "ix_maintenance_records_org_status_scheduled",
+            "organization_id",
+            "status",
+            "scheduled_for",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

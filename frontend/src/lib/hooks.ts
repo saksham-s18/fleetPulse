@@ -54,7 +54,9 @@ export function useFilters<K extends string>(names: readonly K[]) {
           }
           return next
         },
-        { replace: true },
+        // At once: the router otherwise shows a new address when the page has time
+        // for it, and until then a ticked box would jump back.
+        { replace: true, flushSync: true },
       )
     },
     [setParams, leaving],

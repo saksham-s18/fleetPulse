@@ -26,6 +26,7 @@ from app.services.notifications.catalog import (
     state_group,
 )
 from app.services.notifications.recipients import Candidate, Directory
+from app.services.notifications.templates import RenderedEmail, invitation_email
 
 NOW = datetime(2026, 12, 24, 10, 0, tzinfo=UTC)
 NAMES = Names(
@@ -63,6 +64,12 @@ SAMPLES: dict[EventType, Any] = {
         threshold_meters=500,
         position=POSITION,
     ),
+    EventType.GEOFENCE_ENTERED: ev.GeofenceCrossed(
+        geofence_id=uuid4(), geofence_name="Depot North", position=POSITION, alert_id=uuid4()
+    ),
+    EventType.GEOFENCE_LEFT: ev.GeofenceCrossed(
+        geofence_id=uuid4(), geofence_name="Depot North", position=POSITION, alert_id=uuid4()
+    ),
     EventType.PROLONGED_STOP: ev.ProlongedStop(
         stop_id=uuid4(),
         started_at=NOW,
@@ -90,6 +97,8 @@ EXPECTED = {
     EventType.DELAY_RECOVERED: ("shipment", "info", "Shipment SHP-1 is back on schedule"),
     EventType.SHIPMENT_DELIVERED: ("shipment", "info", "Shipment SHP-1 was delivered"),
     EventType.ROUTE_DEVIATION: ("vehicle", "warning", "B-FP 100 left its route"),
+    EventType.GEOFENCE_ENTERED: ("vehicle", "info", "B-FP 100 entered Depot North"),
+    EventType.GEOFENCE_LEFT: ("vehicle", "warning", "B-FP 100 left Depot North"),
     EventType.PROLONGED_STOP: ("vehicle", "warning", "B-FP 100 has been stopped for 45 min"),
     EventType.VEHICLE_INACTIVE: ("vehicle", "warning", "B-FP 100 stopped reporting its position"),
     EventType.DEVICE_DISCONNECTED: ("device", "warning", "Device Tracker 7 on B-FP 100 is offline"),
@@ -217,3 +226,23 @@ def test_an_info_event_is_never_mailed_by_default() -> None:
             OrganizationRole.ANALYST not in member.roles
             for member, _, _ in directory.recipients(category, AlertSeverity.CRITICAL)
         )
+
+
+def test_an_invitation_opens_the_page_that_accepts_it() -> None:
+    def email(url: str | None) -> RenderedEmail:
+        return invitation_email(
+            organization="Nordlicht & Co",
+            role=OrganizationRole.FLEET_MANAGER,
+            token="tok-en_1",
+            valid_until="29 Dec 2026, 10:00 UTC",
+            url=url,
+        )
+
+    # The code is in the fragment: browsers do not send it to a server or a proxy log.
+    link = "https://fleet.example.com/invitation#code=tok-en_1"
+    linked = email("https://fleet.example.com/")
+    assert link in linked.text and f'href="{link}"' in linked.html
+    assert "invited as fleet manager" in linked.text
+    # Without a public address the code alone has to do.
+    plain = email(None)
+    assert "http" not in plain.text and "tok-en_1" in plain.text

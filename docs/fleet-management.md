@@ -19,6 +19,9 @@ status (`active`, `maintenance`, `inactive`) and optionally `capacity_kg`,
 | `PUT`, `DELETE /vehicles/{id}/driver` | Set or release the usual driver | `assignment:write` |
 | `GET /vehicles/{id}/driver-history` | Past and current drivers | `assignment:read` |
 | `GET`, `POST /vehicles/{id}/maintenance` | List or schedule | `vehicle:read` / `vehicle:write` |
+| `GET /maintenance` | The whole fleet. Filters: `status` (repeatable), `due`, `kind`, `vehicle_id`, `q`; `sort=scheduled` or `finished` | `vehicle:read` |
+| `GET /maintenance/summary` | How much is overdue, due soon, later, undated and in progress | `vehicle:read` |
+| `GET`, `PATCH /maintenance/{id}` | One record; change or reschedule it | `vehicle:read` / `vehicle:write` |
 | `POST /maintenance/{id}/start`, `/complete`, `/cancel` | Progress | `vehicle:write` |
 
 - **Position.** The overview reads the newest valid position from PostgreSQL,
@@ -44,6 +47,16 @@ refused during a delivery or while other work is in progress. Completing or
 cancelling returns the vehicle to `active`, unless it was deactivated meanwhile.
 While work is in progress the status cannot be set to `active` by hand.
 Scheduling accepts an `Idempotency-Key`.
+
+Planned work is `overdue` once its date has passed, `due_soon` from
+`NOTIFICATION_MAINTENANCE_DUE_DAYS` before it, otherwise `later`, or `undated`. The
+[reminders](notifications.md#what-people-are-told) use the same limits. Kind, title and
+notes can be changed until the work is finished, the date until it starts. A new date
+brings new reminders. Work is planned one job at a time: there are no intervals that
+repeat by themselves, neither by time nor by distance.
+
+`expected_updated_at` guards an edit: if the record changed since it was read, the answer
+is `409 stale_update` instead of a lost change. Geofences accept it too.
 
 ## Drivers
 

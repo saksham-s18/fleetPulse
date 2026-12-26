@@ -9,6 +9,8 @@ test('shows each organization only its own records', async ({ page }) => {
   await expect(plates.first()).toBeVisible()
   // T- are the vehicles that other tests add to this organization meanwhile.
   for (const plate of await plates.allTextContents()) expect(plate).toMatch(/-NL |^T-/)
+  await page.goto('/geofences')
+  const area = await page.getByRole('link', { name: 'Depot Berlin' }).getAttribute('href')
   await page.goto('/shipments')
   const link = page.getByRole('link', { name: 'NL-2026-4101' })
   const address = await link.getAttribute('href')
@@ -24,6 +26,10 @@ test('shows each organization only its own records', async ({ page }) => {
   await page.goto(address ?? '')
   await expect(page.getByText('NL-2026-4101')).toHaveCount(0)
   await expect(page.getByText(/not found|does not exist/i).first()).toBeVisible()
+
+  await page.goto(area ?? '')
+  await expect(page.getByText(/not found/i).first()).toBeVisible()
+  await expect(page.getByText('Depot Berlin')).toHaveCount(0)
 
   // The choice belongs to the tab and survives a reload.
   await page.goto('/vehicles')
@@ -49,7 +55,7 @@ test('ends access as soon as a membership ends', async ({ page, request }) => {
   await signIn(page, 'revoked', '/shipments')
   await expect(page.getByRole('button', { name: 'Create shipment' })).toBeVisible()
 
-  // The owner takes the membership away, over the API: the application has no page for it.
+  // Meanwhile, the owner takes the membership away.
   const owner = await asOwner(request)
   const { items } = await owner.get<{ items: { id: string; email: string }[] }>(
     '/members?page_size=100',
@@ -76,6 +82,9 @@ test('welcomes an empty organization without inventing figures', async ({ page }
     ['/shipments', 'No shipments yet'],
     ['/drivers', 'No drivers yet'],
     ['/devices', 'No devices yet'],
+    ['/geofences', 'No geofences yet'],
+    ['/routes', 'No routes yet'],
+    ['/maintenance', 'Nothing is planned'],
     ['/notifications', 'No notifications yet'],
   ] as const) {
     await page.goto(path)

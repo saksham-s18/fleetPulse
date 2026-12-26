@@ -4,10 +4,13 @@ import { DEFAULT_CONFIG, parseConfig } from './config'
 describe('configuration', () => {
   it('takes known settings', () => {
     const tiles = { url: 'https://tiles.example.com/{z}/{x}/{y}.png', attribution: '© Example' }
-    expect(parseConfig({ mapTiles: tiles, liveRefreshSeconds: 30 })).toEqual({
+    expect(
+      parseConfig({ mapTiles: tiles, liveRefreshSeconds: 30, selfRegistration: true }),
+    ).toEqual({
       ...DEFAULT_CONFIG,
       mapTiles: tiles,
       liveRefreshSeconds: 30,
+      selfRegistration: true,
     })
   })
 
@@ -23,6 +26,7 @@ describe('configuration', () => {
     [{ liveRefreshSeconds: '1' }],
     [{ mapTiles: { url: 'javascript:alert(1)', attribution: '' } }],
     [{ mapTiles: 5 }],
+    [{ selfRegistration: 'yes' }],
   ])('falls back to safe defaults for %j', (raw) => {
     expect(parseConfig(raw)).toEqual(DEFAULT_CONFIG)
   })

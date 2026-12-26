@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router'
 import { api, call } from '@/api/client'
 import { readAll } from '@/api/pages'
 import { useChange, useRead } from '@/api/queries'
@@ -69,7 +70,7 @@ export function RouteDialog({
   current,
   onClose,
 }: Props & { current: { route_id: string } | null }) {
-  const { format } = useAccess()
+  const { can, format } = useAccess()
   const routes = useRead(['routes', 'active'], (signal) =>
     readAll(
       (page) =>
@@ -98,8 +99,8 @@ export function RouteDialog({
         {({ items, complete }) =>
           items.length === 0 ? (
             <Empty title="No active routes">
-              Routes are created through the FleetPulse API. Without one, arrival is estimated from
-              the straight line between origin and destination.
+              Without one, arrival is estimated from the straight line between origin and
+              destination. {can('route:write') && <Link to="/routes/new">Plan a route</Link>}
             </Empty>
           ) : (
             <>
@@ -119,9 +120,7 @@ export function RouteDialog({
                         hint: 'The newest version of the route is used',
                         options: items.map((route) => ({
                           value: route.id,
-                          label: route.current
-                            ? `${route.name} (${format.distanceKm(route.current.distance_m / 1000)})`
-                            : route.name,
+                          label: `${route.name} (${format.distanceKm(route.distance_m / 1000)})`,
                         })),
                       },
                     ],

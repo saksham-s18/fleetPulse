@@ -4,11 +4,11 @@ from datetime import datetime
 from typing import Self
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from app.models.enums import GeofenceShape, ZoneState
 from app.models.geofence import Geofence, GeofenceVehicleState
-from app.schemas.common import RequestModel
+from app.schemas.common import EXPECTED, RequestModel
 from app.services.geometry import GeometryError, Point, validate_polygon
 
 MAX_POLYGON_VERTICES = 200
@@ -77,6 +77,12 @@ class GeofenceCreate(_GeometryFields):
     shape: GeofenceShape
     vehicle_id: UUID | None = None
     dwell_seconds: int = Field(default=0, ge=0, le=MAX_DWELL_SECONDS)
+    notify_on_enter: bool = Field(
+        default=False, description="Notify members when a vehicle enters, besides the alert."
+    )
+    notify_on_exit: bool = Field(
+        default=False, description="Notify members when a vehicle leaves, besides the alert."
+    )
 
     @model_validator(mode="after")
     def _validate_geometry(self) -> Self:
@@ -104,6 +110,9 @@ class GeofenceUpdate(_GeometryFields):
     shape: GeofenceShape | None = None
     vehicle_id: UUID | None = None
     dwell_seconds: int | None = Field(default=None, ge=0, le=MAX_DWELL_SECONDS)
+    notify_on_enter: bool | None = None
+    notify_on_exit: bool | None = None
+    expected_updated_at: AwareDatetime | None = Field(default=None, description=EXPECTED)
 
     @property
     def has_geometry(self) -> bool:
@@ -124,7 +133,7 @@ class GeofenceUpdate(_GeometryFields):
                 radius_meters=self.radius_meters,
                 vertices=self.vertices,
             )
-        for field in ("name", "dwell_seconds"):
+        for field in ("name", "dwell_seconds", "notify_on_enter", "notify_on_exit"):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"'{field}' must not be null")
         return self
@@ -146,6 +155,8 @@ class GeofenceRead(BaseModel):
     vertices: list[VertexRead] | None
     vehicle_id: UUID | None
     dwell_seconds: int
+    notify_on_enter: bool
+    notify_on_exit: bool
     is_active: bool
     created_at: datetime
     updated_at: datetime
@@ -168,6 +179,8 @@ class GeofenceRead(BaseModel):
             ),
             vehicle_id=geofence.vehicle_id,
             dwell_seconds=geofence.dwell_seconds,
+            notify_on_enter=geofence.notify_on_enter,
+            notify_on_exit=geofence.notify_on_exit,
             is_active=geofence.is_active,
             created_at=geofence.created_at,
             updated_at=geofence.updated_at,

@@ -18,6 +18,8 @@ const TITLES: Record<string, string> = {
   'vehicle.prolonged_stop': 'Standing for a long time',
   'vehicle.stop_completed': 'Moving again',
   'vehicle.inactive': 'Vehicle went silent',
+  'vehicle.geofence_entered': 'Entered a geofence',
+  'vehicle.geofence_left': 'Left a geofence',
 }
 
 export function eventTitle(type: string): string {
@@ -35,6 +37,8 @@ export function eventDetail({ payload }: Event, format: Format): string {
     return typeof value === 'number' ? value : null
   }
   const parts: string[] = []
+  const area = text('geofence_name')
+  if (area) parts.push(area)
   const eta = text('eta')
   if (eta) parts.push(`Arrival expected ${format.dateTime(eta)}`)
   const delay = amount('delay_seconds')

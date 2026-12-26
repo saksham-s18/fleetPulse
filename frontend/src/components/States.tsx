@@ -31,7 +31,7 @@ export function Empty({
 }) {
   return (
     <div className="state">
-      <h3>{title}</h3>
+      <p className="state__title">{title}</p>
       {children && <p>{children}</p>}
       {action}
     </div>
@@ -66,7 +66,7 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
   const { title, text, retry } = explain(error)
   return (
     <div className="state" role="alert">
-      <h3>{title}</h3>
+      <p className="state__title">{title}</p>
       <p>{text}</p>
       {retry && onRetry && <Button onClick={onRetry}>Try again</Button>}
     </div>

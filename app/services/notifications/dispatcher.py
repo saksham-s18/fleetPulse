@@ -30,6 +30,7 @@ from app.core.context import bind_log_context, correlation_scope
 from app.models.driver import Driver
 from app.models.enums import NotificationChannel
 from app.models.fleet import Device, MaintenanceRecord
+from app.models.geofence import Geofence
 from app.models.intelligence import IntelligenceEvent
 from app.models.notification import Notification, NotificationDelivery
 from app.models.organization import Organization
@@ -202,6 +203,7 @@ class NotificationDispatcher:
                     ("driver_id", payload_id(event.payload, "driver_id")),
                     ("device_id", payload_id(event.payload, "device_id")),
                     ("maintenance_id", payload_id(event.payload, "maintenance_id")),
+                    ("geofence_id", await self._geofence(session, event, organization_id)),
                 )
                 if value is not None
             }
@@ -297,6 +299,18 @@ class NotificationDispatcher:
             driver=driver[0] if driver else defaults.driver,
             device=(device[0] or device[1]) if device else defaults.device,
             maintenance=maintenance[0] if maintenance else defaults.maintenance,
+        )
+
+    async def _geofence(
+        self, session: AsyncSession, event: IntelligenceEvent, organization_id: UUID
+    ) -> UUID | None:
+        """The crossed geofence, unless it was deleted: its name is in the event."""
+        identifier = payload_id(event.payload, "geofence_id")
+        if identifier is None:
+            return None
+        table = Geofence.__table__.c
+        return await session.scalar(
+            select(table.id).where(table.id == identifier, table.organization_id == organization_id)
         )
 
     async def _already_told(

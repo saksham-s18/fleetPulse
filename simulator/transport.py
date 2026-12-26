@@ -3,10 +3,12 @@
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from typing import Protocol
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 from app.schemas.gps import GpsEvent
 
@@ -73,6 +75,7 @@ class HttpEventPublisher:
         timeout_seconds: float = 10.0,
         access_token: str | None = None,
         service_token: str | None = None,
+        device_tokens: Mapping[UUID, str] | None = None,
     ) -> None:
         parsed = urlparse(endpoint)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -84,14 +87,15 @@ class HttpEventPublisher:
         self._timeout_seconds = timeout_seconds
         self._access_token = access_token
         self._service_token = service_token
+        self._device_tokens = device_tokens or {}
         if access_token is not None and service_token is not None:
             raise ValueError("configure either an access token or a service token, not both")
 
     async def publish(self, event: GpsEvent) -> None:
         body = json.dumps(event.model_dump(mode="json"), separators=(",", ":")).encode("utf-8")
-        await asyncio.to_thread(self._post, body)
+        await asyncio.to_thread(self._post, body, self._device_tokens.get(event.vehicle_id))
 
-    def _post(self, body: bytes) -> None:
+    def _post(self, body: bytes, device_token: str | None) -> None:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -100,6 +104,8 @@ class HttpEventPublisher:
             headers["Authorization"] = f"Bearer {self._access_token}"
         if self._service_token is not None:
             headers["X-Service-Token"] = self._service_token
+        if device_token is not None:
+            headers["X-Device-Token"] = device_token
         request = Request(
             self._endpoint,
             data=body,

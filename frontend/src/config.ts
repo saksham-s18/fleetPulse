@@ -7,9 +7,15 @@ export interface Config {
   mapTiles: { url: string; attribution: string } | null
   /** How often the live map asks for new positions. */
   liveRefreshSeconds: number
+  /** Whether people may create an organization themselves; the API has to allow it too. */
+  selfRegistration: boolean
 }
 
-export const DEFAULT_CONFIG: Config = { mapTiles: null, liveRefreshSeconds: 15 }
+export const DEFAULT_CONFIG: Config = {
+  mapTiles: null,
+  liveRefreshSeconds: 15,
+  selfRegistration: false,
+}
 const MIN_REFRESH_SECONDS = 5
 
 let current: Config = DEFAULT_CONFIG
@@ -41,6 +47,7 @@ export function parseConfig(raw: unknown): Config {
       typeof refresh === 'number' && refresh >= MIN_REFRESH_SECONDS
         ? refresh
         : DEFAULT_CONFIG.liveRefreshSeconds,
+    selfRegistration: raw.selfRegistration === true,
   }
 }
 

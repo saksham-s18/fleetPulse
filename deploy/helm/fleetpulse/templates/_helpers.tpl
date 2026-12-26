@@ -213,7 +213,8 @@ DATABASE_URL,REDIS_URL,AUTH_JWT_SECRET,INTERNAL_SERVICE_TOKEN,METRICS_AUTH_TOKEN
 {{- fail "web.mapTiles.url must be an https address" -}}
 {{- end -}}
 {{- $map := ternary (dict "url" $tiles.url "attribution" $tiles.attribution) nil (not (empty $tiles.url)) -}}
-{{- dict "mapTiles" $map "liveRefreshSeconds" (int .Values.web.liveRefreshSeconds) | toPrettyJson -}}
+{{- $register := eq (toString .Values.config.ORGANIZATION_SELF_REGISTRATION_ENABLED) "true" -}}
+{{- dict "mapTiles" $map "liveRefreshSeconds" (int .Values.web.liveRefreshSeconds) "selfRegistration" $register | toPrettyJson -}}
 {{- end -}}
 
 {{/* Origin of the tile server for the content security policy ({s} is a subdomain). */}}

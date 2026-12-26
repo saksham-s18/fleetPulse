@@ -2,13 +2,17 @@
 
 import argparse
 import asyncio
+import getpass
 import logging
+import os
 import signal
 from collections.abc import Callable, Sequence
 from typing import Any
 from uuid import UUID
 
 from app.core.logging import configure_logging
+from simulator.api import ApiError
+from simulator.devices import SimulatedDevices
 from simulator.generator import GpsEventGenerator
 from simulator.runner import SimulationRunner
 from simulator.transport import DryRunPublisher, EventPublisher, HttpEventPublisher
@@ -18,7 +22,9 @@ logger = logging.getLogger(__name__)
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_API_URL = "http://127.0.0.1:8000"
-DEFAULT_INGESTION_URL = "http://127.0.0.1:8000/api/v1/locations"
+INGESTION_PATH = "/api/v1/locations"
+DEFAULT_INGESTION_URL = f"{DEFAULT_API_URL}{INGESTION_PATH}"
+PASSWORD_VARIABLE = "FLEETPULSE_PASSWORD"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ingestion-url",
         default=DEFAULT_INGESTION_URL,
-        help=f"HTTP endpoint that receives GPS events (default: {DEFAULT_INGESTION_URL})",
+        help=f"HTTP endpoint that receives GPS events (default: {INGESTION_PATH} of --api-url)",
     )
     parser.add_argument(
         "--vehicles",
@@ -100,12 +106,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--email",
+        default=None,
+        help=(
+            "sign in as this FleetPulse user, who may manage devices, and report as the "
+            "devices of the vehicles, with credentials for this run only; the password is "
+            f"read from ${PASSWORD_VARIABLE} or asked for"
+        ),
+    )
+    parser.add_argument(
         "--service-token",
         default=None,
         metavar="TOKEN",
         help=(
             "internal service token (X-Service-Token) for machine clients that "
-            "cannot hold a user session; mutually exclusive with --token"
+            "cannot hold a user session; mutually exclusive with --token and --email"
         ),
     )
     parser.add_argument(
@@ -161,8 +176,19 @@ async def _run(args: argparse.Namespace) -> int:
         raise ValueError("--duration must not be negative")
     if args.timeout_seconds <= 0:
         raise ValueError("--timeout must be positive")
-    if args.token is not None and args.service_token is not None:
-        raise ValueError("--token and --service-token are mutually exclusive")
+    if sum(value is not None for value in (args.token, args.service_token, args.email)) > 1:
+        raise ValueError("--token, --email and --service-token are mutually exclusive")
+    ingestion_url = args.ingestion_url
+    if ingestion_url == DEFAULT_INGESTION_URL:
+        ingestion_url = f"{args.api_url.rstrip('/')}{INGESTION_PATH}"
+    devices: SimulatedDevices | None = None
+    access_token = args.token
+    if args.email is not None:
+        password = os.environ.get(PASSWORD_VARIABLE) or getpass.getpass("Password: ")
+        devices = SimulatedDevices(
+            args.api_url, args.email, password, timeout_seconds=args.timeout_seconds
+        )
+        access_token = await devices.sign_in()
 
     if args.vehicle_ids:
         vehicle_ids = list(dict.fromkeys(args.vehicle_ids))
@@ -171,7 +197,7 @@ async def _run(args: argparse.Namespace) -> int:
         vehicle_ids = await fetch_active_vehicle_ids(
             args.api_url,
             timeout_seconds=args.timeout_seconds,
-            access_token=args.token,
+            access_token=access_token,
             service_token=args.service_token,
         )
         logger.info(
@@ -195,22 +221,22 @@ async def _run(args: argparse.Namespace) -> int:
         )
 
     generator = GpsEventGenerator(vehicle_ids, seed=args.seed)
-    publisher: EventPublisher
-    if args.dry_run:
-        publisher = DryRunPublisher()
-        logger.info("Dry run enabled: events will be logged, not sent")
-    else:
-        publisher = HttpEventPublisher(
-            args.ingestion_url,
-            timeout_seconds=args.timeout_seconds,
-            access_token=args.token,
-            service_token=args.service_token,
-        )
-        logger.info("Publishing GPS events to %s", args.ingestion_url)
-
     stop_event = asyncio.Event()
     restore_handlers = _install_shutdown_handlers(stop_event)
     try:
+        publisher: EventPublisher
+        if args.dry_run:
+            publisher = DryRunPublisher()
+            logger.info("Dry run enabled: events will be logged, not sent")
+        else:
+            publisher = HttpEventPublisher(
+                ingestion_url,
+                timeout_seconds=args.timeout_seconds,
+                access_token=args.token,
+                service_token=args.service_token,
+                device_tokens=None if devices is None else await devices.enrol(vehicle_ids),
+            )
+            logger.info("Publishing GPS events to %s", ingestion_url)
         runner = SimulationRunner(
             generator,
             publisher,
@@ -220,6 +246,8 @@ async def _run(args: argparse.Namespace) -> int:
         )
         stats = await runner.run()
     finally:
+        if devices is not None:
+            await devices.retire()
         restore_handlers()
 
     logger.info(
@@ -238,7 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return asyncio.run(_run(args))
-    except VehicleDiscoveryError as exc:
+    except (ApiError, VehicleDiscoveryError) as exc:
         logger.error("%s", exc)
         return 1
     except ValueError as exc:

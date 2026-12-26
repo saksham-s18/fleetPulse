@@ -1,9 +1,9 @@
 """Route plan endpoints: create, list, inspect, update metadata and revise routes.
 
 A route's plan (stops, path, planned distance and duration) is immutable per
-revision; ``POST /routes/{id}/revisions`` creates the next one. Routes are never
-deleted - they are deactivated (``PATCH {"is_active": false}``) - because
-shipments keep referring to the revision they were planned with.
+revision; ``POST /routes/{id}/revisions`` creates the next one. A route that a
+shipment used is never deleted - it is deactivated (``PATCH {"is_active": false}``)
+- because shipments keep referring to the revision they were planned with.
 """
 
 from typing import Annotated
@@ -22,13 +22,14 @@ from app.api.pagination import PageNumber
 from app.api.security import require_permission
 from app.core.exceptions import NotFoundError
 from app.schemas.common import Page
-from app.schemas.errors import ErrorResponse
+from app.schemas.errors import STALE_UPDATE, ErrorResponse
 from app.schemas.route import (
     RouteCreate,
-    RoutePlan,
     RouteRead,
+    RouteRevise,
     RouteRevisionRead,
     RouteUpdate,
+    RouteUse,
 )
 from app.security.permissions import Permission
 from app.services.idempotency import Replay, request_fingerprint
@@ -114,8 +115,11 @@ async def list_routes(
     page: PageNumber = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     is_active: bool | None = None,
+    q: Annotated[
+        str | None, Query(min_length=1, max_length=100, description="Part of the name.")
+    ] = None,
 ) -> Page[RouteRead]:
-    return await service.list(page=page, page_size=page_size, is_active=is_active)
+    return await service.list(page=page, page_size=page_size, is_active=is_active, search=q)
 
 
 @router.get(
@@ -140,16 +144,54 @@ async def update_route(route_id: UUID, payload: RouteUpdate, service: RouteServi
     return await service.update(route_id, payload)
 
 
+@router.delete(
+    "/{route_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a route that no shipment ever used",
+    responses={
+        **_NOT_FOUND,
+        409: {"model": ErrorResponse, "description": "A shipment uses or used the route."},
+    },
+    dependencies=_WRITE,
+)
+async def delete_route(route_id: UUID, service: RouteServiceDep) -> None:
+    await service.delete(route_id)
+
+
+@router.get(
+    "/{route_id}/shipments",
+    response_model=Page[RouteUse],
+    summary="Shipments that follow or followed the route, newest first",
+    description="A vehicle follows a route by carrying a shipment that is planned with it.",
+    responses=_NOT_FOUND,
+    dependencies=[
+        *_READ,
+        Depends(require_permission(Permission.SHIPMENT_READ)),
+        Depends(require_permission(Permission.VEHICLE_READ)),
+    ],
+)
+async def list_route_shipments(
+    route_id: UUID,
+    service: RouteServiceDep,
+    page: PageNumber = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    active: Annotated[
+        bool | None, Query(description="Only current (true) or only past (false) use.")
+    ] = None,
+) -> Page[RouteUse]:
+    return await service.shipments(route_id, active=active, page=page, page_size=page_size)
+
+
 @router.post(
     "/{route_id}/revisions",
     response_model=RouteRevisionRead,
     status_code=status.HTTP_201_CREATED,
     summary="Re-plan a route (creates the next revision)",
-    responses={**_NOT_FOUND, **_BAD_PLAN},
+    responses={**_NOT_FOUND, **STALE_UPDATE, **_BAD_PLAN},
     dependencies=_WRITE,
 )
 async def add_revision(
-    route_id: UUID, payload: RoutePlan, service: RouteServiceDep
+    route_id: UUID, payload: RouteRevise, service: RouteServiceDep
 ) -> RouteRevisionRead:
     """Shipments keep their assigned revision until they are re-assigned."""
     return await service.add_revision(route_id, payload)

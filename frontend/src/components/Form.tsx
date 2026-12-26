@@ -6,15 +6,28 @@ export interface Field<Name extends string = string> {
   /** The name in the request; nested ones are written `origin.latitude`. */
   name: Name
   label: string
-  kind?: 'text' | 'email' | 'tel' | 'number' | 'select' | 'textarea' | 'date' | 'datetime' | 'check'
+  kind?:
+    | 'text'
+    | 'email'
+    | 'tel'
+    | 'number'
+    | 'select'
+    | 'textarea'
+    | 'date'
+    | 'datetime'
+    | 'check'
+    | 'new-password'
   required?: boolean
   hint?: string
   options?: readonly { value: string; label: string }[]
+  minLength?: number
   maxLength?: number
   min?: number
   max?: number
   step?: number | 'any'
   wide?: boolean
+  /** For password managers. */
+  autoComplete?: string
 }
 
 export interface FieldGroup<Name extends string = string> {
@@ -25,7 +38,10 @@ export interface FieldGroup<Name extends string = string> {
 /** Every value is the text of its input; a check is `"true"` or `""`. */
 export type FormValues<Name extends string> = Record<Name, string>
 
-const INPUT_TYPE = { datetime: 'datetime-local' } as const
+const INPUT_TYPE: Partial<Record<NonNullable<Field['kind']>, string>> = {
+  datetime: 'datetime-local',
+  'new-password': 'password',
+}
 
 /** Which field a validation problem of the API belongs to. */
 function problemsByField(error: ApiError, names: readonly string[]) {
@@ -208,8 +224,10 @@ function FormField({
         <input
           {...common}
           className="input"
-          type={kind === 'datetime' ? INPUT_TYPE.datetime : kind}
+          type={INPUT_TYPE[kind] ?? kind}
+          autoComplete={kind === 'new-password' ? kind : field.autoComplete}
           value={value}
+          minLength={field.minLength}
           maxLength={field.maxLength}
           min={field.min}
           max={field.max}

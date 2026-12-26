@@ -39,6 +39,13 @@ ROUTES: list[tuple[str, str, Any, Permission]] = [
         {"kind": "inspection", "title": "Yearly"},
         Permission.VEHICLE_WRITE,
     ),
+    ("GET", "/maintenance/{maintenance_id}", None, Permission.VEHICLE_READ),
+    (
+        "PATCH",
+        "/maintenance/{maintenance_id}",
+        {"title": "Taken over"},
+        Permission.VEHICLE_WRITE,
+    ),
     ("POST", "/maintenance/{maintenance_id}/start", None, Permission.VEHICLE_WRITE),
     ("POST", "/maintenance/{maintenance_id}/complete", None, Permission.VEHICLE_WRITE),
     ("POST", "/maintenance/{maintenance_id}/cancel", None, Permission.VEHICLE_WRITE),
@@ -151,6 +158,8 @@ async def test_fleet_routes_enforce_the_permission_matrix(tenants: TenancyHarnes
         ("GET", "/devices", None, Permission.DEVICE_READ),
         ("GET", "/devices/suspicious-activity", None, Permission.DEVICE_CREDENTIAL_READ),
         ("POST", "/devices", {}, Permission.DEVICE_WRITE),
+        ("GET", "/maintenance", None, Permission.VEHICLE_READ),
+        ("GET", "/maintenance/summary", None, Permission.VEHICLE_READ),
     ]
     for role, permissions in ORGANIZATION_ROLE_PERMISSIONS.items():
         actor = await tenants.member(organization_id, role)

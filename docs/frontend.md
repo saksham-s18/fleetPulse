@@ -1,4 +1,4 @@
-# Control tower (M11)
+# Control tower
 
 The control tower is FleetPulse's web application for dispatchers, fleet managers and
 analysts. It lives in [`frontend/`](../frontend) and uses only the public API: every
@@ -17,6 +17,12 @@ figure, position and permission comes from the backend, and nothing on screen is
 
 ![Overview: alerts, key figures and trends](images/overview.jpg)
 
+| | |
+| --- | --- |
+| ![A geofence with its crossings and the vehicles inside](images/geofence.jpg) | ![Drawing a route](images/route-new.jpg) |
+| ![Planned route and the way actually driven](images/route.jpg) | ![Maintenance of the fleet](images/maintenance.jpg) |
+| ![Members of the organization](images/members.jpg) | |
+
 ## What it covers
 
 | Page | For |
@@ -29,8 +35,15 @@ figure, position and permission comes from the backend, and nothing on screen is
 | Devices | Registry, vehicle, health, credentials (issue, replace, revoke), suspicious use |
 | Analytics | The [M10 figures](analytics.md) by period, for the fleet or one vehicle, driver or shipment; CSV |
 | Reports | Schedules and produced files |
+| Routes | Draw a route by pressing on the map or by coordinates, move and reorder stops, new versions, use for a shipment; planned route against the way driven, deviations |
+| Geofences | Draw a circle or polygon, for the fleet or one vehicle; waiting time, notifications; entries and exits, vehicles inside |
+| Maintenance | Work of the whole fleet: overdue, due soon, later, in the workshop, service history; schedule, start, complete, cancel |
+| Organization | Settings, members and roles, invitations, transfer of ownership, closing, activity (audit history) |
+| Invitation, Create an organization | Joining with an account or a new one; signing up, where the installation allows it |
 
 ## Run it locally
+
+To use the application rather than change it, start [everything with one command](local.md).
 
 You need Node.js 22.12 or later and a running API ([README](../README.md#run-the-application)).
 
@@ -80,6 +93,7 @@ environment. The file is public and must never hold a secret.
 | --- | --- | --- |
 | `mapTiles` | `null` | `{ "url", "attribution" }` of a raster tile server, or `null` for built-in country outlines |
 | `liveRefreshSeconds` | `15` | How often the live map asks for positions; at least 5 |
+| `selfRegistration` | `false` | Whether the sign-in page offers to create an organization. The backend decides whether it is possible: `ORGANIZATION_SELF_REGISTRATION_ENABLED` |
 
 `frontend/public/config.json` (development) names OpenStreetMap's public server, which is
 meant for light use only. The container image has no tile server: a tile server learns
@@ -198,7 +212,7 @@ without enough data reads "Not enough data", not 0%.
 | Tests | Cover | Need |
 | --- | --- | --- |
 | `npm test` | Sessions, organizations, roles, forms, live positions, analytics, notifications against a fake API; formats, periods, scales | Nothing |
-| `npm run test:e2e` | Real sign-in, two organizations, roles, the way of a shipment, equipping a vehicle, live positions, exports, accessibility (axe, light and dark), narrow windows, keyboard | PostgreSQL, Redis, Chrome |
+| `npm run test:e2e` | Real sign-in, two organizations, roles, the way of a shipment, equipping a vehicle, live positions, geofences from drawing to notification, routes from drawing to deviation, maintenance, members and invitations, exports, accessibility (axe, light and dark), narrow windows, keyboard | PostgreSQL, Redis, Chrome |
 
 The fake API grants each role what the backend grants it: `src/test/roles.json` is
 generated and checked together with the types.
@@ -245,14 +259,16 @@ See [`releases.md`](releases.md#first-installation).
 
 ## Limits
 
-Not in the application, although the API offers it: members, invitations and settings of
-an organization, the audit log, geofences, drawing routes, and dead-letter and replay
-operations.
+Not in the application, although the API offers it: creating and suspending organizations
+as a platform administrator, and dead-letter and replay operations.
 
 Not possible with the API as it is:
 
-- **No list of maintenance for the whole fleet.** The overview counts overdue jobs and
-  links to the notifications about them; the jobs are listed per vehicle.
+- **Routes are straight lines between the stops, not roads**, and so are their distance
+  and duration. The page says so. A path along roads can be supplied through the API.
+- **A vehicle gets a route through a shipment**, not directly.
+- **Maintenance is planned one job at a time.** Nothing repeats by itself.
+- **A password cannot be reset by e-mail.**
 - **Places are entered as coordinates.** There is no address search.
 - **Positions are polled.** There is no push channel.
 - **The live map shows up to 3,000 vehicles** and says when some are missing.

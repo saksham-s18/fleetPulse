@@ -1,0 +1,52 @@
+import { expect, heading, signIn, test, unique } from './support'
+
+test('takes work from the plan through the workshop into the history', async ({ page }) => {
+  const title = unique('Tyres ')
+  await signIn(page, 'manager', '/maintenance')
+  await page.getByRole('button', { name: 'Schedule maintenance' }).click()
+  let dialog = page.getByRole('dialog')
+  await dialog.getByRole('searchbox').fill('M-NL 199')
+  await dialog.getByRole('radio', { name: /M-NL 199/ }).check()
+  await dialog.getByLabel('What is to be done').fill(title)
+  await dialog.getByLabel('Kind').selectOption('Service')
+  await dialog.getByLabel(/^When/).fill('2020-01-10T08:00')
+  await dialog.getByRole('button', { name: 'Schedule maintenance' }).click()
+
+  await page.getByLabel('Work or vehicle').fill(title)
+  const row = page.getByRole('row', { name: new RegExp(title) })
+  await expect(row).toContainText('Overdue')
+  await row.getByRole('button', { name: /^Edit/ }).click()
+  dialog = page.getByRole('dialog')
+  await dialog.getByLabel(/^When/).fill('2050-01-10T08:00')
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await expect(row).toContainText('Later')
+
+  await row.getByRole('link', { name: title }).click()
+  await expect(heading(page, title)).toBeVisible()
+  await page.getByRole('button', { name: /^Start/ }).click()
+  await expect(page.getByText('In progress')).toBeVisible()
+  await expect(page.getByText('In maintenance')).toBeVisible()
+
+  await page.goto('/maintenance/running')
+  await row.getByRole('button', { name: /^Complete/ }).click()
+  dialog = page.getByRole('dialog')
+  await dialog.getByLabel(/Notes/).fill('Four new tyres')
+  await dialog.getByRole('checkbox', { name: 'Schedule the next one afterwards' }).check()
+  await dialog.getByRole('button', { name: 'Complete maintenance' }).click()
+  dialog = page.getByRole('dialog', { name: 'Maintenance for M-NL 199' })
+  await expect(dialog.getByLabel('What is to be done')).toHaveValue(title)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+  await page.getByRole('link', { name: 'Service history' }).click()
+  await page.getByLabel('Work or vehicle').fill(title)
+  await expect(row).toContainText('Completed')
+  await expect(row).toContainText('Four new tyres')
+})
+
+test('finds what is due from the figures', async ({ page }) => {
+  await signIn(page, 'analyst', '/maintenance')
+  await page.getByRole('link', { name: /^Due within/ }).click()
+  await expect(page.getByRole('row', { name: /General inspection/ })).toContainText('Due soon')
+  await page.getByRole('link', { name: /^In the workshop \d/ }).click()
+  await expect(page.getByRole('row', { name: /Brake pads/ })).toBeVisible()
+})

@@ -33,7 +33,8 @@ curl -s -X POST "$API/api/v1/platform/organizations" \
 ```
 
 The owner opens the invitation. `preview` tells whether the address already has
-an account:
+an account. In the web application that is the page behind the invitation link,
+`{APP_PUBLIC_URL}/invitation#code=<token>`; with the API it is:
 
 ```bash
 curl -s -X POST "$API/api/v1/invitations/preview" \
@@ -52,8 +53,9 @@ If the owner's invitation is lost or expires, issue a new one with
 **Self-registration.** With `ORGANIZATION_SELF_REGISTRATION_ENABLED=true`,
 `POST /organizations/register` creates an organization and its owner account in
 one transaction and returns a session. Attempts are limited per client address
-(`ORGANIZATION_REGISTRATION_RATE_LIMIT_PER_HOUR`). Leave it off unless the
-deployment is meant to be open to the public.
+(`ORGANIZATION_REGISTRATION_RATE_LIMIT_PER_HOUR`). The web application offers it
+when its own `selfRegistration` is on as well; the Helm chart sets both together.
+Leave it off unless the deployment is meant to be open to the public.
 
 Then, as the owner: review the settings, invite administrators and fleet
 managers, and add vehicles, drivers and devices.
@@ -103,6 +105,11 @@ The service token acts in the default organization only. A device acts in the
 organization of its vehicle and can do nothing but report its position.
 
 ## Members, invitations and ownership
+
+In the web application all of this is under **Organization**: settings, members,
+invitations and activity. Who creates an invitation there gets its link once, to pass
+on, and can also have it e-mailed. The code is in the fragment of the address, which
+browsers do not send to any server.
 
 - Owners manage every role. Admins manage fleet managers, dispatchers and
   analysts, but no admin or owner, so an admin can neither promote themselves
@@ -249,7 +256,7 @@ Two revisions, both applied by `alembic upgrade head`:
 - Workers cannot tell who produced a Kafka record. A client that may write to the
   GPS topic can report false positions for any vehicle, though never for a
   shipment that vehicle did not carry. Restrict the topic with the Kafka ACLs.
-- Unless `send_email` is used, tokens are delivered by the inviter. Control of an
+- Unless `send_email` is used, invitations are delivered by the inviter. Control of an
   address is not verified beyond possession of a token.
 - The service token works for the default organization only. Other organizations
   report GPS with device credentials.

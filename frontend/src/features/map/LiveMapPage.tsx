@@ -13,18 +13,25 @@ import { TripLine } from '@/components/TripLine'
 import { config } from '@/config'
 import { duration, humanize } from '@/lib/format'
 import { useFilters } from '@/lib/hooks'
+import { useAreas } from '@/features/geofences/areas'
 import { MapView, type MapMarker } from './MapView'
 import { matchFilters } from './positions'
-import { useFleet, type LiveEntry } from './useFleet'
+import { markerOf, useFleet, type LiveEntry } from './useFleet'
 
-const MOVING_KMH = 5
 const COUNTED = ['live', 'stale', 'offline', 'none'] as const
 
 export function LiveMapPage() {
   useTitle('Live map')
   const { directory, positions, entries } = useFleet()
-  const { values, update, active } = useFilters(['q', 'freshness', 'delivery', 'vehicle'])
-  const { q, freshness, delivery, vehicle: selectedId } = values
+  const { can } = useAccess()
+  const { values, update, active } = useFilters([
+    'q',
+    'freshness',
+    'delivery',
+    'vehicle',
+    'geofences',
+  ])
+  const { q, freshness, delivery, vehicle: selectedId, geofences } = values
 
   const shown = useMemo(
     () =>
@@ -37,24 +44,13 @@ export function LiveMapPage() {
   const markers = useMemo<MapMarker[]>(
     () =>
       // The selected vehicle stays on the map even when a filter hides it from the list.
-      (selected && !shown.includes(selected) ? [...shown, selected] : shown).flatMap((entry) =>
-        entry.location
-          ? [
-              {
-                id: entry.id,
-                position: [entry.location.latitude, entry.location.longitude],
-                label: entry.registration,
-                note: `${statusLabel('freshness', entry.freshness)}, ${duration(entry.age)} ago`,
-                freshness: entry.freshness,
-                heading:
-                  entry.location.speed_kmh >= MOVING_KMH ? (entry.location.heading ?? null) : null,
-              },
-            ]
-          : [],
+      (selected && !shown.includes(selected) ? [...shown, selected] : shown).flatMap(
+        (entry) => markerOf(entry) ?? [],
       ),
     [shown, selected],
   )
   const select = useCallback((id: string) => update({ vehicle: id }), [update])
+  const areas = useAreas(can('geofence:read') && geofences !== 'hidden')
 
   const failure = positions.data ? (directory.data ? null : directory.error) : positions.error
   const loading = !directory.data || !positions.data
@@ -107,6 +103,18 @@ export function LiveMapPage() {
                 ]}
                 onChange={(value) => update({ delivery: value })}
               />
+              {can('geofence:read') && (
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={geofences !== 'hidden'}
+                    onChange={(event) =>
+                      update({ geofences: event.target.checked ? '' : 'hidden' })
+                    }
+                  />
+                  <span>Show geofences</span>
+                </label>
+              )}
             </div>
             {shown.length === 0 ? (
               <Empty
@@ -150,6 +158,7 @@ export function LiveMapPage() {
         </div>
         <MapView
           label="Map of vehicle positions"
+          areas={areas}
           markers={markers}
           selected={selected?.id ?? null}
           onSelect={select}

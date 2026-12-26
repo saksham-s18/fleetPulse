@@ -157,6 +157,23 @@ describe('renewing', () => {
     expect(localStorage.getItem('fleetpulse.renewing')).toBeNull()
   })
 
+  it('waits as well when the browser reports the interrupted request as failed', async () => {
+    vi.useFakeTimers()
+    // Leaving the page can do that before its scripts stop. The API may have answered.
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    await expect(session.accessToken()).rejects.toMatchObject({ code: 'network' })
+
+    const next = new SessionManager()
+    fetchMock.mockImplementation(() => Promise.resolve(issued()))
+    const pending = next.accessToken()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(await pending).toBe(token('u1', 1))
+    next.dispose()
+  })
+
   it('announces that the cookie now belongs to somebody else', async () => {
     const changed = vi.fn()
     session.subscribe(changed)
@@ -180,6 +197,12 @@ describe('signing out', () => {
 
     fetchMock.mockResolvedValueOnce(refused())
     expect(await session.accessToken()).toBeNull()
+  })
+
+  it('is done even if the page is closed at once', async () => {
+    fetchMock.mockResolvedValueOnce(answer(204))
+    await session.signOut()
+    expect(fetchMock.mock.lastCall?.[1]).toMatchObject({ method: 'DELETE', keepalive: true })
   })
 
   it('tells the other tabs', async () => {

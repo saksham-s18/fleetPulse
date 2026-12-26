@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, StaleUpdateError
 from app.models.enums import GeofenceShape, ZoneState
 from app.models.geofence import Geofence
 from app.models.vehicle import Vehicle
@@ -93,6 +93,8 @@ class GeofenceService:
             description=data.description,
             vehicle_id=data.vehicle_id,
             dwell_seconds=data.dwell_seconds,
+            notify_on_enter=data.notify_on_enter,
+            notify_on_exit=data.notify_on_exit,
             is_active=True,
         )
         _apply_geometry(
@@ -125,11 +127,13 @@ class GeofenceService:
         is_active: bool | None = None,
         vehicle_id: UUID | None = None,
         shape: GeofenceShape | None = None,
+        search: str | None = None,
     ) -> Page[GeofenceRead]:
         geofences, total = await self._geofences.list_page(
             is_active=is_active,
             vehicle_id=vehicle_id,
             shape=shape,
+            search=search,
             offset=(page - 1) * page_size,
             limit=page_size,
         )
@@ -139,6 +143,8 @@ class GeofenceService:
 
     async def update(self, geofence_id: UUID, data: GeofenceUpdate) -> GeofenceRead:
         geofence = await self._require(geofence_id, for_update=True)
+        if data.expected_updated_at not in (None, geofence.updated_at):
+            raise StaleUpdateError
         reset_states = False
         if data.name is not None:
             geofence.name = data.name
@@ -146,6 +152,10 @@ class GeofenceService:
             geofence.description = data.description
         if data.dwell_seconds is not None:
             geofence.dwell_seconds = data.dwell_seconds
+        if data.notify_on_enter is not None:
+            geofence.notify_on_enter = data.notify_on_enter
+        if data.notify_on_exit is not None:
+            geofence.notify_on_exit = data.notify_on_exit
         if "vehicle_id" in data.model_fields_set and data.vehicle_id != geofence.vehicle_id:
             if data.vehicle_id is not None:
                 await self._require_vehicle(data.vehicle_id)
@@ -167,7 +177,7 @@ class GeofenceService:
             AuditAction.GEOFENCE_UPDATE,
             resource_type="geofence",
             resource_id=geofence.id,
-            details={"fields": sorted(data.model_fields_set)},
+            details={"fields": sorted(data.model_fields_set - {"expected_updated_at"})},
         )
         await commit_session(self._session)
         await self._session.refresh(geofence)

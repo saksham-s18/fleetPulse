@@ -12,6 +12,7 @@ with [`docs/releases.md`](../docs/releases.md); this is the reference.
 | `backup/` | Volume claim for backups, and the Job that restores one |
 | `prometheus/` | Scrape configuration, and alerts from Kubernetes with their tests |
 | `kind/` | Local Kind cluster: config, **dev-only** dependencies, values, scripts, and `release_test.py` |
+| `local/` | The whole application on one computer with Docker Compose ([`docs/local.md`](../docs/local.md)) |
 | `rehearsal/` | Deployment and recovery rehearsal with Docker Compose |
 
 PostgreSQL, Kafka and Redis are **not** part of the chart. Production uses

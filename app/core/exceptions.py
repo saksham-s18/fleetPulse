@@ -111,6 +111,15 @@ class ConflictError(FleetPulseError):
     code = "conflict"
 
 
+class StaleUpdateError(ConflictError):
+    """The record changed after the caller read it; saving would undo that change."""
+
+    code = "stale_update"
+
+    def __init__(self) -> None:
+        super().__init__("Someone changed this in the meantime. Load it again, then save.")
+
+
 class EventInFlightError(ConflictError):
     """The same GPS event is still being published by an earlier request."""
 

@@ -1,4 +1,5 @@
 {
   "mapTiles": null,
-  "liveRefreshSeconds": 15
+  "liveRefreshSeconds": 15,
+  "selfRegistration": false
 }

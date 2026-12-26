@@ -254,6 +254,46 @@ async def test_reconcile_applies_safe_changes_and_keeps_foreign_overrides(
 
 
 @pytest.mark.asyncio
+async def test_a_change_is_finished_when_every_broker_has_heard_of_it(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    # The controller confirms the change at once, the brokers learn of it later.
+    fake_admin.brokers = 3
+    fake_admin.existing_topics["t"] = (1, 1)
+    fake_admin.topic_configs["t"] = {"retention.ms": str(DAY)}
+    fake_admin.config_lag = {0: 4, 1: 1, 2: 3}
+
+    assert await ensure("reconcile") is TopicOutcome.RECONCILED
+    assert fake_admin.config_lag == {0: 0, 1: 0, 2: 0}
+
+
+@pytest.mark.asyncio
+async def test_a_dead_broker_does_not_hold_up_a_change(
+    fake_admin: type[FakeAdmin], fast_visibility: None
+) -> None:
+    fake_admin.brokers = 3
+    fake_admin.unreachable = {2}
+    fake_admin.existing_topics["t"] = (1, 1)
+    fake_admin.topic_configs["t"] = {"retention.ms": str(DAY)}
+
+    assert await ensure("reconcile") is TopicOutcome.RECONCILED
+
+
+@pytest.mark.asyncio
+async def test_a_change_that_never_shows_is_an_error(
+    fake_admin: type[FakeAdmin], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(kafka_topics, "TOPIC_VISIBILITY_TIMEOUT_SECONDS", 0.05)
+    fake_admin.existing_topics["t"] = (1, 1)
+    fake_admin.topic_configs["t"] = {"retention.ms": str(DAY)}
+    fake_admin.ignored_configs = {"retention.ms"}
+
+    with pytest.raises(TopicConfigurationError, match=r"did not accept retention\.ms"):
+        await ensure("reconcile", retention_ms=8 * DAY)
+
+
+@pytest.mark.asyncio
 async def test_shape_mismatch_is_refused_before_any_config_change(
     fake_admin: type[FakeAdmin],
 ) -> None:

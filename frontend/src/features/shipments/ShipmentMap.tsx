@@ -15,22 +15,14 @@ import {
   type MapMarker,
   type MapPlace,
 } from '@/features/map/MapView'
+import { LineLegend } from '@/features/map/LineLegend'
 import { ageAt, freshnessOf } from '@/features/map/positions'
+import { plannedPath } from '@/features/routes/path'
 import { duration } from '@/lib/format'
 import { useNow } from '@/lib/hooks'
 
 const TRACK_POINTS = 200
 const CLOCK_MS = 5_000
-
-/** The path that was planned: its geometry, or the straight line through its stops. */
-function planned(revision: Schemas['RouteRevisionRead']): LatLng[] {
-  const points = revision.geometry ?? revision.stops.map((stop) => [stop.latitude, stop.longitude])
-  return points.flatMap(([latitude, longitude]) =>
-    typeof latitude === 'number' && typeof longitude === 'number'
-      ? [[latitude, longitude] satisfies LatLng]
-      : [],
-  )
-}
 
 export function ShipmentMap({
   shipment,
@@ -117,7 +109,7 @@ export function ShipmentMap({
       item.longitude,
     ])
     return [
-      ...(revision.data ? [{ kind: 'plan' as const, points: planned(revision.data) }] : []),
+      ...(revision.data ? [{ kind: 'plan' as const, points: plannedPath(revision.data) }] : []),
       ...(travelled.length > 1 ? [{ kind: 'track' as const, points: travelled }] : []),
     ]
   }, [revision.data, track.data])
@@ -165,20 +157,7 @@ export function ShipmentMap({
         lines={lines}
         places={places}
       />
-      <ul className="legend legend--padded">
-        {lines.some((line) => line.kind === 'plan') && (
-          <li>
-            <span className="legend__line" style={{ background: 'var(--line-strong)' }} />
-            Planned route
-          </li>
-        )}
-        {lines.some((line) => line.kind === 'track') && (
-          <li>
-            <span className="legend__line" style={{ background: 'var(--accent)' }} />
-            Travelled
-          </li>
-        )}
-      </ul>
+      <LineLegend lines={lines} />
       {track.data && track.data.total > track.data.items.length && (
         <Notice>
           The line shows the newest {format.number(track.data.items.length)} of{' '}

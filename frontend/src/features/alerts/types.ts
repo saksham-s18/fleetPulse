@@ -1,8 +1,8 @@
 import type { Schemas } from '@/api/types'
 
 const LABELS: Record<Schemas['AlertType'], string> = {
-  GEOFENCE_ENTER: 'Entered an area',
-  GEOFENCE_EXIT: 'Left an area',
+  GEOFENCE_ENTER: 'Entered a geofence',
+  GEOFENCE_EXIT: 'Left a geofence',
   VEHICLE_INACTIVE: 'Vehicle silent',
   ROUTE_DEVIATION: 'Off the route',
   SHIPMENT_DELAY: 'Delay',

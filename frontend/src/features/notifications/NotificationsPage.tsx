@@ -136,6 +136,8 @@ const SUBJECTS = [
   ['vehicle_id', 'Vehicle', '/vehicles/'],
   ['driver_id', 'Driver', '/drivers/'],
   ['device_id', 'Device', '/devices/'],
+  ['geofence_id', 'Geofence', '/geofences/'],
+  ['maintenance_id', 'Maintenance', '/maintenance/record/'],
 ] as const
 
 /** The pages about what a notification names. */
@@ -144,9 +146,6 @@ function links({ subject, category }: Notification) {
     const id = subject[key]
     return typeof id === 'string' ? [{ label, to: path + id }] : []
   })
-  const vehicle = subject.vehicle_id
-  if (typeof subject.maintenance_id === 'string' && typeof vehicle === 'string')
-    found.push({ label: 'Maintenance', to: `/vehicles/${vehicle}/maintenance` })
   if (category === 'report') found.push({ label: 'Reports', to: '/reports/files' })
   return found
 }
