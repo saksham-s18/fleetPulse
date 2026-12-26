@@ -63,6 +63,7 @@ from tests.integration.kafka_secure_support import (
     describe_topic,
     end_offsets,
     event_ids,
+    overrides_by_broker,
     produce_raw,
     read_all,
     restart_broker,
@@ -179,6 +180,9 @@ async def test_drift_is_reconciled_and_foreign_overrides_survive(secure_broker: 
 
         assert await ensure(topic) is TopicOutcome.RECONCILED
 
+        # Whoever asks next may ask any broker, so all of them know by now.
+        agreed = {RETENTION_MS: "7200000", MIN_INSYNC_REPLICAS: "1", "max.message.bytes": "2000000"}
+        assert await overrides_by_broker(topic) == [agreed] * 3
         configs = await topic_configs(topic)
         assert configs[RETENTION_MS] == ("7200000", DYNAMIC)
         assert configs[MIN_INSYNC_REPLICAS] == ("1", DYNAMIC)
