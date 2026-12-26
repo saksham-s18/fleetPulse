@@ -202,7 +202,8 @@ it('shows who is inside and who came and went', async () => {
     http.delete(url('/geofences/:id'), () => new HttpResponse(null, { status: 204 })),
   )
   expect(await screen.findByText('Entered')).toBeVisible()
-  expect((await screen.findAllByRole('link', { name: 'HH-AB 12' })).length).toBe(2)
+  // In both tables, which load on their own.
+  await waitFor(() => expect(screen.getAllByRole('link', { name: 'HH-AB 12' })).toHaveLength(2))
   await user.selectOptions(screen.getByLabelText('Show'), 'Left')
   await waitFor(() => expect(asked.at(-1)).toBe('GEOFENCE_EXIT'))
 
