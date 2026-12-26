@@ -63,6 +63,32 @@ async function findRecords(page: Page): Promise<Records> {
   return found
 }
 
+test('without motion, nothing moves and another theme is there at once', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
+  await page.goto('/register')
+  await expect(page.getByLabel('Your e-mail')).toBeVisible()
+  const seen = await page.evaluate(() => {
+    const color = (element: Element) => getComputedStyle(element).color
+    const labels = [...document.querySelectorAll('label')]
+    const before = labels.map(color)
+    document.documentElement.dataset.theme = 'dark'
+    const after = labels.map(color)
+    const placeholder = document.createElement('div')
+    placeholder.className = 'skeleton'
+    placeholder.append(document.createElement('span'))
+    document.body.append(placeholder)
+    return {
+      before,
+      after,
+      ink: color(document.documentElement),
+      moving: document.getAnimations().length,
+    }
+  })
+  expect(seen.before).not.toContain(seen.ink)
+  expect(new Set(seen.after)).toEqual(new Set([seen.ink]))
+  expect(seen.moving).toBe(0)
+})
+
 for (const scheme of ['light', 'dark'] as const) {
   test(`has no accessibility violations (${scheme})`, async ({ page }) => {
     test.setTimeout(180_000)
